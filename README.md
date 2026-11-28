@@ -1,6 +1,16 @@
-# Phasm
+<p align="center">
+  <img src="Packaging/AppIcon.png" width="96" height="96" alt="Phasm Icon">
+</p>
 
-A native macOS 15+ AppKit Agentic IDE built around CLI AI agents, combining an embedded [Ghostty](https://ghostty.org/) terminal, [STTextView](https://github.com/krzyzanowskim/STTextView) editor with Tree-sitter syntax highlighting, Git status/diff/hunk staging, project file tree, Quick Open, and Find in Files.
+<h1 align="center">Phasm</h1>
+
+<p align="center">
+  A native macOS 15+ AppKit Agentic IDE built around CLI AI agents, combining an embedded <a href="https://ghostty.org/">Ghostty</a> terminal, <a href="https://github.com/krzyzanowskim/STTextView">STTextView</a> editor with Tree-sitter syntax highlighting, Git status/diff/hunk staging, project file tree, Quick Open, and Find in Files.
+</p>
+
+<p align="center">
+  <img src="docs/assets/screenshot.png" alt="Phasm Screenshot">
+</p>
 
 ## Requirements
 
