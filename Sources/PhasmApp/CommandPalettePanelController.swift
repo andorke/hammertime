@@ -4,15 +4,59 @@ import PhasmCore
 @MainActor
 final class CommandPalettePanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     var onSelectAction: ((PluginAction) -> Void)?
+    var onSelectTheme: ((PhasmTheme) -> Void)?
+
+    private enum PaletteItem {
+        case action(PluginAction)
+        case theme(title: String, subtitle: String, theme: PhasmTheme, isActive: Bool)
+
+        var title: String {
+            switch self {
+            case .action(let action): return action.name
+            case .theme(let title, _, _, _): return title
+            }
+        }
+
+        var subtitle: String {
+            switch self {
+            case .action(let action):
+                return ([action.command] + action.args).joined(separator: " ")
+            case .theme(_, let subtitle, _, _):
+                return subtitle
+            }
+        }
+
+        var badge: String? {
+            switch self {
+            case .action(let action):
+                return action.inTerminal ? "Terminal" : nil
+            case .theme(_, _, _, let isActive):
+                return isActive ? "Active" : "Theme"
+            }
+        }
+
+        func matches(query: String) -> Bool {
+            switch self {
+            case .action(let action):
+                return action.name.lowercased().contains(query)
+                    || action.id.lowercased().contains(query)
+                    || action.command.lowercased().contains(query)
+            case .theme(let title, let subtitle, let theme, _):
+                return title.lowercased().contains(query)
+                    || subtitle.lowercased().contains(query)
+                    || theme.rawValue.lowercased().contains(query)
+            }
+        }
+    }
 
     private let headerLabel = NSTextField(labelWithString: "Command Palette (Cmd+Shift+P)")
     private let searchField = NSTextField()
-    private let emptyLabel = NSTextField(labelWithString: "No matching actions")
+    private let emptyLabel = NSTextField(labelWithString: "No matching commands")
     private let scrollView = NSScrollView()
     private let tableView = NSTableView()
 
-    private var allActions: [PluginAction] = []
-    private var displayedActions: [PluginAction] = []
+    private var allItems: [PaletteItem] = []
+    private var displayedItems: [PaletteItem] = []
 
     init() {
         let panel = CommandPalettePanel(
@@ -44,11 +88,42 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show(relativeTo parentWindow: NSWindow?, actions: [PluginAction]) {
-        self.allActions = actions
-        searchField.placeholderString = actions.isEmpty
-            ? "No plugin actions available..."
-            : "Type a plugin action name..."
+    func show(
+        relativeTo parentWindow: NSWindow?,
+        actions: [PluginAction],
+        themes: [PhasmColorPalette] = PhasmThemePresets.all,
+        activeTheme: PhasmTheme = .system
+    ) {
+        var items: [PaletteItem] = actions.map { .action($0) }
+
+        let builtInModes: [(title: String, subtitle: String, theme: PhasmTheme)] = [
+            ("Theme: System", "Follow macOS appearance", .system),
+            ("Theme: Dark", "Default dark appearance", .dark),
+            ("Theme: Light", "Default light appearance", .light),
+            ("Theme: Ghostty (Auto)", "Sync colors from ~/.config/ghostty/config", .ghostty),
+        ]
+        for mode in builtInModes {
+            items.append(.theme(
+                title: mode.title,
+                subtitle: mode.subtitle,
+                theme: mode.theme,
+                isActive: activeTheme == mode.theme
+            ))
+        }
+
+        for palette in themes where palette.id.caseInsensitiveCompare("ghostty") != .orderedSame {
+            let theme = PhasmTheme.preset(palette.id)
+            let appearanceLabel = palette.appearance == .dark ? "Dark theme" : "Light theme"
+            items.append(.theme(
+                title: "Theme: \(palette.name)",
+                subtitle: "\(appearanceLabel) (\(palette.id))",
+                theme: theme,
+                isActive: activeTheme == theme
+            ))
+        }
+
+        self.allItems = items
+        searchField.placeholderString = "Type a command or theme name..."
         searchField.stringValue = ""
         applyFilter()
         positionPanel(relativeTo: parentWindow)
@@ -89,7 +164,7 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        displayedActions.count
+        displayedItems.count
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -97,19 +172,19 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard displayedActions.indices.contains(row) else { return nil }
-        let action = displayedActions[row]
+        guard displayedItems.indices.contains(row) else { return nil }
+        let item = displayedItems[row]
         let id = NSUserInterfaceItemIdentifier("CommandPaletteCell")
         let cell = (tableView.makeView(withIdentifier: id, owner: self) as? CommandPaletteCellView)
             ?? CommandPaletteCellView(identifier: id)
-        cell.configure(action: action)
+        cell.configure(title: item.title, subtitle: item.subtitle, badge: item.badge)
         return cell
     }
 
     @objc private func tableDoubleClicked() {
         let row = tableView.clickedRow
-        guard displayedActions.indices.contains(row) else { return }
-        runAction(at: row)
+        guard displayedItems.indices.contains(row) else { return }
+        runItem(at: row)
     }
 
     private func setupUI(in panel: NSPanel) {
@@ -197,58 +272,59 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
     private func applyFilter() {
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if query.isEmpty {
-            displayedActions = allActions
+            displayedItems = allItems
         } else {
-            displayedActions = allActions
-                .filter { action in
-                    action.name.lowercased().contains(query)
-                        || action.id.lowercased().contains(query)
-                        || action.command.lowercased().contains(query)
-                }
+            displayedItems = allItems
+                .filter { $0.matches(query: query) }
                 .sorted { lhs, rhs in
-                    let lPrefix = lhs.name.lowercased().hasPrefix(query)
-                    let rPrefix = rhs.name.lowercased().hasPrefix(query)
+                    let lPrefix = lhs.title.lowercased().hasPrefix(query)
+                    let rPrefix = rhs.title.lowercased().hasPrefix(query)
                     if lPrefix != rPrefix { return lPrefix }
-                    return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+                    return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
                 }
         }
 
-        emptyLabel.stringValue = allActions.isEmpty
-            ? "No plugin actions configured"
-            : "No matching actions"
-        emptyLabel.isHidden = !displayedActions.isEmpty
+        emptyLabel.stringValue = allItems.isEmpty
+            ? "No commands available"
+            : "No matching commands"
+        emptyLabel.isHidden = !displayedItems.isEmpty
 
         tableView.reloadData()
-        if !displayedActions.isEmpty {
+        if !displayedItems.isEmpty {
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
             tableView.scrollRowToVisible(0)
         }
     }
 
     private func moveSelection(delta: Int) {
-        guard !displayedActions.isEmpty else { return }
+        guard !displayedItems.isEmpty else { return }
         let current = tableView.selectedRow
         let next: Int
         if current < 0 {
             next = 0
         } else {
-            next = max(0, min(displayedActions.count - 1, current + delta))
+            next = max(0, min(displayedItems.count - 1, current + delta))
         }
         tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
         tableView.scrollRowToVisible(next)
     }
 
     private func confirmSelection() {
-        guard !displayedActions.isEmpty else { return }
+        guard !displayedItems.isEmpty else { return }
         let row = tableView.selectedRow >= 0 ? tableView.selectedRow : 0
-        runAction(at: row)
+        runItem(at: row)
     }
 
-    private func runAction(at row: Int) {
-        guard displayedActions.indices.contains(row) else { return }
-        let action = displayedActions[row]
+    private func runItem(at row: Int) {
+        guard displayedItems.indices.contains(row) else { return }
+        let item = displayedItems[row]
         closePanel()
-        onSelectAction?(action)
+        switch item {
+        case .action(let action):
+            onSelectAction?(action)
+        case .theme(_, _, let theme, _):
+            onSelectTheme?(theme)
+        }
     }
 }
 
@@ -274,12 +350,14 @@ private final class CommandPaletteCellView: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(action: PluginAction) {
-        titleLabel.stringValue = action.name
-        let commandSummary = ([action.command] + action.args).joined(separator: " ")
-        subtitleLabel.stringValue = commandSummary
-        badgeLabel.stringValue = action.inTerminal ? "Terminal" : ""
-        badgeLabel.isHidden = !action.inTerminal
+    func configure(title: String, subtitle: String, badge: String?) {
+        titleLabel.stringValue = title
+        titleLabel.textColor = PhasmColors.textPrimary
+        subtitleLabel.stringValue = subtitle
+        subtitleLabel.textColor = PhasmColors.textSecondary
+        badgeLabel.stringValue = badge ?? ""
+        badgeLabel.textColor = PhasmColors.accentBlue
+        badgeLabel.isHidden = badge == nil
     }
 
     private func setupUI() {

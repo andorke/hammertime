@@ -8,6 +8,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private var pendingOpenURLs: [URL] = []
     private var claudeHooksSeparatorItem: NSMenuItem?
     private var terminalMenu: NSMenu?
+    private var themeMenu: NSMenu?
     private var pluginHookMenuItems: [NSMenuItem] = []
 
     static func main() {
@@ -175,6 +176,12 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.showCommandPalette()
     }
 
+    @objc private func selectThemeMenuItem(_ sender: NSMenuItem) {
+        guard let rawTheme = sender.representedObject as? String,
+              let theme = PhasmTheme(rawValue: rawTheme) else { return }
+        windowController?.selectTheme(theme)
+    }
+
     @objc private func runPluginAgentInstallHooks(_ sender: NSMenuItem) {
         guard let agent = sender.representedObject as? AgentPreset else { return }
         windowController?.runPluginAgentHooks(agent: agent, install: true)
@@ -315,6 +322,12 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             keyEquivalent: "p"
         )
         commandPaletteItem.keyEquivalentModifierMask = [.command, .shift]
+        let themeMenuItem = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
+        let themeMenu = NSMenu(title: "Theme")
+        themeMenu.delegate = self
+        self.themeMenu = themeMenu
+        themeMenuItem.submenu = themeMenu
+        viewMenu.addItem(themeMenuItem)
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
         viewMenu.addItem(withTitle: "Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
@@ -439,6 +452,10 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu === themeMenu {
+            populateThemeMenu(menu)
+            return
+        }
         guard menu === terminalMenu else { return }
         for item in pluginHookMenuItems {
             menu.removeItem(item)
@@ -476,6 +493,47 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
                 menu.addItem(uninstallItem)
                 pluginHookMenuItems.append(uninstallItem)
             }
+        }
+    }
+
+    private func populateThemeMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let currentTheme = windowController?.currentTheme ?? .system
+
+        let modes: [(title: String, theme: PhasmTheme)] = [
+            ("System", .system),
+            ("Dark", .dark),
+            ("Light", .light),
+            ("Ghostty (Auto)", .ghostty),
+        ]
+        for mode in modes {
+            let item = NSMenuItem(
+                title: mode.title,
+                action: #selector(selectThemeMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.theme.rawValue
+            item.state = (currentTheme == mode.theme) ? .on : .off
+            menu.addItem(item)
+        }
+
+        let palettes = (windowController?.availableThemePalettes ?? PhasmThemePresets.all)
+            .filter { $0.id.caseInsensitiveCompare("ghostty") != .orderedSame }
+        guard !palettes.isEmpty else { return }
+
+        menu.addItem(.separator())
+        for palette in palettes {
+            let theme = PhasmTheme.preset(palette.id)
+            let item = NSMenuItem(
+                title: palette.name,
+                action: #selector(selectThemeMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = theme.rawValue
+            item.state = (currentTheme == theme) ? .on : .off
+            menu.addItem(item)
         }
     }
 }
@@ -1249,7 +1307,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let matching = activeConfig.actions.filter {
             $0.matches(contexts: activeContexts, fileURL: context.fileURL)
         }
-        commandPaletteController.show(relativeTo: window, actions: matching)
+        commandPaletteController.show(
+            relativeTo: window,
+            actions: matching,
+            themes: availableThemePalettes,
+            activeTheme: currentTheme
+        )
     }
 
     private func runPluginActionFromPalette(_ action: PluginAction) {
@@ -1601,7 +1664,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         refreshGitState(for: workspaceID)
     }
 
+    var currentTheme: PhasmTheme {
+        activeConfig.theme
+    }
+
+    var availableThemePalettes: [PhasmColorPalette] {
+        activeConfig.availableThemes()
+    }
+
+    func selectTheme(_ theme: PhasmTheme) {
+        globalConfig.theme = theme
+        for workspaceID in Array(configs.keys) {
+            configs[workspaceID]?.theme = theme
+        }
+        applyTheme(theme)
+        syncUI()
+    }
+
     private func applyTheme(_ theme: PhasmTheme) {
+        let palette = activeConfig.resolvePalette(for: theme)
+        PhasmColors.activePalette = palette
+
         switch theme {
         case .system:
             NSApp.appearance = nil
@@ -1609,7 +1692,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             NSApp.appearance = NSAppearance(named: .darkAqua)
         case .light:
             NSApp.appearance = NSAppearance(named: .aqua)
+        case .ghostty, .preset:
+            if let palette {
+                NSApp.appearance = NSAppearance(named: palette.appearance == .dark ? .darkAqua : .aqua)
+            } else {
+                NSApp.appearance = nil
+            }
         }
+
+        window?.appearance = NSApp.appearance
+
+        TerminalControllerPool.shared.applyTheme(theme, palette: palette)
+        if let window {
+            window.backgroundColor = PhasmColors.mainBackground.resolvedColor(for: window.effectiveAppearance)
+        }
+        mainAreaController.refreshTheme(theme: theme, palette: palette)
+        refreshPhasmThemeHierarchy(in: window?.contentView)
     }
 
     private func applyConfiguredSidebarWidth() {
@@ -2161,6 +2259,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         commandPaletteController.onSelectAction = { [weak self] action in
             self?.runPluginActionFromPalette(action)
+        }
+        commandPaletteController.onSelectTheme = { [weak self] theme in
+            self?.selectTheme(theme)
         }
     }
 

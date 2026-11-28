@@ -1,11 +1,5 @@
 import Foundation
 
-public enum PhasmTheme: String, Sendable, Equatable, CaseIterable {
-    case system
-    case dark
-    case light
-}
-
 public struct AgentPreset: Identifiable, Sendable, Equatable {
     public let id: String
     public var name: String
@@ -145,6 +139,7 @@ public struct PhasmConfig: Sendable, Equatable {
     public var formatOnSave: Bool
     public var formatters: [FormatterPreset]
     public var actions: [PluginAction]
+    public var themes: [PhasmColorPalette]
     public var plugins: [PhasmPlugin]
 
     public init(
@@ -161,6 +156,7 @@ public struct PhasmConfig: Sendable, Equatable {
         formatOnSave: Bool = true,
         formatters: [FormatterPreset] = [],
         actions: [PluginAction] = [],
+        themes: [PhasmColorPalette] = [],
         plugins: [PhasmPlugin] = []
     ) {
         self.theme = theme
@@ -176,7 +172,51 @@ public struct PhasmConfig: Sendable, Equatable {
         self.formatOnSave = formatOnSave
         self.formatters = formatters
         self.actions = actions
+        self.themes = themes
         self.plugins = plugins
+    }
+
+    public func availableThemes(
+        ghosttyConfigURL: URL = GhosttyThemeParser.defaultConfigURL
+    ) -> [PhasmColorPalette] {
+        var result = PhasmThemePresets.all
+        for custom in themes {
+            if let existingIndex = result.firstIndex(where: {
+                $0.id.caseInsensitiveCompare(custom.id) == .orderedSame
+                    || $0.name.caseInsensitiveCompare(custom.name) == .orderedSame
+            }) {
+                result[existingIndex] = custom
+            } else {
+                result.append(custom)
+            }
+        }
+        if let ghosttyPalette = GhosttyThemeParser.loadPalette(configURL: ghosttyConfigURL),
+           !result.contains(where: { $0.id.caseInsensitiveCompare(ghosttyPalette.id) == .orderedSame }) {
+            result.append(ghosttyPalette)
+        }
+        return result
+    }
+
+    public func resolvePalette(
+        for targetTheme: PhasmTheme? = nil,
+        ghosttyConfigURL: URL = GhosttyThemeParser.defaultConfigURL
+    ) -> PhasmColorPalette? {
+        let resolvedTheme = targetTheme ?? theme
+        switch resolvedTheme {
+        case .system, .dark, .light:
+            return nil
+        case .ghostty:
+            return GhosttyThemeParser.loadPalette(configURL: ghosttyConfigURL)
+        case .preset(let id):
+            let lowered = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let slug = AgentPreset.makeID(from: lowered)
+            let candidates = availableThemes(ghosttyConfigURL: ghosttyConfigURL)
+            return candidates.first { palette in
+                palette.id.lowercased() == lowered
+                    || AgentPreset.makeID(from: palette.id) == slug
+                    || palette.name.caseInsensitiveCompare(lowered) == .orderedSame
+            }
+        }
     }
 
     public func formatter(for fileURL: URL, forSave: Bool) -> FormatterPreset? {
@@ -258,6 +298,9 @@ public enum PhasmConfigLoader {
         for action in buildActions(from: parsed.actionTables, pluginDirectory: nil) {
             upsertAction(action, into: &config)
         }
+        for palette in buildThemes(from: parsed.themeTables) {
+            upsertTheme(palette, into: &config)
+        }
     }
 
     struct ParsedAgentTable {
@@ -270,6 +313,7 @@ public enum PhasmConfigLoader {
         var agentTables: [ParsedAgentTable]
         var formatterTables: [[String: String]]
         var actionTables: [[String: String]]
+        var themeTables: [[String: String]]
         var hasSyntaxError: Bool
     }
 
@@ -510,6 +554,109 @@ public enum PhasmConfigLoader {
         }
     }
 
+    static func buildThemes(from tables: [[String: String]]) -> [PhasmColorPalette] {
+        var result: [PhasmColorPalette] = []
+        for table in tables {
+            let normalizedTable: [String: String] = Dictionary(
+                table.map { ($0.key.replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "").lowercased(), $0.value) },
+                uniquingKeysWith: { _, latest in latest }
+            )
+
+            func str(_ keys: String...) -> String? {
+                for key in keys {
+                    if let raw = normalizedTable[key],
+                       let parsed = parseString(raw)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !parsed.isEmpty {
+                        return parsed
+                    }
+                }
+                return nil
+            }
+
+            func hex(_ keys: String...) -> String? {
+                for key in keys {
+                    if let raw = normalizedTable[key],
+                       let parsed = parseString(raw),
+                       let normalized = PhasmColorPalette.normalizeHex(parsed) {
+                        return normalized
+                    }
+                }
+                return nil
+            }
+
+            let explicitID = str("id")
+            let explicitName = str("name")
+            guard explicitID != nil || explicitName != nil else { continue }
+            guard let background = hex("background", "bg") else { continue }
+
+            let name = explicitName ?? explicitID!
+            let id = explicitID ?? AgentPreset.makeID(from: name)
+            guard !id.isEmpty else { continue }
+
+            let appearance: PhasmThemeAppearance
+            if let rawAppearance = str("appearance")?.lowercased(),
+               let parsedAppearance = PhasmThemeAppearance(rawValue: rawAppearance) {
+                appearance = parsedAppearance
+            } else {
+                appearance = PhasmColorPalette.inferredAppearance(forBackgroundHex: background)
+            }
+
+            let foreground = hex("foreground", "fg")
+                ?? (appearance == .dark ? "#e6e6eb" : "#1a1a1d")
+            let elevated = hex("elevatedbackground", "elevatedsurface", "surface")
+                ?? PhasmColorPalette.blend(background, with: foreground, fraction: appearance == .dark ? 0.06 : 0.04)
+            let secondaryFg = hex("secondaryforeground", "textsecondary")
+                ?? PhasmColorPalette.blend(foreground, with: background, fraction: 0.35)
+            let tertiaryFg = hex("tertiaryforeground", "texttertiary")
+                ?? PhasmColorPalette.blend(foreground, with: background, fraction: 0.55)
+            let accent = hex("accent", "accentcolor")
+                ?? (appearance == .dark ? "#4e8ef7" : "#1e66f5")
+            let selectionBg = hex("selectionbackground", "selection")
+                ?? PhasmColorPalette.blend(accent, with: background, fraction: 0.72)
+            let cursor = hex("cursor", "cursorcolor") ?? foreground
+
+            let ansiRaw = (normalizedTable["ansipalette"] ?? normalizedTable["palette"])
+                .flatMap(parseStringArray) ?? []
+
+            let palette = PhasmColorPalette(
+                id: id,
+                name: name,
+                appearance: appearance,
+                background: background,
+                elevatedBackground: elevated,
+                foreground: foreground,
+                secondaryForeground: secondaryFg,
+                tertiaryForeground: tertiaryFg,
+                accent: accent,
+                selectionBackground: selectionBg,
+                cursor: cursor,
+                keyword: hex("keyword") ?? (appearance == .dark ? "#fc5ea3" : "#9c2494"),
+                string: hex("string") ?? (appearance == .dark ? "#fc6b5c" : "#c41a17"),
+                comment: hex("comment") ?? tertiaryFg,
+                number: hex("number") ?? (appearance == .dark ? "#d1bf69" : "#1c00cf"),
+                type: hex("type") ?? (appearance == .dark ? "#5cd9d9" : "#1c6e7d"),
+                function: hex("function") ?? (appearance == .dark ? "#66b8f5" : "#3366a3"),
+                property: hex("property") ?? (appearance == .dark ? "#a1c7fa" : "#305994"),
+                constant: hex("constant") ?? (appearance == .dark ? "#ad8ff5" : "#6b38b8"),
+                punctuation: hex("punctuation") ?? secondaryFg,
+                ansiPalette: ansiRaw
+            )
+            result.append(palette)
+        }
+        return result
+    }
+
+    static func upsertTheme(_ candidate: PhasmColorPalette, into config: inout PhasmConfig) {
+        if let existingIndex = config.themes.firstIndex(where: {
+            $0.id.caseInsensitiveCompare(candidate.id) == .orderedSame
+                || $0.name.caseInsensitiveCompare(candidate.name) == .orderedSame
+        }) {
+            config.themes[existingIndex] = candidate
+        } else {
+            config.themes.append(candidate)
+        }
+    }
+
     private static func applyEntry(
         section: String,
         key: String,
@@ -600,6 +747,7 @@ public enum PhasmConfigLoader {
         var agentTables: [ParsedAgentTable] = []
         var formatterTables: [[String: String]] = []
         var actionTables: [[String: String]] = []
+        var themeTables: [[String: String]] = []
         var currentSection = ""
         var currentArrayTable: String?
         var inAgentEnvSubtable = false
@@ -623,6 +771,8 @@ public enum PhasmConfigLoader {
                     formatterTables.append([:])
                 } else if normalizedTable == "actions" {
                     actionTables.append([:])
+                } else if normalizedTable == "themes" {
+                    themeTables.append([:])
                 }
                 continue
             }
@@ -663,6 +813,8 @@ public enum PhasmConfigLoader {
                     formatterTables[formatterTables.count - 1][key.lowercased()] = rawVal
                 } else if currentArrayTable == "actions", !actionTables.isEmpty {
                     actionTables[actionTables.count - 1][key.lowercased()] = rawVal
+                } else if currentArrayTable == "themes", !themeTables.isEmpty {
+                    themeTables[themeTables.count - 1][key.lowercased()] = rawVal
                 }
             } else {
                 entries.append((currentSection, key, rawVal))
@@ -674,6 +826,7 @@ public enum PhasmConfigLoader {
             agentTables: agentTables,
             formatterTables: formatterTables,
             actionTables: actionTables,
+            themeTables: themeTables,
             hasSyntaxError: hasSyntaxError
         )
     }

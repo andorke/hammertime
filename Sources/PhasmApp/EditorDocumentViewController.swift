@@ -57,6 +57,7 @@ final class EditorDocumentViewController: NSViewController {
     private var editorFontSize: CGFloat = 13
     private var tabWidth: Int = 4
     private var themePreference: PhasmTheme = .system
+    private var activePalette: PhasmColorPalette?
     private var largeFileThresholdBytes: Int = 1_048_576
     private var byteCount: Int = 0
     private var hasExternalUpdate = false
@@ -72,6 +73,7 @@ final class EditorDocumentViewController: NSViewController {
 
     private struct ThemeSignature: Equatable {
         let isDark: Bool
+        let palette: PhasmColorPalette?
         let fontName: String
         let fontSize: CGFloat
     }
@@ -157,16 +159,28 @@ final class EditorDocumentViewController: NSViewController {
             ?? .monospacedSystemFont(ofSize: size, weight: .regular)
         tabWidth = config.tabWidth
         themePreference = config.theme
+        activePalette = config.resolvePalette()
         largeFileThresholdBytes = config.largeFileThresholdBytes
 
         if isViewLoaded {
             applyEditorFormatting()
+            updatePathBar()
+            if !bannerView.isHidden {
+                bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
+            }
             if hasLoadedInitialContent {
                 applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: hasExternalUpdate)
                 let isLarge = byteCount > largeFileThresholdBytes
                 syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+                updateMatchingBracketHighlight()
             }
         }
+    }
+
+    func refreshTheme(theme: PhasmTheme, palette: PhasmColorPalette?) {
+        themePreference = theme
+        activePalette = palette
+        handleAppearanceChanged()
     }
 
     func configure(
@@ -512,23 +526,38 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     private func applyEditorFormatting() {
-        view.layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: view)
-        editorScrollView.backgroundColor = PhasmColors.mainBackground
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            let mainBackground = PhasmColors.mainBackground.resolvedColor(in: view)
+            let textPrimary = PhasmColors.textPrimary.resolvedColor(in: view)
+            let textSecondary = PhasmColors.textSecondary.resolvedColor(in: view)
+            let textTertiary = PhasmColors.textTertiary.resolvedColor(in: view)
+            let selectedLineHighlight = PhasmColors.selectedLineHighlight.resolvedColor(in: view)
+            let hairline = PhasmColors.hairline.resolvedColor(in: view)
+            let insertionColor = (activePalette.flatMap { NSColor.phasmHex($0.cursor) } ?? PhasmColors.textPrimary)
+                .resolvedColor(in: view)
 
-        textView.font = editorFont
-        textView.textColor = PhasmColors.textPrimary
-        textView.insertionPointColor = PhasmColors.textPrimary
-        textView.backgroundColor = PhasmColors.mainBackground
-        textView.selectedLineHighlightColor = PhasmColors.selectedLineHighlight
+            view.layer?.backgroundColor = mainBackground.cgColor
+            editorScrollView.backgroundColor = mainBackground
+            editorScrollView.contentView.backgroundColor = mainBackground
 
-        if let gutterView = textView.gutterView {
-            gutterView.font = editorFont
-            gutterView.textColor = PhasmColors.textTertiary
-            gutterView.selectedLineTextColor = PhasmColors.textSecondary
-            gutterView.selectedLineHighlightColor = PhasmColors.selectedLineHighlight
-            gutterView.separatorColor = PhasmColors.hairline
-            gutterView.drawSeparator = true
-            gutterView.insets = STRulerInsets(leading: 4.0, trailing: 9.0)
+            textView.font = editorFont
+            textView.textColor = textPrimary
+            textView.insertionPointColor = insertionColor
+            textView.backgroundColor = mainBackground
+            textView.selectedLineHighlightColor = selectedLineHighlight
+            textView.needsDisplay = true
+
+            if let gutterView = textView.gutterView {
+                gutterView.font = editorFont
+                gutterView.textColor = textTertiary
+                gutterView.selectedLineTextColor = textSecondary
+                gutterView.selectedLineHighlightColor = selectedLineHighlight
+                gutterView.separatorColor = hairline
+                gutterView.layer?.backgroundColor = mainBackground.cgColor
+                gutterView.drawSeparator = true
+                gutterView.insets = STRulerInsets(leading: 4.0, trailing: 9.0)
+                gutterView.needsDisplay = true
+            }
         }
 
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: editorFont]).width
@@ -546,11 +575,23 @@ final class EditorDocumentViewController: NSViewController {
             isDark = true
         case .light:
             isDark = false
+        case .ghostty, .preset:
+            if let activePalette {
+                isDark = activePalette.appearance == .dark
+            } else {
+                let effective = isViewLoaded ? view.effectiveAppearance : NSApp.effectiveAppearance
+                isDark = effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            }
         case .system:
             let effective = isViewLoaded ? view.effectiveAppearance : NSApp.effectiveAppearance
             isDark = effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         }
-        return ThemeSignature(isDark: isDark, fontName: editorFontName, fontSize: editorFontSize)
+        return ThemeSignature(
+            isDark: isDark,
+            palette: activePalette,
+            fontName: editorFontName,
+            fontSize: editorFontSize
+        )
     }
 
     private func handleAppearanceChanged() {
@@ -586,7 +627,11 @@ final class EditorDocumentViewController: NSViewController {
             return
         }
 
-        let theme = EditorThemeBuilder.makeTheme(isDark: signature.isDark, baseFont: editorFont)
+        let theme = EditorThemeBuilder.makeTheme(
+            isDark: signature.isDark,
+            palette: signature.palette,
+            baseFont: editorFont
+        )
         textView.addPlugin(targetLanguage.makeNeonPlugin(theme: theme), id: syntaxPluginID)
         activeSyntaxLanguage = targetLanguage
         activeThemeSignature = signature

@@ -122,6 +122,15 @@ final class MainAreaViewController: NSViewController {
         return terminalViews.values.contains { responder.isDescendant(of: $0) }
     }
 
+    func refreshTheme(theme: PhasmTheme, palette: PhasmColorPalette?) {
+        for editor in editorControllers.values {
+            editor.refreshTheme(theme: theme, palette: palette)
+        }
+        if isViewLoaded {
+            refreshPhasmThemeHierarchy(in: view)
+        }
+    }
+
     func tearDownAll() {
         for (_, terminalView) in terminalViews {
             terminalView.tearDown()

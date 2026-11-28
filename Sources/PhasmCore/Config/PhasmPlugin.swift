@@ -84,6 +84,7 @@ public struct PhasmPlugin: Identifiable, Sendable, Equatable {
     public var enabled: Bool
     public var directory: URL
     public var theme: PhasmTheme?
+    public var themes: [PhasmColorPalette]
     public var agents: [AgentPreset]
     public var formatters: [FormatterPreset]
     public var actions: [PluginAction]
@@ -96,6 +97,7 @@ public struct PhasmPlugin: Identifiable, Sendable, Equatable {
         enabled: Bool = true,
         directory: URL,
         theme: PhasmTheme? = nil,
+        themes: [PhasmColorPalette] = [],
         agents: [AgentPreset] = [],
         formatters: [FormatterPreset] = [],
         actions: [PluginAction] = []
@@ -107,6 +109,7 @@ public struct PhasmPlugin: Identifiable, Sendable, Equatable {
         self.enabled = enabled
         self.directory = directory.standardizedFileURL
         self.theme = theme
+        self.themes = themes
         self.agents = agents
         self.formatters = formatters
         self.actions = actions
@@ -230,6 +233,7 @@ public enum PhasmPluginLoader {
             from: parsed.actionTables,
             pluginDirectory: standardizedDir
         )
+        let themes = PhasmConfigLoader.buildThemes(from: parsed.themeTables)
 
         return PhasmPlugin(
             id: pluginID,
@@ -239,6 +243,7 @@ public enum PhasmPluginLoader {
             enabled: enabled,
             directory: standardizedDir,
             theme: theme,
+            themes: themes,
             agents: agents,
             formatters: formatters,
             actions: actions
@@ -250,6 +255,9 @@ public enum PhasmPluginLoader {
 
         if let theme = plugin.theme {
             config.theme = theme
+        }
+        for palette in plugin.themes {
+            PhasmConfigLoader.upsertTheme(palette, into: &config)
         }
         for agent in plugin.agents {
             PhasmConfigLoader.upsertAgent(agent, into: &config)

@@ -603,7 +603,11 @@ struct PhasmCoreTests {
         """
         try Data(projectTOML.utf8).write(to: projectDir.appendingPathComponent(".phasm.toml"))
 
-        let config = PhasmConfigLoader.load(globalURL: globalURL, projectRoot: projectDir)
+        let config = PhasmConfigLoader.load(
+            globalURL: globalURL,
+            globalPluginsDirectory: nil,
+            projectRoot: projectDir
+        )
         #expect(config.theme == .light)
         #expect(config.editorFontName == "Menlo")
         #expect(config.editorFontSize == 16.5)
@@ -615,6 +619,7 @@ struct PhasmCoreTests {
 
         let missingConfig = PhasmConfigLoader.load(
             globalURL: tempDir.appendingPathComponent("missing.toml"),
+            globalPluginsDirectory: nil,
             projectRoot: tempDir.appendingPathComponent("missing-repo")
         )
         #expect(missingConfig == PhasmConfig())
@@ -1336,7 +1341,11 @@ struct PhasmCoreTests {
         try globalTOML.write(to: globalURL, atomically: true, encoding: .utf8)
         try projectTOML.write(to: projectConfigURL, atomically: true, encoding: .utf8)
 
-        let config = PhasmConfigLoader.load(globalURL: globalURL, projectRoot: projectDir)
+        let config = PhasmConfigLoader.load(
+            globalURL: globalURL,
+            globalPluginsDirectory: nil,
+            projectRoot: projectDir
+        )
         #expect(config.formatOnSave == true)
         #expect(config.formatters.count == 3)
 

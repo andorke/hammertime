@@ -275,10 +275,12 @@ final class DiffContentView: NSView {
     }
 
     private func applyAppearance() {
-        layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
+        let mainBackground = PhasmColors.mainBackground.resolvedColor(in: self)
+        layer?.backgroundColor = mainBackground.cgColor
         headerBar.layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: headerBar)
         reviewBar.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: reviewBar)
-        scrollView.backgroundColor = PhasmColors.mainBackground
+        scrollView.backgroundColor = mainBackground
+        scrollView.contentView.backgroundColor = mainBackground
     }
 
     func update(
@@ -1599,10 +1601,12 @@ private final class DiffCommentComposerView: NSView {
     }
 
     private func applyAppearance() {
+        let elevated = PhasmColors.elevatedSurface.resolvedColor(in: self)
         layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
-        scrollView.backgroundColor = PhasmColors.elevatedSurface
+        scrollView.backgroundColor = elevated
+        scrollView.contentView.backgroundColor = elevated
         scrollView.layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: scrollView)
-        textView.backgroundColor = PhasmColors.elevatedSurface
+        textView.backgroundColor = elevated
     }
 
     @objc private func cancelTapped() {

@@ -7,31 +7,60 @@ final class TerminalControllerPool {
     static let shared = TerminalControllerPool()
 
     let controller: TerminalController
+    private let hasGhosttyConfigFile: Bool
 
     private init() {
-        let configURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/ghostty/config")
-        if FileManager.default.fileExists(atPath: configURL.path) {
+        let configURL = GhosttyThemeParser.defaultConfigURL
+        let exists = FileManager.default.fileExists(atPath: configURL.path)
+        self.hasGhosttyConfigFile = exists
+        if exists {
             self.controller = TerminalController(configFilePath: configURL.path, theme: TerminalTheme())
         } else {
-            let ayuDarkConfig = TerminalConfiguration(startingFrom: .default) { builder in
-                builder.withBackground("#0b0e14")
-                builder.withForeground("#bfbdb6")
-                builder.withSelectionBackground("#1b3a5b")
-                builder.withSelectionForeground("#bfbdb6")
-                builder.withCursorColor("#bfbdb6")
-                builder.withCursorText("#0b0e14")
-                let palette = [
-                    "#1e232b", "#ea6c73", "#7fd962", "#f9af4f",
-                    "#53bdfa", "#cda1fa", "#90e1c6", "#c7c7c7",
-                    "#686868", "#f07178", "#aad94c", "#ffb454",
-                    "#59c2ff", "#d2a6ff", "#95e6cb", "#ffffff",
-                ]
-                for (index, color) in palette.enumerated() {
-                    builder.withPalette(index, color: color)
-                }
-            }
+            let ayuDarkConfig = Self.makeTerminalConfiguration(
+                from: PhasmThemePresets.ayuDark,
+                startingFrom: .default
+            )
             self.controller = TerminalController(configuration: ayuDarkConfig, theme: TerminalTheme())
+        }
+    }
+
+    func applyTheme(_ theme: PhasmTheme, palette: PhasmColorPalette?) {
+        let ghosttyExists = FileManager.default.fileExists(atPath: GhosttyThemeParser.defaultConfigURL.path)
+        if theme == .ghostty && ghosttyExists {
+            _ = controller.setTerminalConfiguration(TerminalConfiguration())
+            return
+        }
+
+        if let palette {
+            let base: TerminalConfiguration = hasGhosttyConfigFile ? TerminalConfiguration() : .default
+            let config = Self.makeTerminalConfiguration(from: palette, startingFrom: base)
+            _ = controller.setTerminalConfiguration(config)
+            return
+        }
+
+        if hasGhosttyConfigFile {
+            _ = controller.setTerminalConfiguration(TerminalConfiguration())
+        } else {
+            let fallbackPalette = (theme == .light) ? PhasmThemePresets.catppuccinLatte : PhasmThemePresets.ayuDark
+            let config = Self.makeTerminalConfiguration(from: fallbackPalette, startingFrom: .default)
+            _ = controller.setTerminalConfiguration(config)
+        }
+    }
+
+    private static func makeTerminalConfiguration(
+        from palette: PhasmColorPalette,
+        startingFrom base: TerminalConfiguration
+    ) -> TerminalConfiguration {
+        TerminalConfiguration(startingFrom: base) { builder in
+            builder.withBackground(palette.background)
+            builder.withForeground(palette.foreground)
+            builder.withSelectionBackground(palette.selectionBackground)
+            builder.withSelectionForeground(palette.foreground)
+            builder.withCursorColor(palette.cursor)
+            builder.withCursorText(palette.background)
+            for (index, color) in palette.ansiPalette.prefix(16).enumerated() {
+                builder.withPalette(index, color: color)
+            }
         }
     }
 }
@@ -682,6 +711,12 @@ private final class TerminalPaneContainerView: NSView {
             blue: CGFloat(color.blue) / 255.0,
             alpha: 1
         )
+    }
+}
+
+extension TerminalPaneContainerView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        applyAppearance()
     }
 }
 

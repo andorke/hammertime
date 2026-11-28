@@ -1,4 +1,24 @@
 import AppKit
+import PhasmCore
+
+@MainActor
+protocol PhasmThemeRefreshable: AnyObject {
+    func refreshTheme()
+}
+
+@MainActor
+func refreshPhasmThemeHierarchy(in rootView: NSView?) {
+    guard let rootView else { return }
+    if let refreshable = rootView as? PhasmThemeRefreshable {
+        refreshable.refreshTheme()
+    } else {
+        rootView.viewDidChangeEffectiveAppearance()
+    }
+    rootView.needsDisplay = true
+    for subview in rootView.subviews {
+        refreshPhasmThemeHierarchy(in: subview)
+    }
+}
 
 enum PhasmSpacing {
     static let xxs: CGFloat = 2
@@ -27,23 +47,35 @@ enum PhasmDesign {
     static let collapsedTabsLeadingInset: CGFloat = 36
 }
 
+@MainActor
 enum PhasmColors {
+    static var activePalette: PhasmColorPalette?
+
     static var mainBackground: NSColor {
-        dynamic(
+        if let hex = activePalette?.background, let color = NSColor.phasmHex(hex) {
+            return color
+        }
+        return dynamic(
             dark: NSColor(srgbRed: 0.0784, green: 0.0784, blue: 0.0863, alpha: 1),
             light: NSColor(srgbRed: 0.9804, green: 0.9804, blue: 0.9804, alpha: 1)
         )
     }
 
     static var elevatedSurface: NSColor {
-        dynamic(
+        if let hex = activePalette?.elevatedBackground, let color = NSColor.phasmHex(hex) {
+            return color
+        }
+        return dynamic(
             dark: NSColor(srgbRed: 0.1020, green: 0.1020, blue: 0.1137, alpha: 1),
             light: NSColor(srgbRed: 0.9529, green: 0.9529, blue: 0.9608, alpha: 1)
         )
     }
 
     static var sidebarOverlay: NSColor {
-        dynamic(
+        if let hex = activePalette?.elevatedBackground, let color = NSColor.phasmHex(hex) {
+            return color.withAlphaComponent(0.75)
+        }
+        return dynamic(
             dark: NSColor(srgbRed: 0.14, green: 0.15, blue: 0.17, alpha: 0.38),
             light: NSColor(srgbRed: 0.95, green: 0.95, blue: 0.97, alpha: 0.28)
         )
@@ -120,35 +152,50 @@ enum PhasmColors {
     }
 
     static var selectedLineHighlight: NSColor {
-        dynamic(
+        if let hex = activePalette?.selectionBackground, let color = NSColor.phasmHex(hex) {
+            return color.withAlphaComponent(0.30)
+        }
+        return dynamic(
             dark: NSColor.white.withAlphaComponent(0.04),
             light: NSColor.black.withAlphaComponent(0.04)
         )
     }
 
     static var bracketMatchHighlight: NSColor {
-        dynamic(
+        if let hex = activePalette?.accent, let color = NSColor.phasmHex(hex) {
+            return color.withAlphaComponent(0.28)
+        }
+        return dynamic(
             dark: NSColor.white.withAlphaComponent(0.16),
             light: NSColor.black.withAlphaComponent(0.12)
         )
     }
 
     static var textPrimary: NSColor {
-        dynamic(
+        if let hex = activePalette?.foreground, let color = NSColor.phasmHex(hex) {
+            return color
+        }
+        return dynamic(
             dark: NSColor(srgbRed: 0.9490, green: 0.9490, blue: 0.9608, alpha: 1),
             light: NSColor(srgbRed: 0.1020, green: 0.1020, blue: 0.1137, alpha: 1)
         )
     }
 
     static var textSecondary: NSColor {
-        dynamic(
+        if let hex = activePalette?.secondaryForeground, let color = NSColor.phasmHex(hex) {
+            return color
+        }
+        return dynamic(
             dark: NSColor(srgbRed: 0.5569, green: 0.5647, blue: 0.5961, alpha: 1),
             light: NSColor(srgbRed: 0.4196, green: 0.4275, blue: 0.4588, alpha: 1)
         )
     }
 
     static var textTertiary: NSColor {
-        dynamic(
+        if let hex = activePalette?.tertiaryForeground, let color = NSColor.phasmHex(hex) {
+            return color
+        }
+        return dynamic(
             dark: NSColor(srgbRed: 0.3686, green: 0.3765, blue: 0.4078, alpha: 1),
             light: NSColor(srgbRed: 0.5961, green: 0.6039, blue: 0.6353, alpha: 1)
         )
@@ -175,7 +222,10 @@ enum PhasmColors {
     }
 
     static var accentBlue: NSColor {
-        NSColor(srgbRed: 0.3059, green: 0.5569, blue: 0.9686, alpha: 1) // #4E8EF7
+        if let hex = activePalette?.accent, let color = NSColor.phasmHex(hex) {
+            return color
+        }
+        return NSColor(srgbRed: 0.3059, green: 0.5569, blue: 0.9686, alpha: 1) // #4E8EF7
     }
 
     static var folderNeutral: NSColor {
@@ -194,6 +244,27 @@ enum PhasmColors {
 }
 
 extension NSColor {
+    static func phasmHex(_ hex: String) -> NSColor? {
+        guard let (r, g, b) = PhasmColorPalette.rgbComponents(fromHex: hex) else {
+            return nil
+        }
+        return NSColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1)
+    }
+
+    @MainActor
+    func resolvedColor(for appearance: NSAppearance) -> NSColor {
+        var resolved = self
+        appearance.performAsCurrentDrawingAppearance {
+            resolved = NSColor(cgColor: self.cgColor) ?? self
+        }
+        return resolved
+    }
+
+    @MainActor
+    func resolvedColor(in view: NSView) -> NSColor {
+        resolvedColor(for: view.effectiveAppearance)
+    }
+
     @MainActor
     func resolvedCGColor(in view: NSView) -> CGColor {
         var resolved: CGColor = cgColor
@@ -353,6 +424,12 @@ final class PhasmFrostedView: NSVisualEffectView {
 
     private func applyAppearance() {
         tintOverlay.layer?.backgroundColor = PhasmColors.sidebarOverlay.resolvedCGColor(in: self)
+    }
+}
+
+extension PhasmFrostedView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        applyAppearance()
     }
 }
 
@@ -874,6 +951,44 @@ final class PhasmWorkspaceStatusPillView: NSView {
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: self)
         layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: self)
+        workspaceLabel.textColor = PhasmColors.textSecondary
+        branchLabel.textColor = PhasmColors.textSecondary
         branchIcon.contentTintColor = PhasmColors.textSecondary
+    }
+}
+
+extension PhasmWorkspaceStatusPillView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        applyAppearance()
+    }
+}
+
+extension PhasmHairlineView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        setColor(PhasmColors.hairline)
+    }
+}
+
+extension PhasmHoverButton: PhasmThemeRefreshable {
+    func refreshTheme() {
+        applyAppearance()
+    }
+}
+
+extension PhasmPillButton: PhasmThemeRefreshable {
+    func refreshTheme() {
+        viewDidChangeEffectiveAppearance()
+    }
+}
+
+extension PhasmHudPanelContainerView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        viewDidChangeEffectiveAppearance()
+    }
+}
+
+extension PhasmTitlebarDragView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        viewDidChangeEffectiveAppearance()
     }
 }
