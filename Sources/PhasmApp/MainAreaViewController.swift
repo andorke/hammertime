@@ -35,7 +35,7 @@ final class MainAreaViewController: NSViewController {
     var onTerminalCommandFinished: ((UUID, Int?, UInt64) -> Void)?
     var onTerminalProgressChanged: ((UUID, TerminalActivityState) -> Void)?
     var onTerminalLeafFocused: ((UUID, UUID) -> Void)?
-    var onTerminalCloseLeaf: ((UUID, UUID) -> Void)?
+    var onTerminalCloseLeaf: ((UUID, UUID, Bool) -> Void)?
     var onTerminalOpenFileLink: ((URL, Int?, Int?) -> Void)?
 
     private let emptyStateContainer = NSView()
@@ -545,8 +545,8 @@ final class MainAreaViewController: NSViewController {
         terminalView.onLeafFocused = { [weak self] tID, leafID in
             self?.onTerminalLeafFocused?(tID, leafID)
         }
-        terminalView.onCloseLeaf = { [weak self] tID, leafID in
-            self?.onTerminalCloseLeaf?(tID, leafID)
+        terminalView.onCloseLeaf = { [weak self] tID, leafID, processAlive in
+            self?.onTerminalCloseLeaf?(tID, leafID, processAlive)
         }
         terminalView.onOpenFileLink = { [weak self] url, line, column in
             self?.onTerminalOpenFileLink?(url, line, column)

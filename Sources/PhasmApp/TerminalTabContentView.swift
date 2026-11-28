@@ -44,7 +44,7 @@ final class TerminalTabContentView: NSView {
     var onCommandFinished: ((UUID, Int?, UInt64) -> Void)?
     var onProgressChanged: ((UUID, TerminalActivityState) -> Void)?
     var onLeafFocused: ((UUID, UUID) -> Void)?
-    var onCloseLeaf: ((UUID, UUID) -> Void)?
+    var onCloseLeaf: ((UUID, UUID, Bool) -> Void)?
     var onOpenFileLink: ((URL, Int?, Int?) -> Void)?
 
     let tabID: UUID
@@ -231,8 +231,8 @@ final class TerminalTabContentView: NSView {
         host.onFocusChanged = { [weak self] host, focused in
             self?.handleFocusChanged(from: host, focused: focused)
         }
-        host.onCloseRequested = { [weak self] host in
-            self?.onCloseLeaf?(host.tabID, host.leafID)
+        host.onCloseRequested = { [weak self] host, processAlive in
+            self?.onCloseLeaf?(host.tabID, host.leafID, processAlive)
         }
         host.onOpenFileLink = { [weak self] url, line, column in
             self?.onOpenFileLink?(url, line, column)
@@ -364,7 +364,7 @@ private final class TerminalLeafHost:
     var onCommandFinished: ((TerminalLeafHost, Int?, UInt64) -> Void)?
     var onProgressChanged: ((TerminalLeafHost, TerminalActivityState) -> Void)?
     var onFocusChanged: ((TerminalLeafHost, Bool) -> Void)?
-    var onCloseRequested: ((TerminalLeafHost) -> Void)?
+    var onCloseRequested: ((TerminalLeafHost, Bool) -> Void)?
     var onOpenFileLink: ((URL, Int?, Int?) -> Void)?
 
     private var handledOpenURLInClick = false
@@ -445,8 +445,8 @@ private final class TerminalLeafHost:
         onFocusChanged?(self, focused)
     }
 
-    func terminalDidClose(processAlive _: Bool) {
-        onCloseRequested?(self)
+    func terminalDidClose(processAlive: Bool) {
+        onCloseRequested?(self, processAlive)
     }
 
     func terminalDidAttachSurface(_ surface: TerminalSurface) {

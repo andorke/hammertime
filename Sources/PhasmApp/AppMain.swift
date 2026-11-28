@@ -879,10 +879,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         focusTerminalWork(workspaceID: next.workspaceID, tabID: next.tabID)
     }
 
-    private func dirtyFileTabs() -> [(workspaceID: UUID, tabID: UUID, fileURL: URL)] {
+    private func dirtyFileTabs(in workspaceID: UUID? = nil) -> [(workspaceID: UUID, tabID: UUID, fileURL: URL)] {
         var result: [(workspaceID: UUID, tabID: UUID, fileURL: URL)] = []
         var seenTabIDs = Set<UUID>()
-        for workspace in appState.workspaces {
+        for workspace in appState.workspaces where workspaceID == nil || workspace.id == workspaceID {
             for group in workspace.mainPaneRoot.allTabGroups {
                 for tab in group.tabs {
                     if case .file = tab.kind, tab.isDirty, let fileURL = tab.fileURL, seenTabIDs.insert(tab.id).inserted {
@@ -1057,7 +1057,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let workspace = appState.activeWorkspace else { return }
         if mainAreaController.isTerminalFirstResponder,
            let pair = mainAreaController.activeTerminalTabAndLeaf(in: workspace) {
-            closeTerminalLeaf(tabID: pair.tabID, leafID: pair.leafID)
+            closeTerminalLeaf(tabID: pair.tabID, leafID: pair.leafID, requireConfirmation: true)
             return
         }
         guard let activeGroup = workspace.activeGroup,
@@ -1160,6 +1160,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func closeWorkspace(id workspaceID: UUID) {
+        guard confirmCloseWorkspace(id: workspaceID) else { return }
         if let watcher = fileWatchers.removeValue(forKey: workspaceID) {
             watcher.stop()
         }
@@ -1638,8 +1639,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.syncUI()
             }
         }
-        mainAreaController.onTerminalCloseLeaf = { [weak self] tabID, leafID in
-            self?.closeTerminalLeaf(tabID: tabID, leafID: leafID)
+        mainAreaController.onTerminalCloseLeaf = { [weak self] tabID, leafID, processAlive in
+            self?.closeTerminalLeaf(tabID: tabID, leafID: leafID, requireConfirmation: processAlive)
         }
         mainAreaController.onTerminalOpenFileLink = { [weak self] url, line, column in
             self?.appState.updateActiveWorkspace { context in
@@ -1664,6 +1665,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func closeTab(groupID: UUID, tabID: UUID) {
+        if let workspace = appState.activeWorkspace,
+           let tab = workspace.mainPaneRoot.tab(withID: tabID),
+           case .terminal(let session) = tab.kind,
+           !confirmCloseTerminal(session: session, closingPaneOnly: false) {
+            return
+        }
         diffCache.removeValue(forKey: tabID)
         appState.updateActiveWorkspace { context in
             _ = context.closeTab(id: tabID, inGroup: groupID)
@@ -1672,6 +1679,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func closeTerminalWork(workspaceID: UUID, tabID: UUID) {
+        if let workspace = appState.workspaces.first(where: { $0.id == workspaceID }),
+           let tab = workspace.mainPaneRoot.tab(withID: tabID),
+           case .terminal(let session) = tab.kind,
+           !confirmCloseTerminal(session: session, closingPaneOnly: false) {
+            return
+        }
         diffCache.removeValue(forKey: tabID)
         appState.updateWorkspace(id: workspaceID) { context in
             for group in context.mainPaneRoot.allTabGroups where group.tabs.contains(where: { $0.id == tabID }) {
@@ -2002,9 +2015,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainAreaController.requestTerminalFocus(tabID: pair.tabID, leafID: newLeafID)
     }
 
-    private func closeTerminalLeaf(tabID: UUID, leafID: UUID) {
+    private func closeTerminalLeaf(tabID: UUID, leafID: UUID, requireConfirmation: Bool = false) {
         guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) else {
             return
+        }
+        if requireConfirmation,
+           let tab = appState.workspaces[wsIndex].mainPaneRoot.tab(withID: tabID),
+           case .terminal(let session) = tab.kind {
+            let isMultiPane = session.splitRoot.leafSessionIDs.count > 1
+            guard confirmCloseTerminal(session: session, closingPaneOnly: isMultiPane) else {
+                return
+            }
         }
         let outcome = appState.workspaces[wsIndex].closeTerminalLeaf(tabID: tabID, leafID: leafID)
         switch outcome {
@@ -2022,6 +2043,53 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         case .notFound:
             return
+        }
+    }
+
+    private func confirmCloseTerminal(session: TerminalSession, closingPaneOnly: Bool) -> Bool {
+        let copy = TerminalCloseConfirmation.make(session: session, closingPaneOnly: closingPaneOnly)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = copy.title
+        alert.informativeText = copy.message
+        alert.addButton(withTitle: copy.confirmButtonTitle)
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.hideAppIcon()
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func confirmCloseWorkspace(id workspaceID: UUID) -> Bool {
+        guard let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) else {
+            return false
+        }
+        let dirtyTabs = dirtyFileTabs(in: workspaceID)
+        let summary = workspace.closeSummary(dirtyFileCountOverride: dirtyTabs.count)
+        let copy = WorkspaceCloseConfirmation.make(workspaceName: workspace.name, summary: summary)
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = copy.title
+        alert.informativeText = copy.message
+
+        if dirtyTabs.isEmpty {
+            alert.addButton(withTitle: "Close")
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            alert.hideAppIcon()
+            return alert.runModal() == .alertFirstButtonReturn
+        }
+
+        alert.addButton(withTitle: "Save & Close")
+        alert.addButton(withTitle: "Don't Save")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.hideAppIcon()
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return saveDirtyTabs(dirtyTabs)
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
         }
     }
 

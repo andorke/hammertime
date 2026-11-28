@@ -1010,6 +1010,65 @@ struct PhasmCoreTests {
             #expect(context.mainPaneRoot.tab(withID: termTab.id) == nil)
         }
     }
+
+    @Test("Terminal close confirmation copy formats single and multi-pane prompts")
+    func terminalCloseConfirmationCopy() {
+        let repo = URL(fileURLWithPath: "/tmp/repo-confirm")
+        var session = TerminalSession(title: "zsh", workingDirectory: repo)
+
+        let single = TerminalCloseConfirmation.make(session: session, closingPaneOnly: false)
+        #expect(single.title == "Close \"zsh\"?")
+        #expect(single.confirmButtonTitle == "Close Terminal")
+        #expect(single.message == "Closing this terminal will terminate any running process.")
+
+        session.splitRoot = session.splitRoot.splitting(
+            targetID: session.id,
+            axis: .vertical,
+            newSessionID: UUID()
+        )
+        let multiTab = TerminalCloseConfirmation.make(session: session, closingPaneOnly: false)
+        #expect(multiTab.title == "Close \"zsh\"?")
+        #expect(multiTab.confirmButtonTitle == "Close Terminal")
+        #expect(multiTab.message.contains("2 panes"))
+
+        let multiPane = TerminalCloseConfirmation.make(session: session, closingPaneOnly: true)
+        #expect(multiPane.title == "Close terminal pane in \"zsh\"?")
+        #expect(multiPane.confirmButtonTitle == "Close Pane")
+        #expect(multiPane.message.contains("2 panes"))
+    }
+
+    @Test("Workspace close summary and confirmation copy reflect terminals and dirty files")
+    func workspaceCloseSummaryAndConfirmationCopy() {
+        let repo = URL(fileURLWithPath: "/tmp/my-app")
+        var context = WorkspaceContext(rootURL: repo)
+
+        let emptyCopy = WorkspaceCloseConfirmation.make(
+            workspaceName: context.name,
+            summary: context.closeSummary()
+        )
+        #expect(emptyCopy.title == "Close workspace \"my-app\"?")
+        #expect(emptyCopy.message == "Are you sure you want to close this workspace?")
+
+        var session = TerminalSession(title: "Claude", workingDirectory: repo)
+        session.splitRoot = session.splitRoot.splitting(
+            targetID: session.id,
+            axis: .horizontal,
+            newSessionID: UUID()
+        )
+        context.openTab(MainTabItem(fileURL: repo, kind: .terminal(session)))
+        let termOnlySummary = context.closeSummary()
+        #expect(termOnlySummary == WorkspaceCloseSummary(terminalCount: 1, terminalPaneCount: 2, dirtyFileCount: 0))
+        let termOnlyCopy = WorkspaceCloseConfirmation.make(workspaceName: context.name, summary: termOnlySummary)
+        #expect(termOnlyCopy.message.contains("1 open terminal (2 panes)"))
+
+        let fileA = context.openFile(repo.appendingPathComponent("A.swift"))
+        context.markTabDirty(id: fileA.id, isDirty: true)
+        let bothSummary = context.closeSummary()
+        #expect(bothSummary == WorkspaceCloseSummary(terminalCount: 1, terminalPaneCount: 2, dirtyFileCount: 1))
+        let bothCopy = WorkspaceCloseConfirmation.make(workspaceName: context.name, summary: bothSummary)
+        #expect(bothCopy.message.contains("1 unsaved file"))
+        #expect(bothCopy.message.contains("1 open terminal (2 panes)"))
+    }
 }
 
 private func runShellGit(_ arguments: [String], in repoURL: URL) throws {
