@@ -26,6 +26,10 @@ final class MainAreaViewController: NSViewController {
     var onEditorTabCreated: ((UUID) -> Void)?
     var terminalTargetsProvider: ((UUID) -> [(tabID: UUID, title: String)])?
     var onSendEditorSelectionToTerminal: ((UUID, UUID) -> Void)?
+    var editorPluginActionsProvider: ((UUID, URL?) -> [PluginAction])?
+    var onRunEditorPluginAction: ((UUID, PluginAction) -> Void)?
+    var fileTreePluginActionsProvider: ((URL?) -> [PluginAction])?
+    var onRunFileTreePluginAction: ((PluginAction, URL?) -> Void)?
 
     var onStageHunk: ((GitFileDiff, Int) -> Void)?
     var onUnstageHunk: ((GitFileDiff, Int) -> Void)?
@@ -403,6 +407,31 @@ final class MainAreaViewController: NSViewController {
         return editorControllers[tabID]?.currentSelectionReference(workspaceRoot: workspace.rootURL)
     }
 
+    func activeEditorActionContext(in workspace: WorkspaceContext, socketPath: String?) -> PluginActionContextData? {
+        if isViewLoaded, let responder = view.window?.firstResponder as? NSView {
+            for (tabID, editor) in editorControllers where responder.isDescendant(of: editor.view) {
+                if workspace.mainPaneRoot.tab(withID: tabID) != nil {
+                    return editor.currentActionContext(workspaceRoot: workspace.rootURL, socketPath: socketPath)
+                }
+            }
+        }
+        guard let activeTab = workspace.activeTab, case .file = activeTab.kind else {
+            return nil
+        }
+        return editorControllers[activeTab.id]?.currentActionContext(
+            workspaceRoot: workspace.rootURL,
+            socketPath: socketPath
+        )
+    }
+
+    func editorActionContext(for tabID: UUID, in workspace: WorkspaceContext, socketPath: String?) -> PluginActionContextData? {
+        guard workspace.mainPaneRoot.tab(withID: tabID) != nil else { return nil }
+        return editorControllers[tabID]?.currentActionContext(
+            workspaceRoot: workspace.rootURL,
+            socketPath: socketPath
+        )
+    }
+
     func canSendEditorSelection(in workspace: WorkspaceContext) -> Bool {
         activeEditorSelectionReference(in: workspace) != nil
     }
@@ -553,6 +582,12 @@ final class MainAreaViewController: NSViewController {
         controller.onDidDeleteItems = { [weak self] urls in
             self?.onDidDeleteFileTreeItems?(urls)
         }
+        controller.pluginActionsProvider = { [weak self] targetURL in
+            self?.fileTreePluginActionsProvider?(targetURL) ?? []
+        }
+        controller.onRunPluginAction = { [weak self] action, targetURL in
+            self?.onRunFileTreePluginAction?(action, targetURL)
+        }
         addChild(controller)
         projectTreeControllers[tabID] = controller
         return controller
@@ -581,6 +616,12 @@ final class MainAreaViewController: NSViewController {
         }
         controller.onSendSelectionToTerminal = { [weak self] targetTerminalTabID in
             self?.onSendEditorSelectionToTerminal?(tab.id, targetTerminalTabID)
+        }
+        controller.pluginActionsProvider = { [weak self] fileURL in
+            self?.editorPluginActionsProvider?(tab.id, fileURL) ?? []
+        }
+        controller.onRunPluginAction = { [weak self] action in
+            self?.onRunEditorPluginAction?(tab.id, action)
         }
         addChild(controller)
         editorControllers[tab.id] = controller

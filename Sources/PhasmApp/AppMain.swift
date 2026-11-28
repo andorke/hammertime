@@ -3,10 +3,12 @@ import PhasmCore
 
 @main
 @MainActor
-final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var windowController: MainWindowController?
     private var pendingOpenURLs: [URL] = []
     private var claudeHooksSeparatorItem: NSMenuItem?
+    private var terminalMenu: NSMenu?
+    private var pluginHookMenuItems: [NSMenuItem] = []
 
     static func main() {
         let app = NSApplication.shared
@@ -169,6 +171,20 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.toggleCodexHooks(menuItem: sender as? NSMenuItem)
     }
 
+    @objc private func showCommandPalette(_ sender: Any?) {
+        windowController?.showCommandPalette()
+    }
+
+    @objc private func runPluginAgentInstallHooks(_ sender: NSMenuItem) {
+        guard let agent = sender.representedObject as? AgentPreset else { return }
+        windowController?.runPluginAgentHooks(agent: agent, install: true)
+    }
+
+    @objc private func runPluginAgentUninstallHooks(_ sender: NSMenuItem) {
+        guard let agent = sender.representedObject as? AgentPreset else { return }
+        windowController?.runPluginAgentHooks(agent: agent, install: false)
+    }
+
     @objc private func openProjectTree(_ sender: Any?) {
         windowController?.openProjectTreeInActiveWorkspace()
     }
@@ -293,6 +309,13 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
         let viewMenuItem = NSMenuItem()
         let viewMenu = NSMenu(title: "View")
+        let commandPaletteItem = viewMenu.addItem(
+            withTitle: "Command Palette...",
+            action: #selector(showCommandPalette(_:)),
+            keyEquivalent: "p"
+        )
+        commandPaletteItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
         viewMenu.addItem(withTitle: "Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
         viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
@@ -357,6 +380,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             action: #selector(toggleCodexHooks(_:)),
             keyEquivalent: ""
         )
+        terminalMenu.delegate = self
+        self.terminalMenu = terminalMenu
         terminalMenuItem.submenu = terminalMenu
         mainMenu.addItem(terminalMenuItem)
 
@@ -406,7 +431,52 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             menuItem.state = .off
             return enabled
         }
+        if menuItem.action == #selector(runPluginAgentInstallHooks(_:))
+            || menuItem.action == #selector(runPluginAgentUninstallHooks(_:)) {
+            return windowController?.isAgentControlEnabled ?? false
+        }
         return true
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === terminalMenu else { return }
+        for item in pluginHookMenuItems {
+            menu.removeItem(item)
+        }
+        pluginHookMenuItems.removeAll()
+
+        guard windowController?.isAgentControlEnabled == true else { return }
+        let hookAgents = windowController?.pluginAgentsWithHooks() ?? []
+        guard !hookAgents.isEmpty else { return }
+
+        let sep = NSMenuItem.separator()
+        menu.addItem(sep)
+        pluginHookMenuItems.append(sep)
+
+        for agent in hookAgents {
+            if agent.installHooksCommand != nil {
+                let installItem = NSMenuItem(
+                    title: "Install \(agent.name) Hooks",
+                    action: #selector(runPluginAgentInstallHooks(_:)),
+                    keyEquivalent: ""
+                )
+                installItem.target = self
+                installItem.representedObject = agent
+                menu.addItem(installItem)
+                pluginHookMenuItems.append(installItem)
+            }
+            if agent.uninstallHooksCommand != nil {
+                let uninstallItem = NSMenuItem(
+                    title: "Uninstall \(agent.name) Hooks",
+                    action: #selector(runPluginAgentUninstallHooks(_:)),
+                    keyEquivalent: ""
+                )
+                uninstallItem.target = self
+                uninstallItem.representedObject = agent
+                menu.addItem(uninstallItem)
+                pluginHookMenuItems.append(uninstallItem)
+            }
+        }
     }
 }
 
@@ -439,6 +509,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let mainAreaController = MainAreaViewController()
     private let quickOpenController = QuickOpenPanelController()
     private let findInFilesController = FindInFilesPanelController()
+    private let commandPaletteController = CommandPalettePanelController()
 
     private lazy var leftItem: NSSplitViewItem = {
         let item = NSSplitViewItem(viewController: leftController)
@@ -548,6 +619,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         shutdownServices()
         saveStateImmediately()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard hasFinishedInit else { return }
+        refreshActiveGitState()
+        if let activeWorkspace = appState.activeWorkspace {
+            refreshOpenDiffTabs(in: activeWorkspace)
+        }
     }
 
     func confirmTermination() -> Bool {
@@ -708,6 +787,49 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         } catch {
             showErrorAlert(error)
+        }
+    }
+
+    func pluginAgentsWithHooks() -> [AgentPreset] {
+        activeConfig.agents.filter {
+            $0.installHooksCommand != nil || $0.uninstallHooksCommand != nil
+        }
+    }
+
+    func runPluginAgentHooks(agent: AgentPreset, install: Bool) {
+        guard isAgentControlEnabled else { return }
+        guard let command = install ? agent.installHooksCommand : agent.uninstallHooksCommand else { return }
+        let workspaceRoot = appState.activeWorkspace?.rootURL
+        let socketPath = controlServer?.socketURL.path
+        let cliPath = resolvePhasmCLIPath()
+
+        Task {
+            do {
+                let result = try await PluginActionService.runHookCommand(
+                    command,
+                    agent: agent,
+                    workspaceRoot: workspaceRoot,
+                    socketPath: socketPath,
+                    cliPath: cliPath
+                )
+                await MainActor.run {
+                    let actionWord = install ? "Installed" : "Uninstalled"
+                    let output = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let message = output.isEmpty
+                        ? "\(agent.name) hooks \(actionWord.lowercased()) successfully."
+                        : output
+                    self.showAlert(title: "\(agent.name) Hooks \(actionWord)", message: message)
+                }
+            } catch {
+                await MainActor.run {
+                    let actionWord = install ? "Install" : "Uninstall"
+                    self.showAlert(
+                        title: "Failed to \(actionWord) \(agent.name) Hooks",
+                        message: error.localizedDescription,
+                        style: .warning
+                    )
+                }
+            }
         }
     }
 
@@ -1103,6 +1225,121 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             rootURL: workspace.rootURL,
             ignoredDirectories: activeConfig.ignoredDirectories
         )
+    }
+
+    func showCommandPalette() {
+        let workspace = appState.activeWorkspace
+        let socketPath = controlServer?.socketURL.path
+        let context: PluginActionContextData
+        if let workspace,
+           let editorContext = mainAreaController.activeEditorActionContext(in: workspace, socketPath: socketPath) {
+            context = editorContext
+        } else {
+            context = PluginActionContextData(
+                workspaceRoot: workspace?.rootURL,
+                socketPath: socketPath
+            )
+        }
+
+        var activeContexts: Set<PluginActionContext> = [.global]
+        if context.fileURL != nil {
+            activeContexts.insert(.editor)
+        }
+        let matching = activeConfig.actions.filter {
+            $0.matches(contexts: activeContexts, fileURL: context.fileURL)
+        }
+        commandPaletteController.show(relativeTo: window, actions: matching)
+    }
+
+    private func runPluginActionFromPalette(_ action: PluginAction) {
+        let workspace = appState.activeWorkspace
+        let socketPath = controlServer?.socketURL.path
+        let context: PluginActionContextData
+        if let workspace,
+           let editorContext = mainAreaController.activeEditorActionContext(in: workspace, socketPath: socketPath) {
+            context = editorContext
+        } else {
+            context = PluginActionContextData(
+                workspaceRoot: workspace?.rootURL,
+                socketPath: socketPath
+            )
+        }
+        runPluginAction(action, context: context)
+    }
+
+    private func runEditorPluginAction(editorTabID: UUID, action: PluginAction) {
+        guard let workspace = appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: editorTabID) != nil }) else {
+            return
+        }
+        let context = mainAreaController.editorActionContext(
+            for: editorTabID,
+            in: workspace,
+            socketPath: controlServer?.socketURL.path
+        ) ?? PluginActionContextData(
+            workspaceRoot: workspace.rootURL,
+            socketPath: controlServer?.socketURL.path
+        )
+        runPluginAction(action, context: context)
+    }
+
+    private func runFileTreePluginAction(_ action: PluginAction, targetURL: URL?) {
+        let workspace = appState.activeWorkspace
+        let context = PluginActionContextData(
+            workspaceRoot: workspace?.rootURL,
+            fileURL: targetURL,
+            socketPath: controlServer?.socketURL.path
+        )
+        runPluginAction(action, context: context)
+    }
+
+    private func runPluginAction(_ action: PluginAction, context: PluginActionContextData) {
+        if action.inTerminal {
+            let cmd = PluginActionService.terminalCommand(for: action, context: context)
+            if let workspace = appState.activeWorkspace,
+               let tabID = workspace.preferredTerminalTabID() {
+                _ = pasteTextToTerminal(cmd + "\n", tabID: tabID, in: workspace.id)
+                return
+            }
+
+            if appState.activeWorkspace == nil {
+                _ = openOrSelectWorkspace(
+                    context.workspaceRoot ?? FileManager.default.homeDirectoryForCurrentUser,
+                    openDefaultTreeIfEmpty: false
+                )
+            }
+            guard let workspace = appState.activeWorkspace else { return }
+            let session = TerminalSession(
+                title: action.name,
+                workingDirectory: context.workspaceRoot ?? workspace.rootURL,
+                foregroundProcess: action.name,
+                activity: .running,
+                initialCommand: cmd
+            )
+            var createdTabID: UUID?
+            appState.updateActiveWorkspace { ctx in
+                let tab = ctx.openTerminal(session)
+                createdTabID = tab.id
+            }
+            syncUI()
+            if let createdTabID {
+                mainAreaController.requestTerminalFocus(tabID: createdTabID, leafID: session.id)
+            }
+            return
+        }
+
+        Task {
+            do {
+                _ = try await PluginActionService.runBackground(action: action, context: context)
+            } catch {
+                await MainActor.run {
+                    self.showAlert(
+                        title: "Action Failed: \(action.name)",
+                        message: error.localizedDescription,
+                        style: .warning
+                    )
+                }
+            }
+        }
     }
 
     func saveActiveFile() {
@@ -1789,6 +2026,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainAreaController.onSendEditorSelectionToTerminal = { [weak self] editorTabID, targetTerminalTabID in
             self?.sendEditorSelectionToTerminal(editorTabID: editorTabID, targetTerminalTabID: targetTerminalTabID)
         }
+        mainAreaController.editorPluginActionsProvider = { [weak self] editorTabID, fileURL in
+            guard let self else { return [] }
+            let config: PhasmConfig
+            if let workspace = self.appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: editorTabID) != nil }),
+               let wsConfig = self.configs[workspace.id] {
+                config = wsConfig
+            } else {
+                config = self.activeConfig
+            }
+            return config.actions.filter { $0.matches(context: .editor, fileURL: fileURL) }
+        }
+        mainAreaController.onRunEditorPluginAction = { [weak self] editorTabID, action in
+            self?.runEditorPluginAction(editorTabID: editorTabID, action: action)
+        }
+        mainAreaController.fileTreePluginActionsProvider = { [weak self] targetURL in
+            guard let self else { return [] }
+            return self.activeConfig.actions.filter { $0.matches(context: .fileTree, fileURL: targetURL) }
+        }
+        mainAreaController.onRunFileTreePluginAction = { [weak self] action, targetURL in
+            self?.runFileTreePluginAction(action, targetURL: targetURL)
+        }
         mainAreaController.onStageHunk = { [weak self] diff, hunkIndex in
             self?.applyHunk(diff: diff, hunkIndex: hunkIndex, cached: true, reverse: false)
         }
@@ -1880,6 +2138,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 context.openFile(match.url, line: match.line, column: match.column)
             }
             self?.syncUI()
+        }
+
+        commandPaletteController.onSelectAction = { [weak self] action in
+            self?.runPluginActionFromPalette(action)
         }
     }
 
@@ -2314,6 +2576,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
            let settingsURL = writeClaudeHookSettings(sessionID: sessionID, phasmPath: phasmPath) {
             launchCommand = ClaudeHooksConfig.commandWithSettings(launchCommand, settingsFilePath: settingsURL.path)
         }
+        var envPreset = preset
+        envPreset.command = launchCommand
+        launchCommand = PluginActionService.agentLaunchCommand(for: envPreset)
         let session = TerminalSession(
             id: sessionID,
             title: preset.name,

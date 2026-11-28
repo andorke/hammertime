@@ -8,6 +8,8 @@ final class ProjectTreeViewController: NSViewController {
     var onWillMutatePaths: (([URL]) -> Void)?
     var onDidRenameItem: ((URL, URL) -> Void)?
     var onDidDeleteItems: (([URL]) -> Void)?
+    var pluginActionsProvider: ((URL?) -> [PluginAction])?
+    var onRunPluginAction: ((PluginAction, URL?) -> Void)?
 
     private let pathBar = NSView()
     private let pathLabel = NSTextField(labelWithString: "")
@@ -1030,6 +1032,26 @@ extension ProjectTreeViewController: NSMenuDelegate {
         openInItem.submenu = openInSubmenu
         menu.addItem(openInItem)
 
+        let primaryTargetURL = targets.first?.node.url ?? currentRootURL
+        let pluginActions = pluginActionsProvider?(primaryTargetURL) ?? []
+        if !pluginActions.isEmpty {
+            let pluginItem = NSMenuItem(title: "Plugin Actions", action: nil, keyEquivalent: "")
+            let pluginSubmenu = NSMenu(title: "Plugin Actions")
+            pluginSubmenu.autoenablesItems = false
+            for action in pluginActions {
+                let item = NSMenuItem(
+                    title: action.name,
+                    action: #selector(contextRunPluginAction(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = action
+                pluginSubmenu.addItem(item)
+            }
+            pluginItem.submenu = pluginSubmenu
+            menu.addItem(pluginItem)
+        }
+
         menu.addItem(.separator())
 
         if hasDirectoryTarget || !hasTargets {
@@ -1047,6 +1069,12 @@ extension ProjectTreeViewController: NSMenuDelegate {
         let reloadItem = NSMenuItem(title: "Reload from Disk", action: #selector(contextReloadFromDisk), keyEquivalent: "")
         reloadItem.target = self
         menu.addItem(reloadItem)
+    }
+
+    @objc private func contextRunPluginAction(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? PluginAction else { return }
+        let targetURL = activeContextNodes.first?.node.url ?? currentRootURL
+        onRunPluginAction?(action, targetURL)
     }
 }
 

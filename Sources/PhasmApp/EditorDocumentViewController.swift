@@ -13,6 +13,8 @@ final class EditorDocumentViewController: NSViewController {
     var onActivate: (() -> Void)?
     var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
     var onSendSelectionToTerminal: ((UUID) -> Void)?
+    var pluginActionsProvider: ((URL?) -> [PluginAction])?
+    var onRunPluginAction: ((PluginAction) -> Void)?
 
     let tabID: UUID
 
@@ -260,6 +262,27 @@ final class EditorDocumentViewController: NSViewController {
             workspaceRoot: workspaceRoot,
             utf16Range: safeRange,
             in: text
+        )
+    }
+
+    func currentActionContext(workspaceRoot: URL?, socketPath: String?) -> PluginActionContextData {
+        let text = textView.text ?? ""
+        let nsText = text as NSString
+        let selected = textView.selectedRange()
+        let safeRange = selected.location == NSNotFound ? NSRange(location: 0, length: 0) : selected
+        let clampedStart = max(0, min(safeRange.location, nsText.length))
+        let clampedLength = max(0, min(safeRange.length, nsText.length - clampedStart))
+        let clampedRange = NSRange(location: clampedStart, length: clampedLength)
+
+        let lineRange = InlineReviewFormatter.lineRange(for: clampedRange, in: text)
+        let selectionText = clampedRange.length > 0 ? nsText.substring(with: clampedRange) : nil
+
+        return PluginActionContextData(
+            workspaceRoot: workspaceRoot,
+            fileURL: fileURL,
+            line: lineRange.lowerBound,
+            selection: selectionText,
+            socketPath: socketPath
         )
     }
 
@@ -787,6 +810,35 @@ final class EditorDocumentViewController: NSViewController {
             menu.addItem(.separator())
         }
         menu.addItem(makeSendToTerminalMenuItem())
+        if let pluginActionsItem = makePluginActionsMenuItem() {
+            menu.addItem(pluginActionsItem)
+        }
+    }
+
+    private func makePluginActionsMenuItem() -> NSMenuItem? {
+        let actions = pluginActionsProvider?(fileURL) ?? []
+        guard !actions.isEmpty else { return nil }
+
+        let parentItem = NSMenuItem(title: "Plugin Actions", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Plugin Actions")
+        submenu.autoenablesItems = false
+        for action in actions {
+            let item = NSMenuItem(
+                title: action.name,
+                action: #selector(runPluginActionMenuItemTapped(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = action
+            submenu.addItem(item)
+        }
+        parentItem.submenu = submenu
+        return parentItem
+    }
+
+    @objc private func runPluginActionMenuItemTapped(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? PluginAction else { return }
+        onRunPluginAction?(action)
     }
 
     private func makeSendToTerminalMenuItem() -> NSMenuItem {

@@ -1,0 +1,299 @@
+import Foundation
+
+public enum PluginActionContext: String, Sendable, Equatable, CaseIterable, Hashable {
+    case editor
+    case fileTree = "file_tree"
+    case global
+
+    public static func parse(_ raw: String) -> PluginActionContext? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        {
+        case "editor":
+            return .editor
+        case "file_tree", "filetree", "project_tree", "tree":
+            return .fileTree
+        case "global", "palette", "command_palette":
+            return .global
+        default:
+            return nil
+        }
+    }
+}
+
+public struct PluginAction: Identifiable, Sendable, Equatable {
+    public let id: String
+    public var name: String
+    public var command: String
+    public var args: [String]
+    public var contexts: [PluginActionContext]
+    public var extensions: [String]
+    public var inTerminal: Bool
+    public var pluginDirectory: URL?
+
+    public init(
+        id: String? = nil,
+        name: String,
+        command: String,
+        args: [String] = [],
+        contexts: [PluginActionContext] = [],
+        extensions: [String] = [],
+        inTerminal: Bool = false,
+        pluginDirectory: URL? = nil
+    ) {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitID = id?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let explicitID, !explicitID.isEmpty {
+            self.id = explicitID
+        } else {
+            self.id = AgentPreset.makeID(from: trimmedName)
+        }
+        self.name = trimmedName
+        self.command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.args = args
+        self.contexts = contexts
+        self.extensions = FormatterPreset.normalizeExtensions(extensions)
+        self.inTerminal = inTerminal
+        self.pluginDirectory = pluginDirectory?.standardizedFileURL
+    }
+
+    public func matches(context: PluginActionContext, fileURL: URL?) -> Bool {
+        matches(contexts: [context], fileURL: fileURL)
+    }
+
+    public func matches(contexts activeContexts: Set<PluginActionContext>, fileURL: URL?) -> Bool {
+        if !contexts.isEmpty && !contexts.contains(where: { activeContexts.contains($0) }) {
+            return false
+        }
+        if !extensions.isEmpty {
+            guard let fileURL else { return false }
+            let ext = FormatterPreset.normalizeExtension(fileURL.pathExtension)
+            guard !ext.isEmpty, extensions.contains(ext) else { return false }
+        }
+        return true
+    }
+}
+
+public struct PhasmPlugin: Identifiable, Sendable, Equatable {
+    public let id: String
+    public var name: String
+    public var version: String?
+    public var description: String?
+    public var enabled: Bool
+    public var directory: URL
+    public var theme: PhasmTheme?
+    public var agents: [AgentPreset]
+    public var formatters: [FormatterPreset]
+    public var actions: [PluginAction]
+
+    public init(
+        id: String,
+        name: String,
+        version: String? = nil,
+        description: String? = nil,
+        enabled: Bool = true,
+        directory: URL,
+        theme: PhasmTheme? = nil,
+        agents: [AgentPreset] = [],
+        formatters: [FormatterPreset] = [],
+        actions: [PluginAction] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.version = version
+        self.description = description
+        self.enabled = enabled
+        self.directory = directory.standardizedFileURL
+        self.theme = theme
+        self.agents = agents
+        self.formatters = formatters
+        self.actions = actions
+    }
+}
+
+public enum PhasmPluginLoader {
+    public static var defaultGlobalPluginsDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/phasm/plugins", isDirectory: true)
+    }
+
+    public static func projectPluginsDirectory(for projectRoot: URL) -> URL {
+        projectRoot.standardizedFileURL
+            .appendingPathComponent(".phasm/plugins", isDirectory: true)
+    }
+
+    public static func discoverPlugins(
+        in pluginsDirectory: URL,
+        fileManager: FileManager = .default
+    ) -> [PhasmPlugin] {
+        let root = pluginsDirectory.standardizedFileURL
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let directories = entries
+            .filter { url in
+                var isDir: ObjCBool = false
+                return fileManager.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+            }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        var plugins: [PhasmPlugin] = []
+        for dir in directories {
+            let manifestURL = dir.appendingPathComponent("plugin.toml")
+            guard fileManager.fileExists(atPath: manifestURL.path),
+                  let contents = try? String(contentsOf: manifestURL, encoding: .utf8),
+                  let plugin = parse(toml: contents, directory: dir),
+                  plugin.enabled else {
+                continue
+            }
+            plugins.append(plugin)
+        }
+        return plugins
+    }
+
+    public static func parse(toml: String, directory: URL) -> PhasmPlugin? {
+        let parsed = PhasmConfigLoader.parseTOML(toml)
+        guard !parsed.hasSyntaxError else { return nil }
+
+        let standardizedDir = directory.standardizedFileURL
+        let folderName = standardizedDir.lastPathComponent
+
+        var pluginID = AgentPreset.makeID(from: folderName)
+        var pluginName = folderName
+        var version: String?
+        var description: String?
+        var enabled = true
+        var theme: PhasmTheme?
+
+        for (section, key, rawValue) in parsed.entries {
+            let cleanSection = section.replacingOccurrences(of: "_", with: "").lowercased()
+            let cleanKey = key.replacingOccurrences(of: "_", with: "").lowercased()
+
+            if cleanSection == "plugin" {
+                switch cleanKey {
+                case "id":
+                    if let str = PhasmConfigLoader.parseString(rawValue)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty {
+                        pluginID = str
+                    }
+                case "name":
+                    if let str = PhasmConfigLoader.parseString(rawValue)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty {
+                        pluginName = str
+                    }
+                case "version":
+                    if let str = PhasmConfigLoader.parseString(rawValue)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty {
+                        version = str
+                    }
+                case "description":
+                    if let str = PhasmConfigLoader.parseString(rawValue)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !str.isEmpty {
+                        description = str
+                    }
+                case "enabled":
+                    if let flag = PhasmConfigLoader.parseBool(rawValue) {
+                        enabled = flag
+                    }
+                case "theme":
+                    if let str = PhasmConfigLoader.parseString(rawValue),
+                       let parsedTheme = PhasmTheme(rawValue: str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                        theme = parsedTheme
+                    }
+                default:
+                    break
+                }
+            } else if cleanSection.isEmpty && cleanKey == "theme" {
+                if let str = PhasmConfigLoader.parseString(rawValue),
+                   let parsedTheme = PhasmTheme(rawValue: str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) {
+                    theme = parsedTheme
+                }
+            }
+        }
+
+        let agents = PhasmConfigLoader.buildAgents(
+            from: parsed.agentTables,
+            pluginDirectory: standardizedDir
+        )
+        let formatters = PhasmConfigLoader.buildFormatters(
+            from: parsed.formatterTables,
+            pluginDirectory: standardizedDir
+        ).map(\.preset)
+        let actions = PhasmConfigLoader.buildActions(
+            from: parsed.actionTables,
+            pluginDirectory: standardizedDir
+        )
+
+        return PhasmPlugin(
+            id: pluginID,
+            name: pluginName,
+            version: version,
+            description: description,
+            enabled: enabled,
+            directory: standardizedDir,
+            theme: theme,
+            agents: agents,
+            formatters: formatters,
+            actions: actions
+        )
+    }
+
+    public static func apply(_ plugin: PhasmPlugin, to config: inout PhasmConfig) {
+        guard plugin.enabled else { return }
+
+        if let theme = plugin.theme {
+            config.theme = theme
+        }
+        for agent in plugin.agents {
+            PhasmConfigLoader.upsertAgent(agent, into: &config)
+        }
+        for formatter in plugin.formatters {
+            PhasmConfigLoader.upsertFormatter(formatter, into: &config)
+        }
+        for action in plugin.actions {
+            PhasmConfigLoader.upsertAction(action, into: &config)
+        }
+        config.plugins.append(plugin)
+    }
+
+    public static func resolveRelativeExecutablePath(_ command: String, relativeTo pluginDirectory: URL) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("./") || trimmed.hasPrefix("../") else {
+            return trimmed
+        }
+        return pluginDirectory.standardizedFileURL
+            .appendingPathComponent(trimmed)
+            .standardizedFileURL
+            .path
+    }
+
+    public static func resolveRelativeShellCommand(_ command: String, relativeTo pluginDirectory: URL) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("./") || trimmed.hasPrefix("../") else {
+            return trimmed
+        }
+
+        if let splitIndex = trimmed.firstIndex(where: { $0.isWhitespace }) {
+            let firstToken = String(trimmed[..<splitIndex])
+            let remainder = String(trimmed[splitIndex...])
+            let resolvedPath = pluginDirectory.standardizedFileURL
+                .appendingPathComponent(firstToken)
+                .standardizedFileURL
+                .path
+            return PluginActionService.shellQuote(resolvedPath) + remainder
+        } else {
+            let resolvedPath = pluginDirectory.standardizedFileURL
+                .appendingPathComponent(trimmed)
+                .standardizedFileURL
+                .path
+            return PluginActionService.shellQuote(resolvedPath)
+        }
+    }
+}
