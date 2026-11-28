@@ -126,6 +126,13 @@ enum PhasmColors {
         )
     }
 
+    static var bracketMatchHighlight: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.16),
+            light: NSColor.black.withAlphaComponent(0.12)
+        )
+    }
+
     static var textPrimary: NSColor {
         dynamic(
             dark: NSColor(srgbRed: 0.9490, green: 0.9490, blue: 0.9608, alpha: 1),

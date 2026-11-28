@@ -1188,6 +1188,501 @@ struct PhasmCoreTests {
         _ = workspace.closeTab(id: term2.id)
         #expect(workspace.preferredTerminalTabID() == nil)
     }
+
+    @Test("PhasmConfig parses [[formatters]], normalizes extensions, and applies project overrides")
+    func phasmConfigFormattersParsingAndOverrides() throws {
+        let defaultConfig = PhasmConfig()
+        #expect(defaultConfig.formatOnSave == true)
+        #expect(defaultConfig.formatters.isEmpty)
+
+        let globalTOML = """
+        format_on_save = true
+
+        [[formatters]]
+        name = "Prettier"
+        extensions = [".TS", " tsx ", "ts", "..JS"]
+        command = "prettier"
+        args = ["--stdin-filepath", "{file}"]
+
+        [[formatters]]
+        extensions = ["swift"]
+        command = "/usr/local/bin/swift-format"
+        args = ["format"]
+        on_save = false
+
+        [[formatters]]
+        extensions = ["py"]
+        command = ""
+
+        [[formatters]]
+        extensions = [".", "  "]
+        command = "black"
+        """
+
+        let projectTOML = """
+        [editor]
+        format_on_save = true
+
+        [[formatters]]
+        name = "Prettier"
+        extensions = ["ts", "tsx"]
+        command = "node_modules/.bin/prettier"
+        args = ["--stdin-filepath", "{relative_path}"]
+
+        [[formatters]]
+        id = "rustfmt"
+        extensions = [".rs"]
+        command = "rustfmt"
+        """
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-formatter-config-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let globalURL = tempDir.appendingPathComponent("config.toml")
+        let projectDir = tempDir.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        let projectConfigURL = projectDir.appendingPathComponent(".phasm.toml")
+
+        try globalTOML.write(to: globalURL, atomically: true, encoding: .utf8)
+        try projectTOML.write(to: projectConfigURL, atomically: true, encoding: .utf8)
+
+        let config = PhasmConfigLoader.load(globalURL: globalURL, projectRoot: projectDir)
+        #expect(config.formatOnSave == true)
+        #expect(config.formatters.count == 3)
+
+        // Global Prettier replaced by project Prettier (matched by explicit name)
+        let prettier = config.formatter(
+            for: projectDir.appendingPathComponent("src/App.TSX"),
+            forSave: true
+        )
+        #expect(prettier?.command == "node_modules/.bin/prettier")
+        #expect(prettier?.extensions == ["ts", "tsx"])
+        #expect(prettier?.args == ["--stdin-filepath", "{relative_path}"])
+        #expect(config.formatter(for: projectDir.appendingPathComponent("legacy.js"), forSave: false) == nil)
+
+        // Swift formatter has default name from command basename and on_save = false
+        let swiftManual = config.formatter(
+            for: projectDir.appendingPathComponent("Sources/Main.swift"),
+            forSave: false
+        )
+        #expect(swiftManual?.name == "swift-format")
+        #expect(swiftManual?.onSave == false)
+        #expect(config.formatter(for: projectDir.appendingPathComponent("Sources/Main.swift"), forSave: true) == nil)
+
+        // Rust formatter appended with explicit id
+        let rustFormatter = config.formatter(
+            for: projectDir.appendingPathComponent("src/lib.rs"),
+            forSave: true
+        )
+        #expect(rustFormatter?.id == "rustfmt")
+        #expect(rustFormatter?.name == "rustfmt")
+
+        // Global format_on_save = false disables all forSave lookups while keeping manual format
+        var disabledSaveConfig = config
+        PhasmConfigLoader.apply(toml: "[editor]\nformat_on_save = false\n", to: &disabledSaveConfig)
+        #expect(disabledSaveConfig.formatOnSave == false)
+        #expect(disabledSaveConfig.formatter(for: projectDir.appendingPathComponent("src/lib.rs"), forSave: true) == nil)
+        #expect(disabledSaveConfig.formatter(for: projectDir.appendingPathComponent("src/lib.rs"), forSave: false)?.id == "rustfmt")
+
+        // Last matching entry wins when project adds a second formatter for an extension
+        PhasmConfigLoader.apply(
+            toml: """
+            [[formatters]]
+            id = "biome"
+            extensions = ["ts"]
+            command = "biome"
+            """,
+            to: &disabledSaveConfig
+        )
+        #expect(disabledSaveConfig.formatter(for: projectDir.appendingPathComponent("src/index.ts"), forSave: false)?.id == "biome")
+    }
+
+    @Test("CLIFormatterService expands placeholders and resolves executables")
+    func cliFormatterPlaceholdersAndResolution() {
+        let root = URL(fileURLWithPath: "/tmp/phasm-workspace")
+        let fileURL = root.appendingPathComponent("Sources/App.swift")
+
+        let expanded = CLIFormatterService.expandArguments(
+            ["--file", "{file}", "--path={path}", "--rel={relative_path}", "--root", "{root}"],
+            fileURL: fileURL,
+            workspaceRoot: root
+        )
+        #expect(expanded == [
+            "--file", "/tmp/phasm-workspace/Sources/App.swift",
+            "--path=/tmp/phasm-workspace/Sources/App.swift",
+            "--rel=Sources/App.swift",
+            "--root", "/tmp/phasm-workspace",
+        ])
+
+        let localBin = CLIFormatterService.resolveExecutable(
+            command: "node_modules/.bin/prettier",
+            workspaceRoot: root,
+            environment: [:],
+            isExecutableFile: { $0 == "/tmp/phasm-workspace/node_modules/.bin/prettier" },
+            loginShellPathProvider: { nil }
+        )
+        #expect(localBin?.path == "/tmp/phasm-workspace/node_modules/.bin/prettier")
+
+        let pathBin = CLIFormatterService.resolveExecutable(
+            command: "myfmt",
+            workspaceRoot: root,
+            environment: ["PATH": "/custom/bin:/usr/bin"],
+            isExecutableFile: { $0 == "/custom/bin/myfmt" },
+            loginShellPathProvider: { nil }
+        )
+        #expect(pathBin?.path == "/custom/bin/myfmt")
+
+        let missing = CLIFormatterService.resolveExecutable(
+            command: "nonexistent-formatter-binary",
+            workspaceRoot: root,
+            environment: ["PATH": "/custom/bin"],
+            isExecutableFile: { _ in false },
+            loginShellPathProvider: { nil }
+        )
+        #expect(missing == nil)
+    }
+
+    @Test("CLIFormatterService executes stdin/stdout formatter and reports errors")
+    func cliFormatterExecutionAndErrors() async throws {
+        let root = FileManager.default.temporaryDirectory
+        let fileURL = root.appendingPathComponent("sample.txt")
+
+        let upperFormatter = FormatterPreset(
+            name: "Uppercase",
+            extensions: ["txt"],
+            command: "/usr/bin/tr",
+            args: ["a-z", "A-Z"]
+        )
+        let formatted = try await CLIFormatterService.format(
+            text: "hello phasm\n",
+            fileURL: fileURL,
+            workspaceRoot: root,
+            formatter: upperFormatter
+        )
+        #expect(formatted == "HELLO PHASM\n")
+
+        let failingFormatter = FormatterPreset(
+            name: "Failing",
+            extensions: ["txt"],
+            command: "/bin/sh",
+            args: ["-c", "echo 'syntax error on line 1' >&2; exit 2"]
+        )
+        do {
+            _ = try await CLIFormatterService.format(
+                text: "broken",
+                fileURL: fileURL,
+                workspaceRoot: root,
+                formatter: failingFormatter
+            )
+            Issue.record("Expected nonZeroExit error")
+        } catch let error as CLIFormatterError {
+            guard case .nonZeroExit(let code, let stderr) = error else {
+                Issue.record("Unexpected error case: \(error)")
+                return
+            }
+            #expect(code == 2)
+            #expect(stderr.contains("syntax error on line 1"))
+        }
+
+        let missingFormatter = FormatterPreset(
+            name: "Missing",
+            extensions: ["txt"],
+            command: "/nonexistent/phasm-missing-formatter"
+        )
+        do {
+            _ = try await CLIFormatterService.format(
+                text: "hello",
+                fileURL: fileURL,
+                workspaceRoot: root,
+                formatter: missingFormatter
+            )
+            Issue.record("Expected executableNotFound error")
+        } catch let error as CLIFormatterError {
+            #expect(error == .executableNotFound(command: "/nonexistent/phasm-missing-formatter"))
+        }
+    }
+
+    // MARK: - GitGutterDiff Tests
+
+    @Test("GitGutterDiff maps added, modified, and deleted hunks accurately")
+    func gitGutterDiffMapsAllLineKinds() {
+        let unifiedDiff = """
+        diff --git a/sample.swift b/sample.swift
+        index 1111111..2222222 100644
+        --- a/sample.swift
+        +++ b/sample.swift
+        @@ -1,4 +1,3 @@
+        -deletedAtBOF
+         line1
+         line2
+         line3
+        @@ -10,4 +9,6 @@
+         ctxBefore
+        -oldA
+        -oldB
+        +modA
+        +modB
+        +extraAdded
+         ctxMid
+        +standaloneAdded
+         ctxAfter
+        @@ -20,4 +21,3 @@
+         keep1
+        -removedMid1
+        -removedMid2
+         keep2
+        @@ -30,3 +30,2 @@
+         tail1
+         tail2
+        -deletedAtEOF
+        """
+
+        guard let fileDiff = GitDiffParser.parseSingle(unifiedDiff) else {
+            Issue.record("Expected parsed diff")
+            return
+        }
+
+        let markers = GitGutterDiff.markers(from: fileDiff)
+        #expect(markers[1] == .deleted)
+        #expect(markers[10] == .modified)
+        #expect(markers[11] == .modified)
+        #expect(markers[12] == .added)
+        #expect(markers[14] == .added)
+        #expect(markers[22] == .deleted)
+        #expect(markers[31] == .deleted)
+        #expect(markers.count == 7)
+    }
+
+    @Test("GitGutterDiff handles more deleted than added and empty new file")
+    func gitGutterDiffHandlesDeleteHeavyAndEmptyFile() {
+        let deleteHeavy = """
+        diff --git a/a.txt b/a.txt
+        --- a/a.txt
+        +++ b/a.txt
+        @@ -1,5 +1,3 @@
+         top
+        -d1
+        -d2
+        -d3
+        +r1
+         bottom
+        """
+        let heavyMarkers = GitGutterDiff.markers(from: GitDiffParser.parseSingle(deleteHeavy)!)
+        #expect(heavyMarkers == [2: .modified])
+
+        let emptiedFile = """
+        diff --git a/a.txt b/a.txt
+        --- a/a.txt
+        +++ b/a.txt
+        @@ -1,2 +0,0 @@
+        -line1
+        -line2
+        """
+        let emptyMarkers = GitGutterDiff.markers(from: GitDiffParser.parseSingle(emptiedFile)!)
+        #expect(emptyMarkers == [1: .deleted])
+    }
+
+    @Test("GitService.diffAgainstHead returns diff for staged and unstaged edits and nil for untracked or unborn HEAD")
+    func gitServiceDiffAgainstHead() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-gutter-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try runShellGit(["init"], in: tempRoot)
+        try runShellGit(["config", "user.email", "test@example.com"], in: tempRoot)
+        try runShellGit(["config", "user.name", "Test"], in: tempRoot)
+
+        let service = GitService()
+        let fileURL = tempRoot.appendingPathComponent("demo.txt")
+        try "one\ntwo\nthree\n".write(to: fileURL, atomically: true, encoding: .utf8)
+
+        // Unborn HEAD -> nil
+        let unbornDiff = await service.diffAgainstHead(in: tempRoot, path: "demo.txt")
+        #expect(unbornDiff == nil)
+
+        try runShellGit(["add", "demo.txt"], in: tempRoot)
+        try runShellGit(["commit", "-m", "initial"], in: tempRoot)
+
+        // Untracked file -> nil
+        let untrackedURL = tempRoot.appendingPathComponent("untracked.txt")
+        try "new\n".write(to: untrackedURL, atomically: true, encoding: .utf8)
+        let untrackedDiff = await service.diffAgainstHead(in: tempRoot, path: "untracked.txt")
+        #expect(untrackedDiff == nil)
+
+        // Stage a modification + add an unstaged line
+        try "one\ntwo-mod\nthree\nfour\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        try runShellGit(["add", "demo.txt"], in: tempRoot)
+        let headDiff = await service.diffAgainstHead(in: tempRoot, path: "demo.txt")
+        #expect(headDiff != nil)
+        let parsed = GitDiffParser.parseSingle(headDiff!)
+        #expect(parsed != nil)
+        let markers = GitGutterDiff.markers(from: parsed!)
+        #expect(markers[2] == .modified)
+        #expect(markers[4] == .added)
+    }
+
+    // MARK: - EditorEditing Tests
+
+    @Test("EditorEditing auto-closes pairs, wraps selections, overtypes closers, and deletes empty pairs")
+    func editorEditingAutoClosePairs() {
+        // Insert pair with empty selection
+        let insertParen = EditorEditing.handleTypedCharacter("(", in: "foo", selection: NSRange(location: 3, length: 0))
+        #expect(insertParen != nil)
+        #expect(insertParen?.applying(to: "foo") == "foo()")
+        #expect(insertParen?.selectedRange == NSRange(location: 4, length: 0))
+
+        // Wrap non-empty selection keeping inner text selected
+        let wrapSelection = EditorEditing.handleTypedCharacter("\"", in: "hello world", selection: NSRange(location: 6, length: 5))
+        #expect(wrapSelection != nil)
+        #expect(wrapSelection?.applying(to: "hello world") == "hello \"world\"")
+        #expect(wrapSelection?.selectedRange == NSRange(location: 7, length: 5))
+
+        // Quote preceded by identifier char does not auto-close (e.g. don't)
+        let apostrophe = EditorEditing.handleTypedCharacter("'", in: "don", selection: NSRange(location: 3, length: 0))
+        #expect(apostrophe == nil)
+
+        // Quote after whitespace auto-closes
+        let openQuote = EditorEditing.handleTypedCharacter("'", in: "x = ", selection: NSRange(location: 4, length: 0))
+        #expect(openQuote?.applying(to: "x = ") == "x = ''")
+        #expect(openQuote?.selectedRange == NSRange(location: 5, length: 0))
+
+        // Overtype closer skips over existing closer
+        let overtype = EditorEditing.handleTypedCharacter(")", in: "foo()", selection: NSRange(location: 4, length: 0))
+        #expect(overtype?.replacementText == "")
+        #expect(overtype?.applying(to: "foo()") == "foo()")
+        #expect(overtype?.selectedRange == NSRange(location: 5, length: 0))
+
+        // Overtype quote skips over existing quote unless escaped
+        let overtypeQuote = EditorEditing.handleTypedCharacter("\"", in: "\"hi\"", selection: NSRange(location: 3, length: 0))
+        #expect(overtypeQuote?.replacementText == "")
+        #expect(overtypeQuote?.selectedRange == NSRange(location: 4, length: 0))
+
+        let escapedQuote = EditorEditing.handleTypedCharacter("\"", in: "\"\\\"", selection: NSRange(location: 2, length: 0))
+        #expect(escapedQuote == nil)
+
+        // Backspace between empty pair deletes both characters
+        let backspacePair = EditorEditing.handleBackspace(in: "let x = []", selection: NSRange(location: 9, length: 0))
+        #expect(backspacePair?.applying(to: "let x = []") == "let x = ")
+        #expect(backspacePair?.selectedRange == NSRange(location: 8, length: 0))
+
+        // Backspace not between empty pair returns nil
+        let backspaceNormal = EditorEditing.handleBackspace(in: "let x = [1]", selection: NSRange(location: 9, length: 0))
+        #expect(backspaceNormal == nil)
+    }
+
+    @Test("EditorEditing auto-indents on Enter for normal lines, block openers, tabs, and bracket pairs")
+    func editorEditingAutoIndentOnNewline() {
+        // Preserves leading spaces
+        let plain = EditorEditing.handleNewline(in: "    let a = 1", selection: NSRange(location: 13, length: 0), tabWidth: 4)
+        #expect(plain.applying(to: "    let a = 1") == "    let a = 1\n    ")
+        #expect(plain.selectedRange == NSRange(location: 18, length: 0))
+
+        // Increases indent after '{' and ':'
+        let afterBrace = EditorEditing.handleNewline(in: "  if ok {", selection: NSRange(location: 9, length: 0), tabWidth: 2)
+        #expect(afterBrace.applying(to: "  if ok {") == "  if ok {\n    ")
+
+        let afterColon = EditorEditing.handleNewline(in: "\tdef foo():", selection: NSRange(location: 11, length: 0), tabWidth: 4)
+        #expect(afterColon.applying(to: "\tdef foo():") == "\tdef foo():\n\t\t")
+
+        // Splits matching {} onto indented inner line + closing line at base indent
+        let betweenBraces = EditorEditing.handleNewline(in: "    func f() {}", selection: NSRange(location: 14, length: 0), tabWidth: 4)
+        #expect(betweenBraces.applying(to: "    func f() {}") == "    func f() {\n        \n    }")
+        #expect(betweenBraces.selectedRange == NSRange(location: 23, length: 0))
+    }
+
+    @Test("EditorEditing toggles line comments across languages and multi-line selections")
+    func editorEditingToggleLineComment() {
+        #expect(EditorEditing.commentSyntax(forExtension: "swift") == CommentSyntax(prefix: "//"))
+        #expect(EditorEditing.commentSyntax(forExtension: "py") == CommentSyntax(prefix: "#"))
+        #expect(EditorEditing.commentSyntax(forExtension: nil, fileName: "Makefile") == CommentSyntax(prefix: "#"))
+        #expect(EditorEditing.commentSyntax(forExtension: "sql") == CommentSyntax(prefix: "--"))
+        #expect(EditorEditing.commentSyntax(forExtension: "html") == CommentSyntax(prefix: "<!--", suffix: "-->"))
+        #expect(EditorEditing.commentSyntax(forExtension: "css") == CommentSyntax(prefix: "/*", suffix: "*/"))
+
+        // Comment multi-line block preserving common indentation and skipping blank lines
+        let source = "    let a = 1\n\n        let b = 2"
+        let commentEdit = EditorEditing.toggleLineComment(
+            in: source,
+            selection: NSRange(location: 0, length: (source as NSString).length),
+            syntax: CommentSyntax(prefix: "//")
+        )
+        let commented = commentEdit.applying(to: source)
+        #expect(commented == "    // let a = 1\n\n    //     let b = 2")
+
+        // Uncomment all when every non-empty line is commented
+        let uncommentEdit = EditorEditing.toggleLineComment(
+            in: commented,
+            selection: commentEdit.selectedRange,
+            syntax: CommentSyntax(prefix: "//")
+        )
+        #expect(uncommentEdit.applying(to: commented) == source)
+
+        // Block comment syntax (HTML)
+        let html = "  <div>hi</div>"
+        let htmlCommented = EditorEditing.toggleLineComment(
+            in: html,
+            selection: NSRange(location: 4, length: 0),
+            syntax: CommentSyntax(prefix: "<!--", suffix: "-->")
+        )
+        #expect(htmlCommented.applying(to: html) == "  <!-- <div>hi</div> -->")
+
+        let htmlUncommented = EditorEditing.toggleLineComment(
+            in: htmlCommented.applying(to: html),
+            selection: htmlCommented.selectedRange,
+            syntax: CommentSyntax(prefix: "<!--", suffix: "-->")
+        )
+        #expect(htmlUncommented.applying(to: htmlCommented.applying(to: html)) == html)
+    }
+
+    @Test("EditorEditing moves single and multi-line selections up and down respecting boundaries")
+    func editorEditingMoveLines() {
+        let text = "alpha\nbeta\ngamma\n"
+
+        // No-op at top boundary
+        #expect(EditorEditing.moveLines(.up, in: text, selection: NSRange(location: 2, length: 0)) == nil)
+
+        // Move line 2 up
+        let moveUp = EditorEditing.moveLines(.up, in: text, selection: NSRange(location: 8, length: 0))
+        #expect(moveUp?.applying(to: text) == "beta\nalpha\ngamma\n")
+        #expect(moveUp?.selectedRange == NSRange(location: 2, length: 0))
+
+        // Move multi-line selection (lines 1-2) down
+        let moveBlockDown = EditorEditing.moveLines(.down, in: "one\ntwo\nthree", selection: NSRange(location: 0, length: 7))
+        #expect(moveBlockDown?.applying(to: "one\ntwo\nthree") == "three\none\ntwo")
+        #expect(moveBlockDown?.selectedRange == NSRange(location: 6, length: 7))
+
+        // No-op at bottom boundary (no trailing newline)
+        #expect(EditorEditing.moveLines(.down, in: "one\ntwo", selection: NSRange(location: 5, length: 0)) == nil)
+    }
+
+    @Test("EditorEditing finds matching brackets with nesting, adjacency priority, and scan bound")
+    func editorEditingFindMatchingBracket() {
+        let code = "fn((a + [b]))"
+
+        // Char before caret has priority over char at caret: caret at index 3 is between '(' (2) and '(' (3)
+        let beforePriority = EditorEditing.findMatchingBracket(in: code, caretLocation: 3)
+        #expect(beforePriority == BracketMatch(openLocation: 2, closeLocation: 12))
+
+        // Char at caret when char before is not a bracket: caret at index 2 ('(')
+        let atCaret = EditorEditing.findMatchingBracket(in: code, caretLocation: 2)
+        #expect(atCaret == BracketMatch(openLocation: 2, closeLocation: 12))
+
+        // Closing bracket before caret: caret at index 11 (after ']')
+        let closing = EditorEditing.findMatchingBracket(in: code, caretLocation: 11)
+        #expect(closing == BracketMatch(openLocation: 8, closeLocation: 10))
+
+        // Unmatched bracket returns nil
+        #expect(EditorEditing.findMatchingBracket(in: "(abc", caretLocation: 1) == nil)
+        #expect(EditorEditing.findMatchingBracket(in: "((abc)", caretLocation: 0) == nil)
+
+        // Respects maxScanDistance
+        let wide = "(" + String(repeating: "x", count: 100) + ")"
+        #expect(EditorEditing.findMatchingBracket(in: wide, caretLocation: 1, maxScanDistance: 20) == nil)
+        #expect(EditorEditing.findMatchingBracket(in: wide, caretLocation: 1, maxScanDistance: 200) == BracketMatch(openLocation: 0, closeLocation: 101))
+    }
 }
 
 private func runShellGit(_ arguments: [String], in repoURL: URL) throws {

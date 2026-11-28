@@ -2,6 +2,7 @@ import AppKit
 import PhasmCore
 import STPluginNeon
 import STTextView
+import STTextViewCommon
 
 @MainActor
 final class EditorDocumentViewController: NSViewController {
@@ -10,6 +11,8 @@ final class EditorDocumentViewController: NSViewController {
     var onReloadExternalChange: (() -> Void)?
     var onKeepLocalChanges: (() -> Void)?
     var onActivate: (() -> Void)?
+    var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
+    var onSendSelectionToTerminal: ((UUID) -> Void)?
 
     let tabID: UUID
 
@@ -62,6 +65,8 @@ final class EditorDocumentViewController: NSViewController {
     private var activeThemeSignature: ThemeSignature?
     private var isSyntaxHighlightingActive = false
     private var lastAppliedNavigation: (line: Int?, column: Int?) = (nil, nil)
+    private var gitGutterMarkers: [Int: GitGutterLineKind] = [:]
+    private var highlightedBracketRanges: [NSRange] = []
 
     private struct ThemeSignature: Equatable {
         let isDark: Bool
@@ -214,6 +219,29 @@ final class EditorDocumentViewController: NSViewController {
         updateCursorPosition()
     }
 
+    func replaceTextPreservingCursor(_ newText: String, markDirty: Bool) {
+        loadViewIfNeeded()
+        let savedCursor = cursorPosition
+        let savedOrigin = editorScrollView.contentView.bounds.origin
+
+        setTextProgrammatically(newText)
+        byteCount = newText.utf8.count
+
+        let nsText = newText as NSString
+        let targetLocation = utf16Location(forLine: savedCursor.line, column: savedCursor.column, in: nsText)
+        textView.textSelection = NSRange(location: targetLocation, length: 0)
+
+        let maxY = max(0, (editorScrollView.documentView?.bounds.height ?? 0) - editorScrollView.contentView.bounds.height)
+        let clampedOrigin = NSPoint(x: savedOrigin.x, y: min(max(0, savedOrigin.y), maxY))
+        editorScrollView.contentView.scroll(to: clampedOrigin)
+        editorScrollView.reflectScrolledClipView(editorScrollView.contentView)
+
+        updateCursorPosition()
+        if markDirty {
+            onMarkDirty?(true)
+        }
+    }
+
     func currentText() -> String {
         textView.text ?? ""
     }
@@ -243,6 +271,49 @@ final class EditorDocumentViewController: NSViewController {
     func focusEditor() {
         loadViewIfNeeded()
         view.window?.makeFirstResponder(textView)
+    }
+
+    func setGitGutterMarkers(_ markers: [Int: GitGutterLineKind]) {
+        guard markers != gitGutterMarkers else { return }
+        if isViewLoaded, let gutterView = textView.gutterView {
+            for (line, oldKind) in gitGutterMarkers where markers[line] != oldKind {
+                gutterView.removeMarker(lineNumber: line)
+            }
+            for (line, newKind) in markers where gitGutterMarkers[line] != newKind {
+                gutterView.addMarker(STGutterMarker(lineNumber: line, view: GitGutterMarkerView(kind: newKind)))
+            }
+        }
+        gitGutterMarkers = markers
+    }
+
+    func toggleLineComment() {
+        guard isViewLoaded, textView.isEditable else { return }
+        let text = textView.text ?? ""
+        let selection = textView.selectedRange()
+        let syntax = EditorEditing.commentSyntax(
+            forExtension: fileURL?.pathExtension,
+            fileName: fileURL?.lastPathComponent,
+            languageDisplayName: manualLanguageOverride?.displayName
+        )
+        let edit = EditorEditing.toggleLineComment(in: text, selection: selection, syntax: syntax)
+        textView.breakUndoCoalescing()
+        textView.applyUndoableEdit(edit)
+        textView.breakUndoCoalescing()
+        updateCursorPosition()
+        updateMatchingBracketHighlight()
+    }
+
+    func moveLines(_ direction: LineMoveDirection) {
+        guard isViewLoaded, textView.isEditable else { return }
+        let text = textView.text ?? ""
+        let selection = textView.selectedRange()
+        guard let edit = EditorEditing.moveLines(direction, in: text, selection: selection) else { return }
+        textView.breakUndoCoalescing()
+        textView.applyUndoableEdit(edit)
+        textView.breakUndoCoalescing()
+        textView.scrollRangeToVisible(edit.selectedRange)
+        updateCursorPosition()
+        updateMatchingBracketHighlight()
     }
 
     private func setupPathBar() {
@@ -385,9 +456,33 @@ final class EditorDocumentViewController: NSViewController {
         textView.isHorizontallyResizable = false
         textView.textDelegate = self
 
+        textView.onHandleTypedCharacter = { [weak self] character in
+            guard let self else { return nil }
+            let text = self.textView.text ?? ""
+            return EditorEditing.handleTypedCharacter(character, in: text, selection: self.textView.selectedRange())
+        }
+        textView.onHandleBackspace = { [weak self] in
+            guard let self else { return nil }
+            let text = self.textView.text ?? ""
+            return EditorEditing.handleBackspace(in: text, selection: self.textView.selectedRange())
+        }
+        textView.onHandleNewline = { [weak self] in
+            guard let self else { return nil }
+            let text = self.textView.text ?? ""
+            return EditorEditing.handleNewline(in: text, selection: self.textView.selectedRange(), tabWidth: self.tabWidth)
+        }
+        textView.onPopulateContextMenu = { [weak self] menu in
+            self?.populateContextMenu(menu)
+        }
+
         if let gutterView = textView.gutterView {
             gutterView.highlightSelectedLine = true
             gutterView.drawSeparator = true
+            gutterView.areMarkersEnabled = false
+            gutterView.insets = STRulerInsets(leading: 4.0, trailing: 9.0)
+            for (line, kind) in gitGutterMarkers {
+                gutterView.addMarker(STGutterMarker(lineNumber: line, view: GitGutterMarkerView(kind: kind)))
+            }
         }
 
         applyEditorFormatting()
@@ -410,6 +505,7 @@ final class EditorDocumentViewController: NSViewController {
             gutterView.selectedLineHighlightColor = PhasmColors.selectedLineHighlight
             gutterView.separatorColor = PhasmColors.hairline
             gutterView.drawSeparator = true
+            gutterView.insets = STRulerInsets(leading: 4.0, trailing: 9.0)
         }
 
         let spaceWidth = (" " as NSString).size(withAttributes: [.font: editorFont]).width
@@ -444,6 +540,7 @@ final class EditorDocumentViewController: NSViewController {
         guard hasLoadedInitialContent else { return }
         let isLarge = byteCount > largeFileThresholdBytes
         syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+        updateMatchingBracketHighlight()
     }
 
     private func syncSyntaxHighlighting(isLarge: Bool, forceReattach: Bool) {
@@ -538,6 +635,15 @@ final class EditorDocumentViewController: NSViewController {
         let text = (textView.text ?? "") as NSString
         guard text.length > 0 else { return }
 
+        let targetLocation = utf16Location(forLine: line, column: column, in: text)
+        let selection = NSRange(location: targetLocation, length: 0)
+        textView.textSelection = selection
+        textView.scrollRangeToVisible(selection)
+    }
+
+    private func utf16Location(forLine line: Int, column: Int, in text: NSString) -> Int {
+        guard text.length > 0 else { return 0 }
+
         var currentLine = 1
         var index = 0
         while currentLine < line && index < text.length {
@@ -546,12 +652,22 @@ final class EditorDocumentViewController: NSViewController {
             currentLine += 1
         }
 
+        if currentLine < line {
+            return text.length
+        }
+
         let targetLineRange = text.lineRange(for: NSRange(location: min(index, text.length), length: 0))
+        var lineEnd = NSMaxRange(targetLineRange)
+        while lineEnd > targetLineRange.location {
+            let ch = text.character(at: lineEnd - 1)
+            if ch == 0x0A || ch == 0x0D {
+                lineEnd -= 1
+            } else {
+                break
+            }
+        }
         let colOffset = max(0, column - 1)
-        let targetLocation = min(targetLineRange.location + colOffset, NSMaxRange(targetLineRange))
-        let selection = NSRange(location: min(targetLocation, text.length), length: 0)
-        textView.textSelection = selection
-        textView.scrollRangeToVisible(selection)
+        return min(targetLineRange.location + colOffset, lineEnd)
     }
 
     private func updateCursorPosition() {
@@ -564,6 +680,54 @@ final class EditorDocumentViewController: NSViewController {
         let columnNumber = (lines.last?.count ?? 0) + 1
         cursorPosition = (lineNumber, columnNumber)
         cursorPillView.update(line: lineNumber, column: columnNumber)
+    }
+
+    private func updateMatchingBracketHighlight() {
+        clearMatchingBracketHighlight()
+
+        guard isViewLoaded,
+              textView.textLayoutManager.textSelections.count <= 1 else {
+            return
+        }
+        let selection = textView.selectedRange()
+        guard selection.location != NSNotFound, selection.length == 0 else {
+            return
+        }
+
+        let text = textView.text ?? ""
+        guard let match = EditorEditing.findMatchingBracket(in: text, caretLocation: selection.location) else {
+            return
+        }
+
+        let highlightColor = PhasmColors.bracketMatchHighlight
+        let ranges = [
+            NSRange(location: match.openLocation, length: 1),
+            NSRange(location: match.closeLocation, length: 1),
+        ]
+        for range in ranges {
+            textView.addRenderingAttributes([.backgroundColor: highlightColor], range: range)
+        }
+        highlightedBracketRanges = ranges
+    }
+
+    private func clearMatchingBracketHighlight() {
+        guard !highlightedBracketRanges.isEmpty else { return }
+        let docLength = textView.textContentManager.length
+        for range in highlightedBracketRanges {
+            let clampedLoc = min(max(0, range.location), docLength)
+            let clampedLen = min(max(0, range.length), docLength - clampedLoc)
+            guard clampedLen > 0,
+                  let start = textView.textContentManager.location(
+                      textView.textContentManager.documentRange.location,
+                      offsetBy: clampedLoc
+                  ),
+                  let end = textView.textContentManager.location(start, offsetBy: clampedLen),
+                  let textRange = NSTextRange(location: start, end: end)
+            else { continue }
+            textView.textLayoutManager.removeRenderingAttribute(.backgroundColor, for: textRange)
+        }
+        highlightedBracketRanges.removeAll()
+        textView.needsLayout = true
     }
 
     @objc private func languageButtonTapped() {
@@ -617,21 +781,146 @@ final class EditorDocumentViewController: NSViewController {
     @objc private func keepBannerTapped() {
         onKeepLocalChanges?()
     }
+
+    private func populateContextMenu(_ menu: NSMenu) {
+        if !menu.items.isEmpty, menu.items.last?.isSeparatorItem == false {
+            menu.addItem(.separator())
+        }
+        menu.addItem(makeSendToTerminalMenuItem())
+    }
+
+    private func makeSendToTerminalMenuItem() -> NSMenuItem {
+        let sendItem = NSMenuItem(title: "Send to Terminal", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Send to Terminal")
+        submenu.autoenablesItems = false
+
+        let targets = openTerminalTargetsProvider?() ?? []
+        if targets.isEmpty {
+            let emptyItem = NSMenuItem(title: "No Open Terminals", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            submenu.addItem(emptyItem)
+        } else {
+            let hasFile = fileURL != nil
+            for target in targets {
+                let item = NSMenuItem(
+                    title: target.title,
+                    action: #selector(sendSelectionToTerminalMenuItemTapped(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = target.tabID
+                item.isEnabled = hasFile
+                submenu.addItem(item)
+            }
+        }
+
+        sendItem.submenu = submenu
+        return sendItem
+    }
+
+    @objc private func sendSelectionToTerminalMenuItemTapped(_ sender: NSMenuItem) {
+        guard let targetTerminalTabID = sender.representedObject as? UUID else { return }
+        onSendSelectionToTerminal?(targetTerminalTabID)
+    }
 }
 
 extension EditorDocumentViewController: @preconcurrency STTextViewDelegate {
     func textViewDidChangeText(_ notification: Notification) {
+        updateMatchingBracketHighlight()
         guard !isProgrammaticEdit else { return }
         onMarkDirty?(true)
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
         updateCursorPosition()
+        updateMatchingBracketHighlight()
     }
 }
 
 @MainActor
 private final class PhasmTextView: STTextView {
+    var onHandleTypedCharacter: ((String) -> EditorEdit?)?
+    var onHandleBackspace: (() -> EditorEdit?)?
+    var onHandleNewline: (() -> EditorEdit?)?
+    var onPopulateContextMenu: ((NSMenu) -> Void)?
+
+    override func rightMouseDown(with event: NSEvent) {
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        if let contextMenu = menu(for: event) {
+            NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
+            return
+        }
+        super.rightMouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let menu = super.menu(for: event) else { return nil }
+        onPopulateContextMenu?(menu)
+        return menu
+    }
+
+    override func insertText(_ string: Any, replacementRange: NSRange) {
+        if isEditable,
+           !hasMarkedText(),
+           replacementRange == .notFound,
+           textLayoutManager.textSelections.count <= 1,
+           let text = string as? String,
+           text.count == 1,
+           let edit = onHandleTypedCharacter?(text) {
+            if edit.replacementRange.length == 0 && edit.replacementText.isEmpty {
+                textSelection = edit.selectedRange
+            } else {
+                applyUndoableEdit(edit)
+            }
+            return
+        }
+
+        super.insertText(string, replacementRange: replacementRange)
+    }
+
+    override func deleteBackward(_ sender: Any?) {
+        if isEditable,
+           !hasMarkedText(),
+           textLayoutManager.textSelections.count <= 1,
+           let edit = onHandleBackspace?() {
+            applyUndoableEdit(edit)
+            return
+        }
+
+        super.deleteBackward(sender)
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        if isEditable,
+           !hasMarkedText(),
+           textLayoutManager.textSelections.count <= 1,
+           let edit = onHandleNewline?() {
+            breakUndoCoalescing()
+            applyUndoableEdit(edit)
+            breakUndoCoalescing()
+            return
+        }
+
+        super.insertNewline(sender)
+    }
+
+    func applyUndoableEdit(_ edit: EditorEdit) {
+        guard let start = textContentManager.location(
+            textContentManager.documentRange.location,
+            offsetBy: edit.replacementRange.location
+        ),
+              let end = textContentManager.location(start, offsetBy: edit.replacementRange.length),
+              let textRange = NSTextRange(location: start, end: end)
+        else { return }
+
+        if shouldChangeText(in: textRange, replacementString: edit.replacementText) {
+            replaceCharacters(in: textRange, with: edit.replacementText)
+            textSelection = edit.selectedRange
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.type == .leftMouseDown,
@@ -653,6 +942,47 @@ private final class PhasmTextView: STTextView {
         }
 
         super.mouseDown(with: event)
+    }
+}
+
+@MainActor
+private final class GitGutterMarkerView: NSView {
+    private let kind: GitGutterLineKind
+
+    init(kind: GitGutterLineKind) {
+        self.kind = kind
+        super.init(frame: .zero)
+        clipsToBounds = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        switch kind {
+        case .added:
+            PhasmColors.gitAdded.setFill()
+            NSRect(x: bounds.width - 3, y: 0, width: 3, height: bounds.height).fill()
+        case .modified:
+            PhasmColors.gitModified.setFill()
+            NSRect(x: bounds.width - 3, y: 0, width: 3, height: bounds.height).fill()
+        case .deleted:
+            let path = NSBezierPath()
+            let tipX = bounds.width
+            let baseX = max(0, bounds.width - 4)
+            path.move(to: NSPoint(x: baseX, y: 0))
+            path.line(to: NSPoint(x: tipX, y: 3))
+            path.line(to: NSPoint(x: baseX, y: 6))
+            path.close()
+            PhasmColors.gitDeleted.setFill()
+            path.fill()
+        }
     }
 }
 

@@ -23,6 +23,9 @@ final class MainAreaViewController: NSViewController {
     var onSaveTab: ((UUID, String) -> Void)?
     var onReloadExternalChange: ((UUID) -> Void)?
     var onKeepLocalChanges: ((UUID) -> Void)?
+    var onEditorTabCreated: ((UUID) -> Void)?
+    var terminalTargetsProvider: ((UUID) -> [(tabID: UUID, title: String)])?
+    var onSendEditorSelectionToTerminal: ((UUID, UUID) -> Void)?
 
     var onStageHunk: ((GitFileDiff, Int) -> Void)?
     var onUnstageHunk: ((GitFileDiff, Int) -> Void)?
@@ -332,6 +335,10 @@ final class MainAreaViewController: NSViewController {
         editorControllers[tabID]?.reloadContent(content)
     }
 
+    func replaceBufferTextPreservingCursor(for tabID: UUID, text: String, markDirty: Bool) {
+        editorControllers[tabID]?.replaceTextPreservingCursor(text, markDirty: markDirty)
+    }
+
     func currentText(for tabID: UUID) -> String? {
         editorControllers[tabID]?.currentText()
     }
@@ -343,6 +350,38 @@ final class MainAreaViewController: NSViewController {
 
     func focusEditor(for tabID: UUID) {
         editorControllers[tabID]?.focusEditor()
+    }
+
+    func activeEditorTabID(in workspace: WorkspaceContext) -> UUID? {
+        if isViewLoaded, let responder = view.window?.firstResponder as? NSView {
+            for (tabID, editor) in editorControllers where responder.isDescendant(of: editor.view) {
+                if let tab = workspace.mainPaneRoot.tab(withID: tabID), case .file = tab.kind {
+                    return tabID
+                }
+            }
+        }
+        guard let activeTab = workspace.activeTab, case .file = activeTab.kind else {
+            return nil
+        }
+        return activeTab.id
+    }
+
+    func canFormatActiveDocument(in workspace: WorkspaceContext) -> Bool {
+        activeEditorTabID(in: workspace) != nil
+    }
+
+    func setGitGutterMarkers(_ markers: [Int: GitGutterLineKind], for tabID: UUID) {
+        editorControllers[tabID]?.setGitGutterMarkers(markers)
+    }
+
+    func toggleLineComment(in workspace: WorkspaceContext) {
+        guard let tabID = activeEditorTabID(in: workspace) else { return }
+        editorControllers[tabID]?.toggleLineComment()
+    }
+
+    func moveLines(_ direction: LineMoveDirection, in workspace: WorkspaceContext) {
+        guard let tabID = activeEditorTabID(in: workspace) else { return }
+        editorControllers[tabID]?.moveLines(direction)
     }
 
     func activeEditorSelectionReference(in workspace: WorkspaceContext) -> String? {
@@ -357,6 +396,11 @@ final class MainAreaViewController: NSViewController {
             return nil
         }
         return editorControllers[activeTab.id]?.currentSelectionReference(workspaceRoot: workspace.rootURL)
+    }
+
+    func editorSelectionReference(for tabID: UUID, in workspace: WorkspaceContext) -> String? {
+        guard workspace.mainPaneRoot.tab(withID: tabID) != nil else { return nil }
+        return editorControllers[tabID]?.currentSelectionReference(workspaceRoot: workspace.rootURL)
     }
 
     func canSendEditorSelection(in workspace: WorkspaceContext) -> Bool {
@@ -532,8 +576,15 @@ final class MainAreaViewController: NSViewController {
         controller.onKeepLocalChanges = { [weak self] in
             self?.onKeepLocalChanges?(tab.id)
         }
+        controller.openTerminalTargetsProvider = { [weak self] in
+            self?.terminalTargetsProvider?(tab.id) ?? []
+        }
+        controller.onSendSelectionToTerminal = { [weak self] targetTerminalTabID in
+            self?.onSendEditorSelectionToTerminal?(tab.id, targetTerminalTabID)
+        }
         addChild(controller)
         editorControllers[tab.id] = controller
+        onEditorTabCreated?(tab.id)
         return controller
     }
 

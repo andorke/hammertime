@@ -105,6 +105,22 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.sendSelectionToAgent()
     }
 
+    @objc private func formatDocument(_ sender: Any?) {
+        windowController?.formatActiveDocument()
+    }
+
+    @objc private func toggleLineComment(_ sender: Any?) {
+        windowController?.toggleLineCommentInActiveEditor()
+    }
+
+    @objc private func moveLinesUp(_ sender: Any?) {
+        windowController?.moveLinesInActiveEditor(.up)
+    }
+
+    @objc private func moveLinesDown(_ sender: Any?) {
+        windowController?.moveLinesInActiveEditor(.down)
+    }
+
     @objc private func saveActiveFile(_ sender: Any?) {
         windowController?.saveActiveFile()
     }
@@ -163,10 +179,6 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     @objc private func toggleGitSidebar(_ sender: Any?) {
         windowController?.toggleSidebar(section: .git)
-    }
-
-    @objc private func toggleSidebar(_ sender: Any?) {
-        windowController?.toggleSidebar(section: nil)
     }
 
     @objc private func splitMainPaneRight(_ sender: Any?) {
@@ -249,6 +261,33 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             keyEquivalent: "l"
         )
         sendSelectionItem.keyEquivalentModifierMask = [.command, .shift]
+        let formatDocumentItem = editMenu.addItem(
+            withTitle: "Format Document",
+            action: #selector(formatDocument(_:)),
+            keyEquivalent: "f"
+        )
+        formatDocumentItem.keyEquivalentModifierMask = [.option, .shift]
+        editMenu.addItem(.separator())
+        let toggleCommentItem = editMenu.addItem(
+            withTitle: "Toggle Comment",
+            action: #selector(toggleLineComment(_:)),
+            keyEquivalent: "/"
+        )
+        toggleCommentItem.keyEquivalentModifierMask = [.command]
+        let upArrowKey = String(UnicodeScalar(NSUpArrowFunctionKey)!)
+        let moveLineUpItem = editMenu.addItem(
+            withTitle: "Move Line Up",
+            action: #selector(moveLinesUp(_:)),
+            keyEquivalent: upArrowKey
+        )
+        moveLineUpItem.keyEquivalentModifierMask = [.option]
+        let downArrowKey = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+        let moveLineDownItem = editMenu.addItem(
+            withTitle: "Move Line Down",
+            action: #selector(moveLinesDown(_:)),
+            keyEquivalent: downArrowKey
+        )
+        moveLineDownItem.keyEquivalentModifierMask = [.option]
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
@@ -256,16 +295,11 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let viewMenu = NSMenu(title: "View")
         viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
         viewMenu.addItem(withTitle: "Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
-        let f12Key = String(UnicodeScalar(NSF12FunctionKey)!)
-        let optTerminalsItem = viewMenu.addItem(withTitle: "Toggle Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: f12Key)
-        optTerminalsItem.keyEquivalentModifierMask = [.option]
         viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Split Pane Right", action: #selector(splitMainPaneRight(_:)), keyEquivalent: "\\")
         let splitDownItem = viewMenu.addItem(withTitle: "Split Pane Down", action: #selector(splitMainPaneDown(_:)), keyEquivalent: "\\")
         splitDownItem.keyEquivalentModifierMask = [.command, .shift]
-        let toggleSidebarItem = viewMenu.addItem(withTitle: "Toggle Workspace Sidebar", action: #selector(toggleSidebar(_:)), keyEquivalent: f12Key)
-        toggleSidebarItem.keyEquivalentModifierMask = [.command, .shift]
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
@@ -333,6 +367,14 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if menuItem.action == #selector(sendSelectionToAgent(_:)) {
             return windowController?.canSendSelectionToAgent ?? false
         }
+        if menuItem.action == #selector(formatDocument(_:)) {
+            return windowController?.canFormatActiveDocument ?? false
+        }
+        if menuItem.action == #selector(toggleLineComment(_:))
+            || menuItem.action == #selector(moveLinesUp(_:))
+            || menuItem.action == #selector(moveLinesDown(_:)) {
+            return windowController?.canEditActiveDocument ?? false
+        }
         if menuItem.action == #selector(nextDiffChange(_:))
             || menuItem.action == #selector(previousDiffChange(_:)) {
             return windowController?.canNavigateDiffChanges ?? false
@@ -385,6 +427,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var gitBranches: [UUID: [String]] = [:]
     private var configs: [UUID: PhasmConfig] = [:]
     private var diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)] = [:]
+    private var formattingTabIDs: Set<UUID> = []
     private var controlServer: ControlSocketServer?
     private let notificationManager = AgentNotificationManager()
     private var temporaryHookSettingsURLs: [URL] = []
@@ -1102,6 +1145,77 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         return !mainAreaController.isTerminalFirstResponder && mainAreaController.canSendEditorSelection(in: workspace)
     }
 
+    var canFormatActiveDocument: Bool {
+        guard let workspace = appState.activeWorkspace else { return false }
+        return !mainAreaController.isTerminalFirstResponder && mainAreaController.canFormatActiveDocument(in: workspace)
+    }
+
+    var canEditActiveDocument: Bool {
+        canFormatActiveDocument
+    }
+
+    func toggleLineCommentInActiveEditor() {
+        guard let workspace = appState.activeWorkspace, !mainAreaController.isTerminalFirstResponder else { return }
+        mainAreaController.toggleLineComment(in: workspace)
+    }
+
+    func moveLinesInActiveEditor(_ direction: LineMoveDirection) {
+        guard let workspace = appState.activeWorkspace, !mainAreaController.isTerminalFirstResponder else { return }
+        mainAreaController.moveLines(direction, in: workspace)
+    }
+
+    func formatActiveDocument() {
+        guard let workspace = appState.activeWorkspace,
+              let tabID = mainAreaController.activeEditorTabID(in: workspace),
+              let tab = workspace.mainPaneRoot.tab(withID: tabID),
+              let fileURL = tab.fileURL,
+              let content = mainAreaController.currentText(for: tabID)
+        else { return }
+
+        guard !formattingTabIDs.contains(tabID) else { return }
+
+        let wsID = workspace.id
+        let rootURL = workspace.rootURL
+        let config = configs[wsID] ?? globalConfig
+
+        guard let formatter = config.formatter(for: fileURL, forSave: false) else {
+            let ext = fileURL.pathExtension.isEmpty ? fileURL.lastPathComponent : ".\(fileURL.pathExtension)"
+            showAlert(
+                title: "No Formatter Configured",
+                message: "No formatter is configured for \(ext). Add a [[formatters]] entry in ~/.config/phasm/config.toml or .phasm.toml."
+            )
+            return
+        }
+
+        formattingTabIDs.insert(tabID)
+        Task { @MainActor [weak self] in
+            defer { self?.formattingTabIDs.remove(tabID) }
+            do {
+                let formatted = try await CLIFormatterService.format(
+                    text: content,
+                    fileURL: fileURL,
+                    workspaceRoot: rootURL,
+                    formatter: formatter
+                )
+                guard let self else { return }
+                guard self.mainAreaController.currentText(for: tabID) == content else { return }
+                if formatted != content {
+                    self.mainAreaController.replaceBufferTextPreservingCursor(
+                        for: tabID,
+                        text: formatted,
+                        markDirty: true
+                    )
+                }
+            } catch {
+                self?.showAlert(
+                    title: "Formatter Failed (\(formatter.name))",
+                    message: error.localizedDescription,
+                    style: .warning
+                )
+            }
+        }
+    }
+
     func sendSelectionToAgent() {
         guard let workspace = appState.activeWorkspace,
               let reference = mainAreaController.activeEditorSelectionReference(in: workspace) else {
@@ -1115,6 +1229,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         _ = pasteTextToTerminal(reference, tabID: targetTabID, in: workspace.id)
+    }
+
+    private func sendEditorSelectionToTerminal(editorTabID: UUID, targetTerminalTabID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: editorTabID) != nil }),
+              let reference = mainAreaController.editorSelectionReference(for: editorTabID, in: workspace) else {
+            return
+        }
+        _ = pasteTextToTerminal(reference, tabID: targetTerminalTabID, in: workspace.id)
     }
 
     private func sendReviewCommentsToTerminal(targetTabID: UUID?) {
@@ -1654,6 +1776,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             self?.syncUI()
         }
+        mainAreaController.onEditorTabCreated = { [weak self] tabID in
+            self?.refreshGitGutter(for: tabID)
+        }
+        mainAreaController.terminalTargetsProvider = { [weak self] editorTabID in
+            guard let self,
+                  let workspace = self.appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: editorTabID) != nil }) else {
+                return []
+            }
+            return workspace.terminalTabs().map { (tabID: $0.id, title: $0.title) }
+        }
+        mainAreaController.onSendEditorSelectionToTerminal = { [weak self] editorTabID, targetTerminalTabID in
+            self?.sendEditorSelectionToTerminal(editorTabID: editorTabID, targetTerminalTabID: targetTerminalTabID)
+        }
         mainAreaController.onStageHunk = { [weak self] diff, hunkIndex in
             self?.applyHunk(diff: diff, hunkIndex: hunkIndex, cached: true, reverse: false)
         }
@@ -1786,11 +1921,76 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         else { return }
 
         let wsID = appState.workspaces[wsIndex].id
+        let rootURL = appState.workspaces[wsIndex].rootURL
+        let config = configs[wsID] ?? globalConfig
+
+        if !formattingTabIDs.contains(tabID),
+           let formatter = config.formatter(for: fileURL, forSave: true) {
+            formattingTabIDs.insert(tabID)
+            Task { @MainActor [weak self] in
+                defer { self?.formattingTabIDs.remove(tabID) }
+                do {
+                    let formatted = try await CLIFormatterService.format(
+                        text: content,
+                        fileURL: fileURL,
+                        workspaceRoot: rootURL,
+                        formatter: formatter
+                    )
+                    guard let self,
+                          let currentWSIndex = self.appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil })
+                    else { return }
+
+                    let currentBuffer = self.mainAreaController.currentText(for: tabID)
+                    let textToWrite: String
+                    if currentBuffer == content {
+                        if formatted != content {
+                            self.mainAreaController.replaceBufferTextPreservingCursor(
+                                for: tabID,
+                                text: formatted,
+                                markDirty: false
+                            )
+                        }
+                        textToWrite = formatted
+                    } else {
+                        textToWrite = currentBuffer ?? content
+                    }
+
+                    self.finishSavingTab(
+                        content: textToWrite,
+                        to: fileURL,
+                        tabID: tabID,
+                        workspaceIndex: currentWSIndex
+                    )
+                } catch {
+                    guard let self else { return }
+                    if let currentWSIndex = self.appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) {
+                        self.finishSavingTab(
+                            content: content,
+                            to: fileURL,
+                            tabID: tabID,
+                            workspaceIndex: currentWSIndex
+                        )
+                    }
+                    self.showAlert(
+                        title: "Formatter Failed (\(formatter.name))",
+                        message: error.localizedDescription,
+                        style: .warning
+                    )
+                }
+            }
+            return
+        }
+
+        finishSavingTab(content: content, to: fileURL, tabID: tabID, workspaceIndex: wsIndex)
+    }
+
+    private func finishSavingTab(content: String, to fileURL: URL, tabID: UUID, workspaceIndex: Int) {
+        let wsID = appState.workspaces[workspaceIndex].id
         do {
-            try writeTabContent(content, to: fileURL, tabID: tabID, workspaceIndex: wsIndex)
+            try writeTabContent(content, to: fileURL, tabID: tabID, workspaceIndex: workspaceIndex)
             syncUI()
             refreshGitState(for: wsID)
-            refreshOpenDiffTabs(in: appState.workspaces[wsIndex])
+            refreshOpenDiffTabs(in: appState.workspaces[workspaceIndex])
         } catch {
             showErrorAlert(error)
         }
@@ -1805,6 +2005,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         appState.workspaces[wsIndex].markTabDirty(id: tabID, isDirty: false)
         mainAreaController.reloadBuffer(for: tabID, content: content)
+        refreshGitGutter(for: tabID)
         syncUI()
     }
 
@@ -1890,6 +2091,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self.gitStatuses[workspaceID] = status
                     self.gitBranches[workspaceID] = branches
                     self.syncUI()
+                    if let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) {
+                        self.refreshOpenEditorGutters(in: ws)
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -1897,7 +2101,70 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self.gitStatuses.removeValue(forKey: workspaceID)
                     self.gitBranches.removeValue(forKey: workspaceID)
                     self.syncUI()
+                    if let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) {
+                        self.clearOpenEditorGutters(in: ws)
+                    }
                 }
+            }
+        }
+    }
+
+    private func refreshOpenEditorGutters(in workspace: WorkspaceContext) {
+        for group in workspace.mainPaneRoot.allTabGroups {
+            for tab in group.tabs {
+                if case .file = tab.kind {
+                    refreshGitGutter(for: tab.id, in: workspace)
+                }
+            }
+        }
+    }
+
+    private func clearOpenEditorGutters(in workspace: WorkspaceContext) {
+        for group in workspace.mainPaneRoot.allTabGroups {
+            for tab in group.tabs {
+                if case .file = tab.kind {
+                    mainAreaController.setGitGutterMarkers([:], for: tab.id)
+                }
+            }
+        }
+    }
+
+    private func refreshGitGutter(for tabID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) else {
+            return
+        }
+        refreshGitGutter(for: tabID, in: workspace)
+    }
+
+    private func refreshGitGutter(for tabID: UUID, in workspace: WorkspaceContext) {
+        guard let tab = workspace.mainPaneRoot.tab(withID: tabID),
+              case .file = tab.kind,
+              let fileURL = tab.fileURL,
+              let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL)
+        else {
+            mainAreaController.setGitGutterMarkers([:], for: tabID)
+            return
+        }
+
+        let rootURL = workspace.rootURL
+        guard FileWatcher.shouldWatchRoot(rootURL)
+            || FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(".git").path)
+        else {
+            mainAreaController.setGitGutterMarkers([:], for: tabID)
+            return
+        }
+
+        let service = gitService
+        Task { [weak self] in
+            let diffOutput = await service.diffAgainstHead(in: rootURL, path: relPath)
+            let markers: [Int: GitGutterLineKind]
+            if let diffOutput, let fileDiff = GitDiffParser.parseSingle(diffOutput) {
+                markers = GitGutterDiff.markers(from: fileDiff)
+            } else {
+                markers = [:]
+            }
+            await MainActor.run {
+                self?.mainAreaController.setGitGutterMarkers(markers, for: tabID)
             }
         }
     }

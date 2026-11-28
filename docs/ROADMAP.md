@@ -57,6 +57,9 @@ Parallel, conflict-free agent execution inside the same repository.
 - **CLI Auto-Formatters**:
   - Zero-LSP `[[formatters]]` configuration in `config.toml` / `.phasm.toml` mapping extensions to external CLI formatters (`swift-format`, `biome`, `prettier`, `ruff`, `rustfmt`, etc.).
   - Run on save or via shortcut over stdin/stdout while respecting `AgentChangeTracker` suppression.
+- **Gutter Git-Diff & Code Editing Ergonomics**:
+  - Live gutter diff markers (added / modified / deleted) in `STTextView` synced with git and agent edits.
+  - Lightweight code editing ergonomics: auto-close brackets/quotes, smart auto-indent, `Cmd+/` toggle line comment, `Opt+Up/Down` move lines, and matching bracket highlight.
 
 ---
 

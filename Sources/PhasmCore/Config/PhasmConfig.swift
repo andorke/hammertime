@@ -37,6 +37,77 @@ public struct AgentPreset: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct FormatterPreset: Identifiable, Sendable, Equatable {
+    public let id: String
+    public var name: String
+    public var extensions: [String]
+    public var command: String
+    public var args: [String]
+    public var onSave: Bool
+
+    public init(
+        id: String? = nil,
+        name: String? = nil,
+        extensions: [String],
+        command: String,
+        args: [String] = [],
+        onSave: Bool = true
+    ) {
+        let trimmedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedExtensions = Self.normalizeExtensions(extensions)
+        let explicitName = name?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasExplicitName = explicitName.map { !$0.isEmpty } ?? false
+        let resolvedName = hasExplicitName
+            ? explicitName!
+            : Self.defaultName(forCommand: trimmedCommand)
+        let explicitID = id?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedID: String
+        if let explicitID, !explicitID.isEmpty {
+            resolvedID = explicitID
+        } else if hasExplicitName {
+            resolvedID = AgentPreset.makeID(from: resolvedName)
+        } else {
+            let parts = [resolvedName] + normalizedExtensions
+            resolvedID = AgentPreset.makeID(from: parts.joined(separator: " "))
+        }
+
+        self.id = resolvedID
+        self.name = resolvedName
+        self.extensions = normalizedExtensions
+        self.command = trimmedCommand
+        self.args = args
+        self.onSave = onSave
+    }
+
+    public static func defaultName(forCommand command: String) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let basename = URL(fileURLWithPath: trimmed).lastPathComponent
+        return basename.isEmpty ? trimmed : basename
+    }
+
+    public static func normalizeExtension(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while value.hasPrefix(".") {
+            value.removeFirst()
+        }
+        return value
+    }
+
+    public static func normalizeExtensions(_ rawExtensions: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in rawExtensions {
+            let normalized = normalizeExtension(raw)
+            guard !normalized.isEmpty, seen.insert(normalized).inserted else { continue }
+            result.append(normalized)
+        }
+        return result
+    }
+}
+
 public struct PhasmConfig: Sendable, Equatable {
     public static let defaultAgents: [AgentPreset] = [
         AgentPreset(id: "claude-code", name: "Claude Code", command: "claude"),
@@ -55,6 +126,8 @@ public struct PhasmConfig: Sendable, Equatable {
     public var largeFileThresholdBytes: Int
     public var agents: [AgentPreset]
     public var enableAgentControl: Bool
+    public var formatOnSave: Bool
+    public var formatters: [FormatterPreset]
 
     public init(
         theme: PhasmTheme = .system,
@@ -66,7 +139,9 @@ public struct PhasmConfig: Sendable, Equatable {
         ignoredDirectories: [String] = [".DS_Store", ".build", ".git", ".swiftpm", "node_modules"],
         largeFileThresholdBytes: Int = 1_048_576,
         agents: [AgentPreset] = PhasmConfig.defaultAgents,
-        enableAgentControl: Bool = false
+        enableAgentControl: Bool = false,
+        formatOnSave: Bool = true,
+        formatters: [FormatterPreset] = []
     ) {
         self.theme = theme
         self.editorFontName = editorFontName
@@ -78,6 +153,23 @@ public struct PhasmConfig: Sendable, Equatable {
         self.largeFileThresholdBytes = largeFileThresholdBytes
         self.agents = agents
         self.enableAgentControl = enableAgentControl
+        self.formatOnSave = formatOnSave
+        self.formatters = formatters
+    }
+
+    public func formatter(for fileURL: URL, forSave: Bool) -> FormatterPreset? {
+        if forSave && !formatOnSave {
+            return nil
+        }
+        let ext = FormatterPreset.normalizeExtension(fileURL.pathExtension)
+        guard !ext.isEmpty else { return nil }
+        guard let match = formatters.last(where: { $0.extensions.contains(ext) }) else {
+            return nil
+        }
+        if forSave && !match.onSave {
+            return nil
+        }
+        return match
     }
 }
 
@@ -119,6 +211,70 @@ public enum PhasmConfigLoader {
             applyEntry(section: section, key: key, rawValue: rawValue, to: &config)
         }
         applyAgentTables(parsed.agentTables, to: &config)
+        applyFormatterTables(parsed.formatterTables, to: &config)
+    }
+
+    private static func applyFormatterTables(
+        _ tables: [[String: String]],
+        to config: inout PhasmConfig
+    ) {
+        for table in tables {
+            guard let rawCommand = table["command"],
+                  let command = parseString(rawCommand)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !command.isEmpty,
+                  let rawExtensions = table["extensions"],
+                  let parsedExtensions = parseStringArray(rawExtensions) else {
+                continue
+            }
+
+            let normalizedExtensions = FormatterPreset.normalizeExtensions(parsedExtensions)
+            guard !normalizedExtensions.isEmpty else { continue }
+
+            let explicitID = table["id"]
+                .flatMap(parseString)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+
+            let explicitName = table["name"]
+                .flatMap(parseString)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+
+            let args = table["args"].flatMap(parseStringArray) ?? []
+            let onSave = (table["on_save"] ?? table["onsave"]).flatMap(parseBool) ?? true
+
+            let candidate = FormatterPreset(
+                id: explicitID,
+                name: explicitName,
+                extensions: normalizedExtensions,
+                command: command,
+                args: args,
+                onSave: onSave
+            )
+
+            if let existingIndex = config.formatters.firstIndex(where: { existing in
+                if existing.id == candidate.id {
+                    return true
+                }
+                if let explicitName,
+                   existing.name.caseInsensitiveCompare(explicitName) == .orderedSame {
+                    return true
+                }
+                return false
+            }) {
+                let resolvedID = explicitID ?? config.formatters[existingIndex].id
+                config.formatters[existingIndex] = FormatterPreset(
+                    id: resolvedID,
+                    name: candidate.name,
+                    extensions: candidate.extensions,
+                    command: candidate.command,
+                    args: candidate.args,
+                    onSave: candidate.onSave
+                )
+            } else {
+                config.formatters.append(candidate)
+            }
+        }
     }
 
     private static func applyAgentTables(
@@ -199,6 +355,10 @@ public enum PhasmConfigLoader {
             if let flag = parseBool(rawValue) {
                 config.enableAgentControl = flag
             }
+        case "formatonsave":
+            if let flag = parseBool(rawValue) {
+                config.formatOnSave = flag
+            }
         default:
             break
         }
@@ -236,9 +396,14 @@ public enum PhasmConfigLoader {
 
     private static func parseTOML(
         _ source: String
-    ) -> (entries: [(section: String, key: String, value: String)], agentTables: [[String: String]]) {
+    ) -> (
+        entries: [(section: String, key: String, value: String)],
+        agentTables: [[String: String]],
+        formatterTables: [[String: String]]
+    ) {
         var entries: [(String, String, String)] = []
         var agentTables: [[String: String]] = []
+        var formatterTables: [[String: String]] = []
         var currentSection = ""
         var currentArrayTable: String?
 
@@ -254,6 +419,8 @@ public enum PhasmConfigLoader {
                 currentArrayTable = normalizedTable
                 if normalizedTable == "agents" {
                     agentTables.append([:])
+                } else if normalizedTable == "formatters" {
+                    formatterTables.append([:])
                 }
                 continue
             }
@@ -274,13 +441,15 @@ public enum PhasmConfigLoader {
             if let currentArrayTable {
                 if currentArrayTable == "agents", !agentTables.isEmpty {
                     agentTables[agentTables.count - 1][key.lowercased()] = rawVal
+                } else if currentArrayTable == "formatters", !formatterTables.isEmpty {
+                    formatterTables[formatterTables.count - 1][key.lowercased()] = rawVal
                 }
             } else {
                 entries.append((currentSection, key, rawVal))
             }
         }
 
-        return (entries, agentTables)
+        return (entries, agentTables, formatterTables)
     }
 
     private static func splitLogicalStatements(_ source: String) -> [String] {

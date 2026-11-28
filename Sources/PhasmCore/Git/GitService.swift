@@ -59,6 +59,13 @@ public actor GitService {
         return result.stdout
     }
 
+    public func diffAgainstHead(in repoURL: URL, path: String) async -> String? {
+        guard let result = try? await runGit(["diff", "--no-color", "HEAD", "--", path], in: repoURL) else {
+            return nil
+        }
+        return result.stdout.isEmpty ? nil : result.stdout
+    }
+
     public func stage(in repoURL: URL, path: String) async throws {
         _ = try await runGit(["add", "--", path], in: repoURL)
     }
