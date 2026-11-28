@@ -495,6 +495,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var fileWatchers: [UUID: FileWatcher] = [:]
     private var gitStatuses: [UUID: GitRepositoryStatus] = [:]
     private var gitBranches: [UUID: [String]] = [:]
+    private var gitRefreshGenerations: [UUID: UInt64] = [:]
     private var configs: [UUID: PhasmConfig] = [:]
     private var diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)] = [:]
     private var formattingTabIDs: Set<UUID> = []
@@ -1586,6 +1587,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         gitStatuses.removeValue(forKey: workspaceID)
         gitBranches.removeValue(forKey: workspaceID)
+        gitRefreshGenerations.removeValue(forKey: workspaceID)
         configs.removeValue(forKey: workspaceID)
         appState.removeWorkspace(id: workspaceID)
         applyTheme(activeConfig.theme)
@@ -1675,6 +1677,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         fileWatchers.removeAll()
         gitStatuses.removeAll()
         gitBranches.removeAll()
+        gitRefreshGenerations.removeAll()
         configs.removeAll()
         diffCache.removeAll()
 
@@ -1771,13 +1774,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func startWatcherIfNeeded(for workspaceID: UUID, rootURL: URL) {
         guard FileWatcher.shouldWatchRoot(rootURL) else { return }
         guard fileWatchers[workspaceID] == nil else { return }
-        let watcher = FileWatcher(rootURL: rootURL, debounceInterval: 0.15) { [weak self] changedURLs in
-            Task { @MainActor [weak self] in
-                self?.handleWatchedChanges(changedURLs, in: workspaceID)
+        let watcher = FileWatcher(
+            rootURL: rootURL,
+            debounceInterval: 0.15,
+            onGitMetadataChange: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleGitMetadataChange(in: workspaceID)
+                }
+            },
+            onChange: { [weak self] changedURLs in
+                Task { @MainActor [weak self] in
+                    self?.handleWatchedChanges(changedURLs, in: workspaceID)
+                }
             }
-        }
+        )
         watcher.start()
         fileWatchers[workspaceID] = watcher
+    }
+
+    private func handleGitMetadataChange(in workspaceID: UUID) {
+        refreshGitState(for: workspaceID)
+        if let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) {
+            refreshOpenDiffTabs(in: workspace)
+        }
     }
 
     private func handleWatchedChanges(_ urls: [URL], in workspaceID: UUID) {
@@ -2334,6 +2353,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func refreshGitState(for workspaceID: UUID) {
         guard let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) else { return }
+        let generation = (gitRefreshGenerations[workspaceID] ?? 0) &+ 1
+        gitRefreshGenerations[workspaceID] = generation
+
         let rootURL = workspace.rootURL
         if !FileWatcher.shouldWatchRoot(rootURL),
            !FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(".git").path) {
@@ -2349,7 +2371,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 async let branchesTask = service.branches(in: rootURL)
                 let (status, branches) = try await (statusTask, branchesTask)
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self,
+                          self.gitRefreshGenerations[workspaceID] == generation
+                    else { return }
                     self.gitStatuses[workspaceID] = status
                     self.gitBranches[workspaceID] = branches
                     self.syncUI()
@@ -2359,7 +2383,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 }
             } catch {
                 await MainActor.run {
-                    guard let self else { return }
+                    guard let self,
+                          self.gitRefreshGenerations[workspaceID] == generation
+                    else { return }
                     self.gitStatuses.removeValue(forKey: workspaceID)
                     self.gitBranches.removeValue(forKey: workspaceID)
                     self.syncUI()

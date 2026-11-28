@@ -477,6 +477,94 @@ struct PhasmCoreTests {
         #expect(!observed.contains("HEAD"))
     }
 
+    @Test("FileWatcher detects relevant git metadata changes and fires onGitMetadataChange")
+    func fileWatcherGitMetadataDetection() async throws {
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/index"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/HEAD"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/refs/heads/main"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/packed-refs"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/MERGE_HEAD"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/REBASE_HEAD"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/CHERRY_PICK_HEAD"))
+        #expect(FileWatcher.isGitMetadataChange(path: "/repo/.git/REVERT_HEAD"))
+
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git/index.lock"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git/HEAD.lock"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git/refs/heads/main.lock"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git/objects/ab/cdef1234"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git/logs/HEAD"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/.git/COMMIT_EDITMSG"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/Sources/App.swift"))
+        #expect(!FileWatcher.isGitMetadataChange(path: "/repo/HEAD"))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-git-watch-\(UUID().uuidString)")
+        let gitDir = tempDir.appendingPathComponent(".git")
+        try FileManager.default.createDirectory(at: gitDir.appendingPathComponent("objects/ab"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: gitDir.appendingPathComponent("refs/heads"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class GitEventCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var gitEventCount = 0
+            private(set) var fileURLs: [URL] = []
+
+            func recordGitEvent() {
+                lock.lock()
+                gitEventCount += 1
+                lock.unlock()
+            }
+
+            func recordFiles(_ urls: [URL]) {
+                lock.lock()
+                fileURLs.append(contentsOf: urls)
+                lock.unlock()
+            }
+
+            var snapshot: (gitEventCount: Int, fileURLs: [URL]) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (gitEventCount, fileURLs)
+            }
+        }
+
+        let capture = GitEventCapture()
+        let watcher = FileWatcher(
+            rootURL: tempDir,
+            debounceInterval: 0.05,
+            onGitMetadataChange: {
+                capture.recordGitEvent()
+            },
+            onChange: { urls in
+                capture.recordFiles(urls)
+            }
+        )
+        watcher.start()
+        defer { watcher.stop() }
+
+        try await Task.sleep(for: .milliseconds(100))
+        try Data("lock".utf8).write(to: gitDir.appendingPathComponent("index.lock"))
+        try Data("obj".utf8).write(to: gitDir.appendingPathComponent("objects/ab/1234"))
+        try await Task.sleep(for: .milliseconds(250))
+
+        #expect(capture.snapshot.gitEventCount == 0)
+        #expect(capture.snapshot.fileURLs.isEmpty)
+
+        try Data("ref: refs/heads/main\n".utf8).write(to: gitDir.appendingPathComponent("HEAD"))
+
+        for _ in 0..<20 {
+            if capture.snapshot.gitEventCount > 0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        let finalSnapshot = capture.snapshot
+        #expect(finalSnapshot.gitEventCount >= 1)
+        #expect(finalSnapshot.fileURLs.isEmpty)
+    }
+
     @Test("PhasmConfigLoader parses comments, sections, numbers, arrays, and overrides global with .phasm.toml")
     func phasmConfigLoaderParsesAndOverrides() throws {
         let tempDir = FileManager.default.temporaryDirectory

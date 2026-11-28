@@ -44,19 +44,23 @@ public final class FileWatcher: @unchecked Sendable {
     public let debounceInterval: TimeInterval
 
     private let onChange: @Sendable ([URL]) -> Void
+    private let onGitMetadataChange: (@Sendable () -> Void)?
     private let queue = DispatchQueue(label: "com.phasm.filewatcher")
     private var stream: FSEventStreamRef?
     private var pendingURLs: Set<URL> = []
+    private var hasPendingGitMetadataChange = false
     private var debounceWorkItem: DispatchWorkItem?
     private var isRunning = false
 
     public init(
         rootURL: URL,
         debounceInterval: TimeInterval = 0.15,
+        onGitMetadataChange: (@Sendable () -> Void)? = nil,
         onChange: @escaping @Sendable ([URL]) -> Void
     ) {
         self.rootURL = rootURL.standardizedFileURL
         self.debounceInterval = max(0, debounceInterval)
+        self.onGitMetadataChange = onGitMetadataChange
         self.onChange = onChange
     }
 
@@ -85,6 +89,35 @@ public final class FileWatcher: @unchecked Sendable {
             unique.insert(URL(fileURLWithPath: path).standardizedFileURL)
         }
         return unique.sorted { $0.path < $1.path }
+    }
+
+    private static let gitMetadataFileNames: Set<String> = [
+        "HEAD",
+        "index",
+        "packed-refs",
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+    ]
+
+    public static func isGitMetadataChange(path: String) -> Bool {
+        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        guard let gitIndex = components.lastIndex(of: ".git") else { return false }
+        let relative = components[(gitIndex + 1)...]
+        guard let first = relative.first,
+              let last = relative.last,
+              !last.hasSuffix(".lock")
+        else {
+            return false
+        }
+        if first == "objects" || first == "logs" {
+            return false
+        }
+        if relative.count == 1 {
+            return gitMetadataFileNames.contains(first)
+        }
+        return first == "refs"
     }
 
     public func start() {
@@ -154,6 +187,7 @@ public final class FileWatcher: @unchecked Sendable {
             debounceWorkItem?.cancel()
             debounceWorkItem = nil
             pendingURLs.removeAll()
+            hasPendingGitMetadataChange = false
 
             guard let activeStream = stream else {
                 isRunning = false
@@ -170,9 +204,16 @@ public final class FileWatcher: @unchecked Sendable {
 
     private func enqueue(paths: [String]) {
         let filtered = Self.filterRelevantURLs(from: paths)
-        guard !filtered.isEmpty else { return }
+        let hasGitMetadata = onGitMetadataChange != nil
+            && paths.contains(where: { Self.isGitMetadataChange(path: $0) })
+        guard !filtered.isEmpty || hasGitMetadata else { return }
 
-        pendingURLs.formUnion(filtered)
+        if !filtered.isEmpty {
+            pendingURLs.formUnion(filtered)
+        }
+        if hasGitMetadata {
+            hasPendingGitMetadataChange = true
+        }
         debounceWorkItem?.cancel()
 
         let workItem = DispatchWorkItem { [weak self] in
@@ -184,9 +225,16 @@ public final class FileWatcher: @unchecked Sendable {
 
     private func flushPending() {
         debounceWorkItem = nil
-        guard !pendingURLs.isEmpty else { return }
         let urls = pendingURLs.sorted { $0.path < $1.path }
+        let shouldNotifyGit = hasPendingGitMetadataChange
         pendingURLs.removeAll()
-        onChange(urls)
+        hasPendingGitMetadataChange = false
+
+        if !urls.isEmpty {
+            onChange(urls)
+        }
+        if shouldNotifyGit {
+            onGitMetadataChange?()
+        }
     }
 }
