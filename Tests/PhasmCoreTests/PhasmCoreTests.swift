@@ -1069,6 +1069,125 @@ struct PhasmCoreTests {
         #expect(bothCopy.message.contains("1 unsaved file"))
         #expect(bothCopy.message.contains("1 open terminal (2 panes)"))
     }
+
+    @Test("formats editor selection reference and structured diff review prompt and manages workspace review comments")
+    func inlineReviewFormattingAndWorkspaceManagement() {
+        let root = URL(fileURLWithPath: "/tmp/phasm-repo")
+        let fileURL = root.appendingPathComponent("Sources/App.swift")
+        let outsideURL = URL(fileURLWithPath: "/var/other/file.swift")
+
+        // Line range calculation with UTF-16 NSRange
+        let sample = "first\nsecond 😀\nthird\nfourth"
+        #expect(InlineReviewFormatter.lineRange(for: NSRange(location: 0, length: 0), in: "") == 1...1)
+        #expect(InlineReviewFormatter.lineRange(for: NSRange(location: 0, length: 0), in: sample) == 1...1)
+        #expect(InlineReviewFormatter.lineRange(for: NSRange(location: 0, length: 6), in: sample) == 1...1) // "first\n" excludes trailing newline
+        #expect(InlineReviewFormatter.lineRange(for: NSRange(location: 6, length: 0), in: sample) == 2...2) // start of line 2
+        // "first\n" (6) + "second 😀\n" (7 + 2 + 1 = 10) -> location 16 is start of "third"
+        #expect(InlineReviewFormatter.lineRange(for: NSRange(location: 6, length: 12), in: sample) == 2...3)
+        #expect(InlineReviewFormatter.lineRange(for: NSRange(location: 999, length: 10), in: sample) == 4...4)
+
+        // Editor reference formatting
+        let singleRef = InlineReviewFormatter.formatEditorReference(
+            fileURL: fileURL,
+            workspaceRoot: root,
+            utf16Range: NSRange(location: 6, length: 0),
+            in: sample
+        )
+        #expect(singleRef == "@Sources/App.swift:L2 ")
+
+        let multiRef = InlineReviewFormatter.formatEditorReference(
+            fileURL: fileURL,
+            workspaceRoot: root,
+            utf16Range: NSRange(location: 6, length: 12),
+            in: sample
+        )
+        #expect(multiRef == "@Sources/App.swift:L2-L3 ")
+
+        let outsideRef = InlineReviewFormatter.formatEditorReference(
+            fileURL: outsideURL,
+            workspaceRoot: root,
+            lineRange: 10...10
+        )
+        #expect(outsideRef == "@/var/other/file.swift:L10 ")
+
+        // Structured diff review prompt formatting
+        #expect(InlineReviewFormatter.formatReviewPrompt(comments: []) == nil)
+
+        let c1 = InlineReviewComment(
+            fileURL: fileURL,
+            relativePath: "Sources/App.swift",
+            startLine: 10,
+            endLine: 12,
+            hunkHeader: "@@ -8,4 +10,5 @@",
+            codeSnippet: "let x = 1\nlet y = 2",
+            body: "Extract this into a helper."
+        )
+        let c2 = InlineReviewComment(
+            fileURL: root.appendingPathComponent("Sources/Other.swift"),
+            relativePath: "Sources/Other.swift",
+            startLine: 42,
+            endLine: 42,
+            side: .old,
+            codeSnippet: "   ",
+            body: "Why was this guard removed?"
+        )
+        let prompt = InlineReviewFormatter.formatReviewPrompt(comments: [c1, c2])
+        #expect(prompt != nil)
+        #expect(prompt?.contains("Sources/App.swift:L10-L12") == true)
+        #expect(prompt?.contains("let x = 1\nlet y = 2") == true)
+        #expect(prompt?.contains("Extract this into a helper.") == true)
+        #expect(prompt?.contains("Sources/Other.swift:L42 (old)") == true)
+        #expect(prompt?.contains("Why was this guard removed?") == true)
+
+        // Workspace review comments CRUD
+        var workspace = WorkspaceContext(rootURL: root)
+        #expect(workspace.reviewComments.isEmpty)
+
+        workspace.addReviewComment(c1)
+        workspace.addReviewComment(c2)
+        #expect(workspace.reviewComments.count == 2)
+        #expect(workspace.reviewComments(for: fileURL).map(\.id) == [c1.id])
+
+        let didUpdate = workspace.updateReviewComment(id: c1.id, body: "Updated comment body")
+        #expect(didUpdate)
+        #expect(workspace.reviewComments.first(where: { $0.id == c1.id })?.body == "Updated comment body")
+        let didUpdateMissing = workspace.updateReviewComment(id: UUID(), body: "Missing")
+        #expect(!didUpdateMissing)
+
+        let didRemove = workspace.removeReviewComment(id: c1.id)
+        #expect(didRemove)
+        #expect(workspace.reviewComments.map(\.id) == [c2.id])
+        let didRemoveAgain = workspace.removeReviewComment(id: c1.id)
+        #expect(!didRemoveAgain)
+
+        workspace.clearReviewComments()
+        #expect(workspace.reviewComments.isEmpty)
+
+        // Preferred terminal resolution
+        #expect(workspace.preferredTerminalTabID() == nil)
+        #expect(workspace.terminalTabs().isEmpty)
+
+        let term1 = workspace.openTerminal(TerminalSession(title: "Claude", workingDirectory: root))
+        let term2 = workspace.openTerminal(TerminalSession(title: "Codex", workingDirectory: root))
+        #expect(workspace.terminalTabs().map(\.id) == [term1.id, term2.id])
+        #expect(workspace.preferredTerminalTabID() == term2.id)
+
+        // Switching to a file tab remembers the last focused terminal
+        _ = workspace.openFile(fileURL)
+        #expect(workspace.preferredTerminalTabID() == term2.id)
+
+        // Explicitly recording focus on term1 updates preference
+        workspace.recordFocusedTerminal(tabID: term1.id)
+        #expect(workspace.preferredTerminalTabID() == term1.id)
+
+        // Closing term1 falls back to remaining term2
+        _ = workspace.closeTab(id: term1.id)
+        #expect(workspace.preferredTerminalTabID() == term2.id)
+
+        // Closing last terminal yields nil
+        _ = workspace.closeTab(id: term2.id)
+        #expect(workspace.preferredTerminalTabID() == nil)
+    }
 }
 
 private func runShellGit(_ arguments: [String], in repoURL: URL) throws {

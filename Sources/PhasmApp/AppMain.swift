@@ -101,6 +101,10 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.showFindInFiles()
     }
 
+    @objc private func sendSelectionToAgent(_ sender: Any?) {
+        windowController?.sendSelectionToAgent()
+    }
+
     @objc private func saveActiveFile(_ sender: Any?) {
         windowController?.saveActiveFile()
     }
@@ -238,6 +242,13 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             keyEquivalent: "f"
         )
         findInFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        let sendSelectionItem = editMenu.addItem(
+            withTitle: "Send Selection to Agent",
+            action: #selector(sendSelectionToAgent(_:)),
+            keyEquivalent: "l"
+        )
+        sendSelectionItem.keyEquivalentModifierMask = [.command, .shift]
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
@@ -319,6 +330,9 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(sendSelectionToAgent(_:)) {
+            return windowController?.canSendSelectionToAgent ?? false
+        }
         if menuItem.action == #selector(nextDiffChange(_:))
             || menuItem.action == #selector(previousDiffChange(_:)) {
             return windowController?.canNavigateDiffChanges ?? false
@@ -1083,6 +1097,46 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         leftController.submitCommitFromShortcut()
     }
 
+    var canSendSelectionToAgent: Bool {
+        guard let workspace = appState.activeWorkspace else { return false }
+        return !mainAreaController.isTerminalFirstResponder && mainAreaController.canSendEditorSelection(in: workspace)
+    }
+
+    func sendSelectionToAgent() {
+        guard let workspace = appState.activeWorkspace,
+              let reference = mainAreaController.activeEditorSelectionReference(in: workspace) else {
+            return
+        }
+        guard let targetTabID = workspace.preferredTerminalTabID() else {
+            showAlert(
+                title: "No Open Terminal",
+                message: "Open a terminal in this workspace before sending an editor selection to an agent."
+            )
+            return
+        }
+        _ = pasteTextToTerminal(reference, tabID: targetTabID, in: workspace.id)
+    }
+
+    private func sendReviewCommentsToTerminal(targetTabID: UUID?) {
+        guard let workspace = appState.activeWorkspace,
+              let prompt = InlineReviewFormatter.formatReviewPrompt(comments: workspace.reviewComments) else {
+            return
+        }
+        guard let resolvedTabID = targetTabID ?? workspace.preferredTerminalTabID() else {
+            showAlert(
+                title: "No Open Terminal",
+                message: "Open a terminal in this workspace before sending review comments to an agent."
+            )
+            return
+        }
+        if pasteTextToTerminal(prompt, tabID: resolvedTabID, in: workspace.id) {
+            appState.updateWorkspace(id: workspace.id) { context in
+                context.clearReviewComments()
+            }
+            syncUI()
+        }
+    }
+
     var canNavigateDiffChanges: Bool {
         guard let workspace = appState.activeWorkspace else { return false }
         return !mainAreaController.isTerminalFirstResponder && mainAreaController.isShowingDiff(in: workspace)
@@ -1615,6 +1669,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             self?.syncUI()
         }
+        mainAreaController.onAddReviewComment = { [weak self] comment in
+            self?.appState.updateActiveWorkspace { context in
+                context.addReviewComment(comment)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onUpdateReviewComment = { [weak self] commentID, body in
+            self?.appState.updateActiveWorkspace { context in
+                _ = context.updateReviewComment(id: commentID, body: body)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onDeleteReviewComment = { [weak self] commentID in
+            self?.appState.updateActiveWorkspace { context in
+                _ = context.removeReviewComment(id: commentID)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onClearReviewComments = { [weak self] in
+            self?.appState.updateActiveWorkspace { context in
+                context.clearReviewComments()
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onSendReviewToTerminal = { [weak self] targetTabID in
+            self?.sendReviewCommentsToTerminal(targetTabID: targetTabID)
+        }
 
         mainAreaController.onTerminalTitleChanged = { [weak self] tabID, title in
             self?.updateTerminalTitle(tabID: tabID, title: title)
@@ -1633,6 +1714,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         mainAreaController.onTerminalLeafFocused = { [weak self] tabID, _ in
             guard let self else { return }
+            self.appState.updateActiveWorkspace { context in
+                context.recordFocusedTerminal(tabID: tabID)
+            }
             let clearedDone = self.appState.clearDoneAgentStatus(tabID: tabID)
             self.clearTerminalBell(tabID: tabID, syncAfter: !clearedDone)
             if clearedDone {
@@ -1990,6 +2074,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let workspace = appState.activeWorkspace {
             mainAreaController.focusActiveTerminal(in: workspace)
         }
+    }
+
+    @discardableResult
+    private func pasteTextToTerminal(_ text: String, tabID: UUID, in workspaceID: UUID) -> Bool {
+        focusTerminalWork(workspaceID: workspaceID, tabID: tabID)
+        return mainAreaController.pasteText(text, intoTerminalTab: tabID)
     }
 
     private func splitActiveTerminal(axis: TerminalSplitAxis) {

@@ -6,15 +6,46 @@ enum DiffViewMode: Int {
     case sideBySide = 1
 }
 
+struct DiffTerminalTarget: Equatable {
+    let tabID: UUID
+    let title: String
+}
+
 @MainActor
 final class DiffContentView: NSView {
     var onStageHunk: ((GitFileDiff, Int) -> Void)?
     var onUnstageHunk: ((GitFileDiff, Int) -> Void)?
     var onRevertHunk: ((GitFileDiff, Int) -> Void)?
     var onOpenFileAtLine: ((URL, Int) -> Void)?
+    var onAddReviewComment: ((InlineReviewComment) -> Void)?
+    var onUpdateReviewComment: ((UUID, String) -> Void)?
+    var onDeleteReviewComment: ((UUID) -> Void)?
+    var onClearReviewComments: (() -> Void)?
+    var onSendReviewToTerminal: ((UUID?) -> Void)?
 
     private let headerBar = NSView()
     private let headerSeparator = PhasmHairlineView(orientation: .horizontal)
+    private let reviewBar = NSView()
+    private let reviewBarSeparator = PhasmHairlineView(orientation: .horizontal)
+    private let reviewSummaryLabel = NSTextField(labelWithString: "")
+    private let clearReviewButton = PhasmPillButton(
+        title: "Clear",
+        fontSize: 11,
+        cornerRadius: PhasmRadius.s,
+        horizontalPadding: 8,
+        verticalPadding: 2,
+        toolTip: "Clear All Pending Review Comments"
+    )
+    private let sendReviewButton = PhasmPillButton(
+        title: "Send Review → Agent",
+        fontSize: 11,
+        cornerRadius: PhasmRadius.s,
+        horizontalPadding: 10,
+        verticalPadding: 2,
+        toolTip: "Send Pending Review Comments to Terminal"
+    )
+    private var reviewBarHeightConstraint: NSLayoutConstraint?
+
     private let headerLabel = NSTextField(labelWithString: "")
     private let hunkIndicatorLabel = NSTextField(labelWithString: "0/0")
     private let prevButton = PhasmHoverButton(
@@ -58,11 +89,16 @@ final class DiffContentView: NSView {
     private var hunkCards: [DiffHunkCardView] = []
 
     private var currentTabID: UUID?
+    private var currentWorkspaceRootURL: URL?
     private var currentFileURL: URL?
     private var currentFileName: String = ""
     private var currentDiff: GitFileDiff?
     private var currentStaged: Bool = false
     private var currentIsUntracked: Bool = false
+    private var currentFileComments: [InlineReviewComment] = []
+    private var totalWorkspaceCommentCount: Int = 0
+    private var availableTerminals: [DiffTerminalTarget] = []
+    private var preferredTerminalTabID: UUID?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -70,6 +106,27 @@ final class DiffContentView: NSView {
 
         headerBar.wantsLayer = true
         headerBar.translatesAutoresizingMaskIntoConstraints = false
+
+        reviewBar.wantsLayer = true
+        reviewBar.translatesAutoresizingMaskIntoConstraints = false
+        reviewBar.isHidden = true
+        reviewBarSeparator.isHidden = true
+
+        reviewSummaryLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        reviewSummaryLabel.textColor = PhasmColors.textSecondary
+        reviewSummaryLabel.lineBreakMode = .byTruncatingTail
+        reviewSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        reviewSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        clearReviewButton.target = self
+        clearReviewButton.action = #selector(clearReviewTapped)
+
+        sendReviewButton.target = self
+        sendReviewButton.action = #selector(sendReviewTapped)
+
+        reviewBar.addSubview(reviewSummaryLabel)
+        reviewBar.addSubview(clearReviewButton)
+        reviewBar.addSubview(sendReviewButton)
 
         headerLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         headerLabel.textColor = PhasmColors.textPrimary
@@ -138,8 +195,13 @@ final class DiffContentView: NSView {
 
         addSubview(headerBar)
         addSubview(headerSeparator)
+        addSubview(reviewBar)
+        addSubview(reviewBarSeparator)
         addSubview(scrollView)
         addSubview(emptyLabel)
+
+        let reviewBarHeight = reviewBar.heightAnchor.constraint(equalToConstant: 0)
+        reviewBarHeightConstraint = reviewBarHeight
 
         NSLayoutConstraint.activate([
             headerBar.topAnchor.constraint(equalTo: topAnchor),
@@ -163,7 +225,26 @@ final class DiffContentView: NSView {
             headerSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
 
-            scrollView.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+            reviewBar.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
+            reviewBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            reviewBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            reviewBarHeight,
+
+            reviewSummaryLabel.leadingAnchor.constraint(equalTo: reviewBar.leadingAnchor, constant: PhasmSpacing.sm),
+            reviewSummaryLabel.centerYAnchor.constraint(equalTo: reviewBar.centerYAnchor),
+
+            sendReviewButton.trailingAnchor.constraint(equalTo: reviewBar.trailingAnchor, constant: -PhasmSpacing.sm),
+            sendReviewButton.centerYAnchor.constraint(equalTo: reviewBar.centerYAnchor),
+
+            clearReviewButton.trailingAnchor.constraint(equalTo: sendReviewButton.leadingAnchor, constant: -6),
+            clearReviewButton.centerYAnchor.constraint(equalTo: reviewBar.centerYAnchor),
+            reviewSummaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: clearReviewButton.leadingAnchor, constant: -8),
+
+            reviewBarSeparator.topAnchor.constraint(equalTo: reviewBar.bottomAnchor),
+            reviewBarSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            reviewBarSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            scrollView.topAnchor.constraint(equalTo: reviewBarSeparator.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -180,6 +261,7 @@ final class DiffContentView: NSView {
 
         applyAppearance()
         updateNavigationControls()
+        updateReviewBar()
     }
 
     @available(*, unavailable)
@@ -195,30 +277,53 @@ final class DiffContentView: NSView {
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
         headerBar.layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: headerBar)
+        reviewBar.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: reviewBar)
         scrollView.backgroundColor = PhasmColors.mainBackground
     }
 
     func update(
         tabID: UUID,
+        workspaceRootURL: URL?,
         fileURL: URL,
         fileName: String,
         diff: GitFileDiff?,
         staged: Bool,
-        isUntracked: Bool
+        isUntracked: Bool,
+        fileReviewComments: [InlineReviewComment],
+        totalWorkspaceReviewCommentCount: Int,
+        availableTerminals: [DiffTerminalTarget],
+        preferredTerminalTabID: UUID?
     ) {
         let isNewTab = currentTabID != tabID
+        let needsRerender = isNewTab
+            || currentWorkspaceRootURL != workspaceRootURL
+            || currentFileURL != fileURL
+            || currentFileName != fileName
+            || currentDiff != diff
+            || currentStaged != staged
+            || currentIsUntracked != isUntracked
+            || currentFileComments != fileReviewComments
+
         currentTabID = tabID
+        currentWorkspaceRootURL = workspaceRootURL
         currentFileURL = fileURL
         currentFileName = fileName
         currentDiff = diff
         currentStaged = staged
         currentIsUntracked = isUntracked
+        currentFileComments = fileReviewComments
+        totalWorkspaceCommentCount = totalWorkspaceReviewCommentCount
+        self.availableTerminals = availableTerminals
+        self.preferredTerminalTabID = preferredTerminalTabID
 
         if isNewTab {
             selectedHunkIndex = 0
         }
 
-        renderCurrentDiff()
+        updateReviewBar()
+        if needsRerender {
+            renderCurrentDiff()
+        }
     }
 
     var hunkProgress: (current: Int, total: Int)? {
@@ -248,29 +353,76 @@ final class DiffContentView: NSView {
         }
         hunkCards.removeAll()
 
-        guard let diff = currentDiff, !diff.hunks.isEmpty else {
+        let hunks = currentDiff?.hunks ?? []
+        guard let diff = currentDiff, !hunks.isEmpty else {
             selectedHunkIndex = 0
-            emptyLabel.isHidden = false
+            if currentFileComments.isEmpty {
+                emptyLabel.isHidden = false
+            } else {
+                emptyLabel.isHidden = true
+                addUnmatchedCommentsCard(currentFileComments)
+            }
             updateNavigationControls()
             return
         }
 
         emptyLabel.isHidden = true
-        selectedHunkIndex = min(max(0, selectedHunkIndex), diff.hunks.count - 1)
+        selectedHunkIndex = min(max(0, selectedHunkIndex), hunks.count - 1)
 
-        for (index, hunk) in diff.hunks.enumerated() {
+        var commentsByHunk: [[InlineReviewComment]] = Array(repeating: [], count: hunks.count)
+        var unmatchedComments: [InlineReviewComment] = []
+
+        for comment in currentFileComments {
+            if let hunkHeader = comment.hunkHeader,
+               let matchIndex = hunks.firstIndex(where: { $0.header == hunkHeader }) {
+                commentsByHunk[matchIndex].append(comment)
+            } else if let overlapIndex = hunks.firstIndex(where: { Self.hunk($0, contains: comment) }) {
+                commentsByHunk[overlapIndex].append(comment)
+            } else {
+                unmatchedComments.append(comment)
+            }
+        }
+
+        let fileURL = currentFileURL ?? URL(fileURLWithPath: currentFileName)
+        let relativePath = FileTreeOperations.formatCopyPath(
+            fileURL,
+            style: .relativePath,
+            rootURL: currentWorkspaceRootURL
+        )
+
+        for (index, hunk) in hunks.enumerated() {
             let card = DiffHunkCardView(
                 hunk: hunk,
                 staged: currentStaged,
                 isUntracked: currentIsUntracked,
                 viewMode: viewMode,
                 isSelected: index == selectedHunkIndex,
+                comments: commentsByHunk[index],
                 onSelect: { [weak self] in
                     self?.selectHunk(at: index)
                 },
                 onStage: { [weak self] in self?.onStageHunk?(diff, index) },
                 onUnstage: { [weak self] in self?.onUnstageHunk?(diff, index) },
-                onRevert: { [weak self] in self?.onRevertHunk?(diff, index) }
+                onRevert: { [weak self] in self?.onRevertHunk?(diff, index) },
+                onCreateComment: { [weak self] startLine, endLine, side, snippet, body in
+                    let comment = InlineReviewComment(
+                        fileURL: fileURL,
+                        relativePath: relativePath,
+                        startLine: startLine,
+                        endLine: endLine,
+                        side: side,
+                        hunkHeader: hunk.header,
+                        codeSnippet: snippet,
+                        body: body
+                    )
+                    self?.onAddReviewComment?(comment)
+                },
+                onUpdateComment: { [weak self] id, body in
+                    self?.onUpdateReviewComment?(id, body)
+                },
+                onDeleteComment: { [weak self] id in
+                    self?.onDeleteReviewComment?(id)
+                }
             )
             card.translatesAutoresizingMaskIntoConstraints = false
             stackView.addArrangedSubview(card)
@@ -278,7 +430,41 @@ final class DiffContentView: NSView {
             card.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
         }
 
+        if !unmatchedComments.isEmpty {
+            addUnmatchedCommentsCard(unmatchedComments)
+        }
+
         updateNavigationControls()
+    }
+
+    private func addUnmatchedCommentsCard(_ comments: [InlineReviewComment]) {
+        let card = DiffUnmatchedCommentsCardView(
+            comments: comments,
+            onUpdateComment: { [weak self] id, body in
+                self?.onUpdateReviewComment?(id, body)
+            },
+            onDeleteComment: { [weak self] id in
+                self?.onDeleteReviewComment?(id)
+            }
+        )
+        card.translatesAutoresizingMaskIntoConstraints = false
+        stackView.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
+    }
+
+    private static func hunk(_ hunk: GitDiffHunk, contains comment: InlineReviewComment) -> Bool {
+        switch comment.side {
+        case .new:
+            guard hunk.newCount > 0 else { return false }
+            let lower = hunk.newStart
+            let upper = hunk.newStart + hunk.newCount - 1
+            return comment.startLine <= upper && comment.endLine >= lower
+        case .old:
+            guard hunk.oldCount > 0 else { return false }
+            let lower = hunk.oldStart
+            let upper = hunk.oldStart + hunk.oldCount - 1
+            return comment.startLine <= upper && comment.endLine >= lower
+        }
     }
 
     private func selectHunk(at index: Int) {
@@ -312,6 +498,47 @@ final class DiffContentView: NSView {
             nextButton.isEnabled = false
         }
         openFileButton.isEnabled = currentFileURL != nil
+    }
+
+    private func updateReviewBar() {
+        let hasComments = totalWorkspaceCommentCount > 0
+        reviewBar.isHidden = !hasComments
+        reviewBarSeparator.isHidden = !hasComments
+        reviewBarHeightConstraint?.constant = hasComments ? 32 : 0
+        if hasComments {
+            let noun = totalWorkspaceCommentCount == 1 ? "review comment" : "review comments"
+            reviewSummaryLabel.stringValue = "\(totalWorkspaceCommentCount) \(noun) pending"
+        }
+    }
+
+    @objc private func clearReviewTapped() {
+        onClearReviewComments?()
+    }
+
+    @objc private func sendReviewTapped() {
+        if availableTerminals.count > 1 {
+            let menu = NSMenu()
+            for terminal in availableTerminals {
+                let item = NSMenuItem(
+                    title: terminal.title,
+                    action: #selector(sendReviewToPickedTerminal(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = terminal.tabID
+                item.state = (terminal.tabID == preferredTerminalTabID) ? .on : .off
+                menu.addItem(item)
+            }
+            let anchor = NSPoint(x: 0, y: sendReviewButton.bounds.height + 4)
+            menu.popUp(positioning: nil, at: anchor, in: sendReviewButton)
+            return
+        }
+        onSendReviewToTerminal?(preferredTerminalTabID)
+    }
+
+    @objc private func sendReviewToPickedTerminal(_ sender: NSMenuItem) {
+        let tabID = sender.representedObject as? UUID
+        onSendReviewToTerminal?(tabID)
     }
 
     @objc private func prevTapped() {
@@ -426,12 +653,24 @@ private final class FlippedDocumentView: NSView {
 
 @MainActor
 private final class DiffHunkCardView: NSView {
+    private let hunk: GitDiffHunk
+    private let viewMode: DiffViewMode
+    private let sideBySideRows: [GitSideBySideRow]
     private let headerBar = NSView()
     private let headerSeparator = PhasmHairlineView(orientation: .horizontal)
+    private let commentsContainer = NSStackView()
+    private var unifiedCodeView: DiffCodeTextView?
+    private var leftCodeView: DiffCodeTextView?
+    private var rightCodeView: DiffCodeTextView?
+    private var activeComposer: DiffCommentComposerView?
+
     private let onSelect: () -> Void
     private let onStage: () -> Void
     private let onUnstage: () -> Void
     private let onRevert: () -> Void
+    private let onCreateComment: (Int, Int, InlineReviewSide, String?, String) -> Void
+    private let onUpdateComment: (UUID, String) -> Void
+    private let onDeleteComment: (UUID) -> Void
     private var isSelected: Bool
 
     init(
@@ -440,16 +679,26 @@ private final class DiffHunkCardView: NSView {
         isUntracked: Bool,
         viewMode: DiffViewMode,
         isSelected: Bool,
+        comments: [InlineReviewComment],
         onSelect: @escaping () -> Void,
         onStage: @escaping () -> Void,
         onUnstage: @escaping () -> Void,
-        onRevert: @escaping () -> Void
+        onRevert: @escaping () -> Void,
+        onCreateComment: @escaping (Int, Int, InlineReviewSide, String?, String) -> Void,
+        onUpdateComment: @escaping (UUID, String) -> Void,
+        onDeleteComment: @escaping (UUID) -> Void
     ) {
+        self.hunk = hunk
+        self.viewMode = viewMode
+        self.sideBySideRows = viewMode == .sideBySide ? hunk.sideBySideRows() : []
         self.isSelected = isSelected
         self.onSelect = onSelect
         self.onStage = onStage
         self.onUnstage = onUnstage
         self.onRevert = onRevert
+        self.onCreateComment = onCreateComment
+        self.onUpdateComment = onUpdateComment
+        self.onDeleteComment = onDeleteComment
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -522,11 +771,50 @@ private final class DiffHunkCardView: NSView {
             }
         }
 
-        let bodyView = Self.makeBodyView(for: hunk, viewMode: viewMode)
+        let commentButton = PhasmPillButton(
+            title: "Comment",
+            fontSize: 11,
+            cornerRadius: PhasmRadius.s,
+            horizontalPadding: 8,
+            verticalPadding: 2,
+            toolTip: "Add Review Comment on Selected Lines or Hunk"
+        )
+        commentButton.target = self
+        commentButton.action = #selector(commentTapped)
+        headerBar.addSubview(commentButton)
+        NSLayoutConstraint.activate([
+            commentButton.trailingAnchor.constraint(equalTo: trailingAnchorTarget, constant: trailingSpacing),
+            commentButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+        ])
+        trailingAnchorTarget = commentButton.leadingAnchor
+        trailingSpacing = -6
+
+        let bodyView = makeBodyView()
+
+        commentsContainer.orientation = .vertical
+        commentsContainer.alignment = .leading
+        commentsContainer.spacing = 0
+        commentsContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        for comment in comments {
+            let row = DiffReviewCommentRowView(
+                comment: comment,
+                onSaveEdit: { [weak self] updatedBody in
+                    self?.onUpdateComment(comment.id, updatedBody)
+                },
+                onDelete: { [weak self] in
+                    self?.onDeleteComment(comment.id)
+                }
+            )
+            row.translatesAutoresizingMaskIntoConstraints = false
+            commentsContainer.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: commentsContainer.widthAnchor).isActive = true
+        }
 
         addSubview(headerBar)
         addSubview(headerSeparator)
         addSubview(bodyView)
+        addSubview(commentsContainer)
 
         NSLayoutConstraint.activate([
             headerBar.topAnchor.constraint(equalTo: topAnchor),
@@ -545,7 +833,11 @@ private final class DiffHunkCardView: NSView {
             bodyView.topAnchor.constraint(equalTo: headerSeparator.bottomAnchor),
             bodyView.leadingAnchor.constraint(equalTo: leadingAnchor),
             bodyView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            bodyView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            commentsContainer.topAnchor.constraint(equalTo: bodyView.bottomAnchor),
+            commentsContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            commentsContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+            commentsContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
         applyCardAppearance()
@@ -580,31 +872,43 @@ private final class DiffHunkCardView: NSView {
         layer?.borderColor = border.resolvedCGColor(in: self)
     }
 
-    private static func makeBodyView(for hunk: GitDiffHunk, viewMode: DiffViewMode) -> NSView {
+    private func makeBodyView() -> NSView {
         switch viewMode {
         case .unified:
-            let codeView = makeCodeTextView(wrapLines: true)
-            let content = attributedUnifiedLines(for: hunk.lines)
+            let codeView = Self.makeCodeTextView(wrapLines: true)
+            let content = Self.attributedUnifiedLines(for: hunk.lines)
             codeView.setDiffContent(text: content.text, rowBackgrounds: content.backgrounds)
+            codeView.onRequestComment = { [weak self] in
+                self?.openInlineComposer()
+            }
+            unifiedCodeView = codeView
             return codeView
         case .sideBySide:
-            return makeSideBySideBodyView(rows: hunk.sideBySideRows())
+            return makeSideBySideBodyView(rows: sideBySideRows)
         }
     }
 
-    private static func makeSideBySideBodyView(rows: [GitSideBySideRow]) -> NSView {
+    private func makeSideBySideBodyView(rows: [GitSideBySideRow]) -> NSView {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
 
-        let leftCodeView = makeCodeTextView(wrapLines: false)
-        let leftContent = attributedSideColumn(rows: rows, isLeft: true)
+        let leftCodeView = Self.makeCodeTextView(wrapLines: false)
+        let leftContent = Self.attributedSideColumn(rows: rows, isLeft: true)
         leftCodeView.setDiffContent(text: leftContent.text, rowBackgrounds: leftContent.backgrounds)
+        leftCodeView.onRequestComment = { [weak self] in
+            self?.openInlineComposer(preferredCodeView: leftCodeView)
+        }
+        self.leftCodeView = leftCodeView
 
         let divider = PhasmHairlineView(orientation: .vertical)
 
-        let rightCodeView = makeCodeTextView(wrapLines: false)
-        let rightContent = attributedSideColumn(rows: rows, isLeft: false)
+        let rightCodeView = Self.makeCodeTextView(wrapLines: false)
+        let rightContent = Self.attributedSideColumn(rows: rows, isLeft: false)
         rightCodeView.setDiffContent(text: rightContent.text, rowBackgrounds: rightContent.backgrounds)
+        rightCodeView.onRequestComment = { [weak self] in
+            self?.openInlineComposer(preferredCodeView: rightCodeView)
+        }
+        self.rightCodeView = rightCodeView
 
         container.addSubview(leftCodeView)
         container.addSubview(divider)
@@ -629,6 +933,162 @@ private final class DiffHunkCardView: NSView {
         ])
 
         return container
+    }
+
+    private struct CommentTarget {
+        let startLine: Int
+        let endLine: Int
+        let side: InlineReviewSide
+        let snippet: String?
+
+        var rangeLabel: String {
+            let base = startLine == endLine ? "L\(startLine)" : "L\(startLine)-L\(endLine)"
+            return side == .old ? "\(base) (old)" : base
+        }
+    }
+
+    private func openInlineComposer(preferredCodeView: DiffCodeTextView? = nil) {
+        onSelect()
+        if let existing = activeComposer {
+            existing.focusInput()
+            return
+        }
+
+        let target = resolveCommentTarget(preferredCodeView: preferredCodeView)
+        let composer = DiffCommentComposerView(
+            headerTitle: "Comment on \(target.rangeLabel)",
+            initialText: "",
+            submitTitle: "Add Comment",
+            onCancel: { [weak self] in
+                self?.removeActiveComposer()
+            },
+            onSubmit: { [weak self] text in
+                guard let self else { return }
+                self.removeActiveComposer()
+                self.onCreateComment(target.startLine, target.endLine, target.side, target.snippet, text)
+            }
+        )
+        composer.translatesAutoresizingMaskIntoConstraints = false
+        commentsContainer.addArrangedSubview(composer)
+        composer.widthAnchor.constraint(equalTo: commentsContainer.widthAnchor).isActive = true
+        activeComposer = composer
+        composer.focusInput()
+    }
+
+    private func removeActiveComposer() {
+        guard let composer = activeComposer else { return }
+        commentsContainer.removeArrangedSubview(composer)
+        composer.removeFromSuperview()
+        activeComposer = nil
+    }
+
+    private func resolveCommentTarget(preferredCodeView: DiffCodeTextView?) -> CommentTarget {
+        switch viewMode {
+        case .unified:
+            if let codeView = unifiedCodeView,
+               let target = targetFromUnifiedSelection(in: codeView) {
+                return target
+            }
+        case .sideBySide:
+            let candidates: [(DiffCodeTextView?, Bool)]
+            if preferredCodeView === leftCodeView {
+                candidates = [(leftCodeView, true), (rightCodeView, false)]
+            } else if preferredCodeView === rightCodeView {
+                candidates = [(rightCodeView, false), (leftCodeView, true)]
+            } else if let responder = window?.firstResponder as? DiffCodeTextView, responder === leftCodeView {
+                candidates = [(leftCodeView, true), (rightCodeView, false)]
+            } else {
+                candidates = [(rightCodeView, false), (leftCodeView, true)]
+            }
+            for (codeView, isLeft) in candidates {
+                if let codeView, let target = targetFromSideSelection(in: codeView, isLeft: isLeft) {
+                    return target
+                }
+            }
+        }
+        return fallbackHunkTarget()
+    }
+
+    private func targetFromUnifiedSelection(in codeView: DiffCodeTextView) -> CommentTarget? {
+        let range = codeView.selectedRange()
+        guard range.location != NSNotFound, range.length > 0 else { return nil }
+        let lineRange = InlineReviewFormatter.lineRange(for: range, in: codeView.string)
+        let startIndex = max(0, lineRange.lowerBound - 1)
+        let endIndex = min(hunk.lines.count - 1, lineRange.upperBound - 1)
+        guard startIndex <= endIndex, !hunk.lines.isEmpty else { return nil }
+
+        let selectedLines = Array(hunk.lines[startIndex...endIndex])
+        let newNumbers = selectedLines.compactMap(\.newLineNumber)
+        let oldNumbers = selectedLines.compactMap(\.oldLineNumber)
+        let snippet = Self.formatSnippet(from: selectedLines)
+
+        if let minNew = newNumbers.min(), let maxNew = newNumbers.max() {
+            return CommentTarget(startLine: minNew, endLine: maxNew, side: .new, snippet: snippet)
+        }
+        if let minOld = oldNumbers.min(), let maxOld = oldNumbers.max() {
+            return CommentTarget(startLine: minOld, endLine: maxOld, side: .old, snippet: snippet)
+        }
+        return nil
+    }
+
+    private func targetFromSideSelection(in codeView: DiffCodeTextView, isLeft: Bool) -> CommentTarget? {
+        let range = codeView.selectedRange()
+        guard range.location != NSNotFound, range.length > 0 else { return nil }
+        let lineRange = InlineReviewFormatter.lineRange(for: range, in: codeView.string)
+        let startIndex = max(0, lineRange.lowerBound - 1)
+        let endIndex = min(sideBySideRows.count - 1, lineRange.upperBound - 1)
+        guard startIndex <= endIndex, !sideBySideRows.isEmpty else { return nil }
+
+        let selectedLines = sideBySideRows[startIndex...endIndex].compactMap { isLeft ? $0.left : $0.right }
+        guard !selectedLines.isEmpty else { return nil }
+
+        let snippet = Self.formatSnippet(from: selectedLines)
+        if isLeft {
+            let oldNumbers = selectedLines.compactMap(\.oldLineNumber)
+            if let minOld = oldNumbers.min(), let maxOld = oldNumbers.max() {
+                return CommentTarget(startLine: minOld, endLine: maxOld, side: .old, snippet: snippet)
+            }
+        } else {
+            let newNumbers = selectedLines.compactMap(\.newLineNumber)
+            if let minNew = newNumbers.min(), let maxNew = newNumbers.max() {
+                return CommentTarget(startLine: minNew, endLine: maxNew, side: .new, snippet: snippet)
+            }
+        }
+        return nil
+    }
+
+    private func fallbackHunkTarget() -> CommentTarget {
+        let changedLines = hunk.lines.filter { $0.kind != .context }
+        let snippetLines = changedLines.isEmpty ? hunk.lines : changedLines
+        let snippet = Self.formatSnippet(from: Array(snippetLines.prefix(8)))
+
+        if hunk.newCount > 0 {
+            let start = max(1, hunk.newStart)
+            let end = max(start, hunk.newStart + hunk.newCount - 1)
+            return CommentTarget(startLine: start, endLine: end, side: .new, snippet: snippet)
+        }
+        let start = max(1, hunk.oldStart)
+        let end = max(start, hunk.oldStart + max(1, hunk.oldCount) - 1)
+        return CommentTarget(startLine: start, endLine: end, side: .old, snippet: snippet)
+    }
+
+    private static func formatSnippet(from lines: [GitDiffLine]) -> String? {
+        guard !lines.isEmpty else { return nil }
+        let limited = lines.prefix(16).map { line -> String in
+            let prefix: String
+            switch line.kind {
+            case .context: prefix = " "
+            case .added: prefix = "+"
+            case .deleted: prefix = "-"
+            }
+            return "\(prefix)\(line.content)"
+        }
+        let joined = limited.joined(separator: "\n")
+        return joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : joined
+    }
+
+    @objc private func commentTapped() {
+        openInlineComposer()
     }
 
     private static func makeCodeTextView(wrapLines: Bool) -> DiffCodeTextView {
@@ -755,6 +1215,26 @@ private final class DiffHunkCardView: NSView {
 @MainActor
 private final class DiffCodeTextView: NSTextView {
     var rowBackgrounds: [NSColor] = []
+    var onRequestComment: (() -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let item = NSMenuItem(
+            title: "Add Review Comment...",
+            action: #selector(requestCommentAction),
+            keyEquivalent: ""
+        )
+        item.target = self
+        menu.insertItem(item, at: 0)
+        if menu.items.count > 1 {
+            menu.insertItem(.separator(), at: 1)
+        }
+        return menu
+    }
+
+    @objc private func requestCommentAction() {
+        onRequestComment?()
+    }
 
     override var intrinsicContentSize: NSSize {
         guard let layoutManager, let textContainer else {
@@ -824,5 +1304,412 @@ private final class DiffCodeTextView: NSTextView {
                 }
             }
         }
+    }
+}
+
+@MainActor
+private final class DiffReviewCommentRowView: NSView {
+    private let comment: InlineReviewComment
+    private let onSaveEdit: (String) -> Void
+    private let onDelete: () -> Void
+
+    private let separator = PhasmHairlineView(orientation: .horizontal)
+    private let contentStack = NSStackView()
+    private let displayView = NSView()
+    private var editorView: DiffCommentComposerView?
+
+    init(
+        comment: InlineReviewComment,
+        onSaveEdit: @escaping (String) -> Void,
+        onDelete: @escaping () -> Void
+    ) {
+        self.comment = comment
+        self.onSaveEdit = onSaveEdit
+        self.onDelete = onDelete
+        super.init(frame: .zero)
+
+        wantsLayer = true
+
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = 0
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        setupDisplayView()
+        contentStack.addArrangedSubview(displayView)
+        displayView.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+
+        addSubview(separator)
+        addSubview(contentStack)
+
+        NSLayoutConstraint.activate([
+            separator.topAnchor.constraint(equalTo: topAnchor),
+            separator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            contentStack.topAnchor.constraint(equalTo: separator.bottomAnchor),
+            contentStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
+    }
+
+    private func setupDisplayView() {
+        displayView.translatesAutoresizingMaskIntoConstraints = false
+
+        let badgeLabel = NSTextField(labelWithString: comment.lineRangeLabel)
+        badgeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        badgeLabel.textColor = PhasmColors.textSecondary
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let editButton = PhasmPillButton(
+            title: "Edit",
+            fontSize: 10.5,
+            cornerRadius: PhasmRadius.xs,
+            horizontalPadding: 7,
+            verticalPadding: 1
+        )
+        editButton.target = self
+        editButton.action = #selector(editTapped)
+
+        let deleteButton = PhasmPillButton(
+            title: "Delete",
+            fontSize: 10.5,
+            cornerRadius: PhasmRadius.xs,
+            horizontalPadding: 7,
+            verticalPadding: 1
+        )
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteTapped)
+
+        let bodyLabel = NSTextField(wrappingLabelWithString: comment.body)
+        bodyLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        bodyLabel.textColor = PhasmColors.textPrimary
+        bodyLabel.isSelectable = true
+        bodyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        displayView.addSubview(badgeLabel)
+        displayView.addSubview(editButton)
+        displayView.addSubview(deleteButton)
+        displayView.addSubview(bodyLabel)
+
+        NSLayoutConstraint.activate([
+            badgeLabel.topAnchor.constraint(equalTo: displayView.topAnchor, constant: 8),
+            badgeLabel.leadingAnchor.constraint(equalTo: displayView.leadingAnchor, constant: 10),
+
+            deleteButton.trailingAnchor.constraint(equalTo: displayView.trailingAnchor, constant: -10),
+            deleteButton.centerYAnchor.constraint(equalTo: badgeLabel.centerYAnchor),
+
+            editButton.trailingAnchor.constraint(equalTo: deleteButton.leadingAnchor, constant: -6),
+            editButton.centerYAnchor.constraint(equalTo: badgeLabel.centerYAnchor),
+            badgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: editButton.leadingAnchor, constant: -8),
+
+            bodyLabel.topAnchor.constraint(equalTo: badgeLabel.bottomAnchor, constant: 4),
+            bodyLabel.leadingAnchor.constraint(equalTo: displayView.leadingAnchor, constant: 10),
+            bodyLabel.trailingAnchor.constraint(equalTo: displayView.trailingAnchor, constant: -10),
+            bodyLabel.bottomAnchor.constraint(equalTo: displayView.bottomAnchor, constant: -8),
+        ])
+    }
+
+    @objc private func editTapped() {
+        guard editorView == nil else { return }
+        displayView.isHidden = true
+        let composer = DiffCommentComposerView(
+            headerTitle: "Edit comment on \(comment.lineRangeLabel)",
+            initialText: comment.body,
+            submitTitle: "Save",
+            onCancel: { [weak self] in
+                self?.closeEditor()
+            },
+            onSubmit: { [weak self] updatedText in
+                guard let self else { return }
+                self.closeEditor()
+                self.onSaveEdit(updatedText)
+            }
+        )
+        composer.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.addArrangedSubview(composer)
+        composer.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        editorView = composer
+        composer.focusInput()
+    }
+
+    private func closeEditor() {
+        if let editorView {
+            contentStack.removeArrangedSubview(editorView)
+            editorView.removeFromSuperview()
+            self.editorView = nil
+        }
+        displayView.isHidden = false
+    }
+
+    @objc private func deleteTapped() {
+        onDelete()
+    }
+}
+
+@MainActor
+private final class DiffCommentComposerView: NSView {
+    private let onCancel: () -> Void
+    private let onSubmit: (String) -> Void
+
+    private let separator = PhasmHairlineView(orientation: .horizontal)
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let scrollView = NSScrollView()
+    private let textView = DiffCommentInputTextView()
+    private let cancelButton = PhasmPillButton(
+        title: "Cancel",
+        fontSize: 11,
+        cornerRadius: PhasmRadius.s,
+        horizontalPadding: 8,
+        verticalPadding: 2
+    )
+    private let submitButton: PhasmPillButton
+
+    init(
+        headerTitle: String,
+        initialText: String,
+        submitTitle: String,
+        onCancel: @escaping () -> Void,
+        onSubmit: @escaping (String) -> Void
+    ) {
+        self.onCancel = onCancel
+        self.onSubmit = onSubmit
+        self.submitButton = PhasmPillButton(
+            title: submitTitle,
+            fontSize: 11,
+            cornerRadius: PhasmRadius.s,
+            horizontalPadding: 10,
+            verticalPadding: 2
+        )
+        super.init(frame: .zero)
+
+        wantsLayer = true
+
+        titleLabel.stringValue = headerTitle
+        titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.textColor = PhasmColors.textSecondary
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.font = .systemFont(ofSize: 12, weight: .regular)
+        textView.textColor = PhasmColors.textPrimary
+        textView.insertionPointColor = PhasmColors.textPrimary
+        textView.backgroundColor = PhasmColors.elevatedSurface
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        textView.string = initialText
+        textView.onSubmitShortcut = { [weak self] in self?.submitTapped() }
+        textView.onCancelShortcut = { [weak self] in self?.cancelTapped() }
+
+        scrollView.documentView = textView
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = PhasmColors.elevatedSurface
+        scrollView.wantsLayer = true
+        scrollView.layer?.cornerRadius = PhasmRadius.s
+        scrollView.layer?.borderWidth = 1
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelTapped)
+
+        submitButton.target = self
+        submitButton.action = #selector(submitTapped)
+
+        let hintLabel = NSTextField(labelWithString: "⌘↩ to save · Esc to cancel")
+        hintLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        hintLabel.textColor = PhasmColors.textTertiary
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(separator)
+        addSubview(titleLabel)
+        addSubview(scrollView)
+        addSubview(hintLabel)
+        addSubview(cancelButton)
+        addSubview(submitButton)
+
+        NSLayoutConstraint.activate([
+            separator.topAnchor.constraint(equalTo: topAnchor),
+            separator.leadingAnchor.constraint(equalTo: leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            titleLabel.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: 8),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+
+            scrollView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            scrollView.heightAnchor.constraint(equalToConstant: 64),
+
+            hintLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            hintLabel.centerYAnchor.constraint(equalTo: submitButton.centerYAnchor),
+
+            submitButton.topAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 8),
+            submitButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            submitButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+
+            cancelButton.trailingAnchor.constraint(equalTo: submitButton.leadingAnchor, constant: -6),
+            cancelButton.centerYAnchor.constraint(equalTo: submitButton.centerYAnchor),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func focusInput() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.window?.makeFirstResponder(self.textView)
+            let length = (self.textView.string as NSString).length
+            self.textView.setSelectedRange(NSRange(location: length, length: 0))
+        }
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
+        scrollView.backgroundColor = PhasmColors.elevatedSurface
+        scrollView.layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: scrollView)
+        textView.backgroundColor = PhasmColors.elevatedSurface
+    }
+
+    @objc private func cancelTapped() {
+        onCancel()
+    }
+
+    @objc private func submitTapped() {
+        let trimmed = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onSubmit(trimmed)
+    }
+}
+
+@MainActor
+private final class DiffCommentInputTextView: NSTextView {
+    var onSubmitShortcut: (() -> Void)?
+    var onCancelShortcut: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 53 { // Escape
+            onCancelShortcut?()
+            return
+        }
+        if mods == .command && (event.keyCode == 36 || event.keyCode == 76) { // Cmd+Return / Cmd+Enter
+            onSubmitShortcut?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+@MainActor
+private final class DiffUnmatchedCommentsCardView: NSView {
+    private let headerBar = NSView()
+    private let rowsStack = NSStackView()
+
+    init(
+        comments: [InlineReviewComment],
+        onUpdateComment: @escaping (UUID, String) -> Void,
+        onDeleteComment: @escaping (UUID) -> Void
+    ) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.m
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+
+        headerBar.wantsLayer = true
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+
+        let title = NSTextField(labelWithString: "Review Comments")
+        title.font = .systemFont(ofSize: 11.5, weight: .medium)
+        title.textColor = PhasmColors.textSecondary
+        title.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.addSubview(title)
+
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 0
+        rowsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        for comment in comments {
+            let row = DiffReviewCommentRowView(
+                comment: comment,
+                onSaveEdit: { updatedBody in onUpdateComment(comment.id, updatedBody) },
+                onDelete: { onDeleteComment(comment.id) }
+            )
+            row.translatesAutoresizingMaskIntoConstraints = false
+            rowsStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+        }
+
+        addSubview(headerBar)
+        addSubview(rowsStack)
+
+        NSLayoutConstraint.activate([
+            headerBar.topAnchor.constraint(equalTo: topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerBar.heightAnchor.constraint(equalToConstant: 28),
+
+            title.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 10),
+            title.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            rowsStack.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            rowsStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rowsStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rowsStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: self)
+        layer?.borderColor = PhasmColors.hairline.resolvedCGColor(in: self)
+        headerBar.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: headerBar)
     }
 }

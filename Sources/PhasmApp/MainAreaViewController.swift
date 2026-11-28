@@ -28,6 +28,11 @@ final class MainAreaViewController: NSViewController {
     var onUnstageHunk: ((GitFileDiff, Int) -> Void)?
     var onRevertHunk: ((GitFileDiff, Int) -> Void)?
     var onOpenFileAtLine: ((URL, Int) -> Void)?
+    var onAddReviewComment: ((InlineReviewComment) -> Void)?
+    var onUpdateReviewComment: ((UUID, String) -> Void)?
+    var onDeleteReviewComment: ((UUID) -> Void)?
+    var onClearReviewComments: (() -> Void)?
+    var onSendReviewToTerminal: ((UUID?) -> Void)?
 
     var onTerminalTitleChanged: ((UUID, String) -> Void)?
     var onTerminalDirectoryChanged: ((UUID, URL) -> Void)?
@@ -253,13 +258,21 @@ final class MainAreaViewController: NSViewController {
                     let diffView = ensureDiffView(for: tab.id)
                     let cached = diffCache[tab.id]
                     let fileURL = tab.fileURL ?? workspace.rootURL
+                    let terminalTargets = workspace.terminalTabs().map {
+                        DiffTerminalTarget(tabID: $0.id, title: $0.title)
+                    }
                     diffView.update(
                         tabID: tab.id,
+                        workspaceRootURL: workspace.rootURL,
                         fileURL: fileURL,
                         fileName: fileURL.lastPathComponent,
                         diff: cached?.diff,
                         staged: staged,
-                        isUntracked: cached?.isUntracked ?? false
+                        isUntracked: cached?.isUntracked ?? false,
+                        fileReviewComments: workspace.reviewComments(for: fileURL),
+                        totalWorkspaceReviewCommentCount: workspace.reviewComments.count,
+                        availableTerminals: terminalTargets,
+                        preferredTerminalTabID: workspace.preferredTerminalTabID()
                     )
                     contentViewsByTabID[tab.id] = diffView
 
@@ -330,6 +343,29 @@ final class MainAreaViewController: NSViewController {
 
     func focusEditor(for tabID: UUID) {
         editorControllers[tabID]?.focusEditor()
+    }
+
+    func activeEditorSelectionReference(in workspace: WorkspaceContext) -> String? {
+        if isViewLoaded, let responder = view.window?.firstResponder as? NSView {
+            for (tabID, editor) in editorControllers where responder.isDescendant(of: editor.view) {
+                if workspace.mainPaneRoot.tab(withID: tabID) != nil {
+                    return editor.currentSelectionReference(workspaceRoot: workspace.rootURL)
+                }
+            }
+        }
+        guard let activeTab = workspace.activeTab, case .file = activeTab.kind else {
+            return nil
+        }
+        return editorControllers[activeTab.id]?.currentSelectionReference(workspaceRoot: workspace.rootURL)
+    }
+
+    func canSendEditorSelection(in workspace: WorkspaceContext) -> Bool {
+        activeEditorSelectionReference(in: workspace) != nil
+    }
+
+    @discardableResult
+    func pasteText(_ text: String, intoTerminalTab tabID: UUID) -> Bool {
+        terminalViews[tabID]?.pasteText(text) ?? false
     }
 
     func isShowingDiff(in workspace: WorkspaceContext) -> Bool {
@@ -517,6 +553,21 @@ final class MainAreaViewController: NSViewController {
         }
         diffView.onOpenFileAtLine = { [weak self] url, line in
             self?.onOpenFileAtLine?(url, line)
+        }
+        diffView.onAddReviewComment = { [weak self] comment in
+            self?.onAddReviewComment?(comment)
+        }
+        diffView.onUpdateReviewComment = { [weak self] id, body in
+            self?.onUpdateReviewComment?(id, body)
+        }
+        diffView.onDeleteReviewComment = { [weak self] id in
+            self?.onDeleteReviewComment?(id)
+        }
+        diffView.onClearReviewComments = { [weak self] in
+            self?.onClearReviewComments?()
+        }
+        diffView.onSendReviewToTerminal = { [weak self] targetTabID in
+            self?.onSendReviewToTerminal?(targetTabID)
         }
         diffViews[tabID] = diffView
         return diffView

@@ -280,6 +280,8 @@ public struct WorkspaceContext: Identifiable, Sendable {
     public var activeGroupID: UUID
     public var recentFileURLs: [URL]
     public var agentTracker: AgentChangeTracker
+    public var reviewComments: [InlineReviewComment]
+    public var lastFocusedTerminalTabID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -288,7 +290,9 @@ public struct WorkspaceContext: Identifiable, Sendable {
         mainPaneRoot: MainPaneNode? = nil,
         activeGroupID: UUID? = nil,
         recentFileURLs: [URL] = [],
-        agentTracker: AgentChangeTracker = AgentChangeTracker()
+        agentTracker: AgentChangeTracker = AgentChangeTracker(),
+        reviewComments: [InlineReviewComment] = [],
+        lastFocusedTerminalTabID: UUID? = nil
     ) {
         let normalizedRoot = rootURL.standardizedFileURL
         self.id = id
@@ -314,6 +318,8 @@ public struct WorkspaceContext: Identifiable, Sendable {
 
         self.recentFileURLs = recentFileURLs.map(\.standardizedFileURL)
         self.agentTracker = agentTracker
+        self.reviewComments = reviewComments
+        self.lastFocusedTerminalTabID = lastFocusedTerminalTabID
     }
 
     @discardableResult
@@ -419,6 +425,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
                return false
            }) {
             mainPaneRoot.selectTab(id: existing.id, in: targetGroupID)
+            lastFocusedTerminalTabID = existing.id
             return existing
         }
 
@@ -428,6 +435,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
             kind: .terminal(session)
         )
         mainPaneRoot.openTab(tab, in: targetGroupID)
+        lastFocusedTerminalTabID = tab.id
         return tab
     }
 
@@ -435,8 +443,13 @@ public struct WorkspaceContext: Identifiable, Sendable {
     public mutating func closeTab(id tabID: UUID, inGroup groupID: UUID? = nil) -> Bool {
         let targetGroupID = resolvedGroupID(groupID)
         let closed = mainPaneRoot.closeTab(id: tabID, in: targetGroupID)
-        if closed, mainPaneRoot.group(for: activeGroupID) == nil {
-            activeGroupID = mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
+        if closed {
+            if mainPaneRoot.group(for: activeGroupID) == nil {
+                activeGroupID = mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
+            }
+            if lastFocusedTerminalTabID == tabID {
+                lastFocusedTerminalTabID = nil
+            }
         }
         return closed
     }
@@ -523,6 +536,9 @@ public struct WorkspaceContext: Identifiable, Sendable {
         let targetGroupID = resolvedGroupID(groupID)
         activeGroupID = targetGroupID
         mainPaneRoot.openTab(tab, in: targetGroupID)
+        if case .terminal = tab.kind {
+            lastFocusedTerminalTabID = tab.id
+        }
     }
 
     @discardableResult
@@ -532,6 +548,9 @@ public struct WorkspaceContext: Identifiable, Sendable {
             return false
         }
         activeGroupID = targetGroupID
+        if let tab = mainPaneRoot.tab(withID: tabID), case .terminal = tab.kind {
+            lastFocusedTerminalTabID = tabID
+        }
         return true
     }
 
@@ -687,6 +706,77 @@ public struct WorkspaceContext: Identifiable, Sendable {
         recentFileURLs.removeAll { Self.matchesAnyPath($0, targets: normalizedDeleted) }
 
         return closedTabIDs
+    }
+
+    @discardableResult
+    public mutating func addReviewComment(_ comment: InlineReviewComment) -> InlineReviewComment {
+        reviewComments.append(comment)
+        return comment
+    }
+
+    @discardableResult
+    public mutating func updateReviewComment(id: UUID, body: String) -> Bool {
+        guard let index = reviewComments.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        reviewComments[index].body = body
+        return true
+    }
+
+    @discardableResult
+    public mutating func removeReviewComment(id: UUID) -> Bool {
+        guard let index = reviewComments.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        reviewComments.remove(at: index)
+        return true
+    }
+
+    public mutating func clearReviewComments() {
+        reviewComments.removeAll()
+    }
+
+    public func reviewComments(for fileURL: URL) -> [InlineReviewComment] {
+        let targetPath = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return reviewComments.filter {
+            $0.fileURL.standardizedFileURL.resolvingSymlinksInPath().path == targetPath
+        }
+    }
+
+    public func terminalTabs() -> [MainTabItem] {
+        var result: [MainTabItem] = []
+        for group in mainPaneRoot.allTabGroups {
+            for tab in group.tabs {
+                if case .terminal = tab.kind {
+                    result.append(tab)
+                }
+            }
+        }
+        return result
+    }
+
+    public mutating func recordFocusedTerminal(tabID: UUID) {
+        guard let tab = mainPaneRoot.tab(withID: tabID), case .terminal = tab.kind else {
+            return
+        }
+        lastFocusedTerminalTabID = tabID
+    }
+
+    public func preferredTerminalTabID() -> UUID? {
+        if let active = activeTab, case .terminal = active.kind {
+            return active.id
+        }
+        if let lastID = lastFocusedTerminalTabID,
+           let tab = mainPaneRoot.tab(withID: lastID),
+           case .terminal = tab.kind {
+            return lastID
+        }
+        for group in mainPaneRoot.allTabGroups {
+            if let active = group.activeTab, case .terminal = active.kind {
+                return active.id
+            }
+        }
+        return terminalTabs().first?.id
     }
 
     private static func remappedURL(_ url: URL, from oldURL: URL, to newURL: URL) -> URL? {
@@ -885,6 +975,7 @@ public struct AppWorkspaceState: Sendable {
             if group.tabs.contains(where: { $0.id == tabID }) {
                 workspaces[wsIndex].mainPaneRoot.selectTab(id: tabID, in: group.id)
                 workspaces[wsIndex].activeGroupID = group.id
+                workspaces[wsIndex].recordFocusedTerminal(tabID: tabID)
                 clearDoneAgentStatus(tabID: tabID)
                 return
             }

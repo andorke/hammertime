@@ -109,6 +109,16 @@ final class TerminalTabContentView: NSView {
         requestFocus(leafID: leafID)
     }
 
+    @discardableResult
+    func pasteText(_ text: String) -> Bool {
+        guard !text.isEmpty,
+              let leafID = activeLeafID,
+              let host = leafHosts[leafID] else {
+            return false
+        }
+        return host.terminalView.paste(text: text)
+    }
+
     func clearActiveTerminal() {
         if let responder = window?.firstResponder as? PhasmTerminalSurfaceView {
             _ = responder.performBindingAction("clear_screen")

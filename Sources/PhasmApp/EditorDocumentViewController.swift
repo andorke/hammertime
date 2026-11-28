@@ -222,6 +222,19 @@ final class EditorDocumentViewController: NSViewController {
         cursorPosition
     }
 
+    func currentSelectionReference(workspaceRoot: URL?) -> String? {
+        guard let fileURL else { return nil }
+        let text = textView.text ?? ""
+        let selected = textView.selectedRange()
+        let safeRange = selected.location == NSNotFound ? NSRange(location: 0, length: 0) : selected
+        return InlineReviewFormatter.formatEditorReference(
+            fileURL: fileURL,
+            workspaceRoot: workspaceRoot,
+            utf16Range: safeRange,
+            in: text
+        )
+    }
+
     func saveDocument() {
         guard hasLoadedInitialContent else { return }
         onSave?(textView.text ?? "")
