@@ -18,10 +18,22 @@ final class LeftSidebarViewController: NSViewController {
     var onCloseTerminalWork: ((UUID, UUID) -> Void)?
 
     var onOpenDiff: ((URL, Bool) -> Void)?
+    var onOpenFile: ((URL) -> Void)?
     var onStagePath: ((String) -> Void)?
     var onUnstagePath: ((String) -> Void)?
+    var onDiscardPath: ((String, Bool) -> Void)?
     var onCommit: ((String) -> Void)?
     var onSwitchBranch: ((String) -> Void)?
+    var onNewBranch: (() -> Void)?
+    var onFetch: (() -> Void)?
+    var onPull: (() -> Void)?
+    var onPush: (() -> Void)?
+    var onStageAll: (() -> Void)?
+    var onUnstageAll: (() -> Void)?
+    var onStashChanges: (() -> Void)?
+    var onPopStash: ((String?) -> Void)?
+    var onApplyStash: ((String) -> Void)?
+    var onDropStash: ((String) -> Void)?
 
     private let headerBar = PhasmTitlebarDragView()
     private let projectTitleLabel = SidebarHeaderTitleLabel(labelText: "Phasm")
@@ -54,6 +66,33 @@ final class LeftSidebarViewController: NSViewController {
 
     private let gitSectionView = SidebarSectionContainerView(title: "Git")
     private let branchButton = SidebarBranchButton()
+    private let pullButton = PhasmHoverButton(
+        symbolName: "arrow.down",
+        lucideName: "arrow-down",
+        iconSize: 12,
+        pointSize: 11.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Pull"
+    )
+    private let pushButton = PhasmHoverButton(
+        symbolName: "arrow.up",
+        lucideName: "arrow-up",
+        iconSize: 12,
+        pointSize: 11.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Push"
+    )
+    private let gitMoreButton = PhasmHoverButton(
+        symbolName: "ellipsis.circle",
+        lucideName: "ellipsis",
+        iconSize: 12,
+        pointSize: 11.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "More Git Actions"
+    )
     private let commitFieldContainer = SidebarInputContainerView()
     private let commitField = NSTextField()
     private let commitButton = PhasmPillButton(
@@ -68,6 +107,7 @@ final class LeftSidebarViewController: NSViewController {
     private let gitEmptyLabel = NSTextField(wrappingLabelWithString: "No Git repository")
     private let gitScrollView = NSScrollView()
     private let gitTableView = NSTableView()
+    private let gitContextMenu = NSMenu()
 
     private var projects: [PhasmProject] = []
     private var activeProjectID: UUID?
@@ -80,6 +120,9 @@ final class LeftSidebarViewController: NSViewController {
     private var collapsedTerminalTabIDs: Set<UUID> = []
     private var showAgentStatus: Bool = false
     private var gitRows: [GitSidebarRow] = []
+    private var currentGitStatus: GitRepositoryStatus?
+    private var gitStashes: [GitStashEntry] = []
+    private var isGitRemoteBusy = false
     private var availableBranches: [String] = []
     private var selectedBranchName: String = ""
     private var isReloadingTables = false
@@ -169,6 +212,8 @@ final class LeftSidebarViewController: NSViewController {
         activeProjectName: String,
         gitStatus: GitRepositoryStatus?,
         branches: [String],
+        stashes: [GitStashEntry] = [],
+        isGitRemoteBusy: Bool = false,
         showAgentStatus: Bool = false
     ) {
         loadViewIfNeeded()
@@ -221,7 +266,13 @@ final class LeftSidebarViewController: NSViewController {
         }
         isReloadingTables = false
 
-        updateGitUI(rootURL: activeWorkspaceRootURL, gitStatus: gitStatus, branches: branches)
+        updateGitUI(
+            rootURL: activeWorkspaceRootURL,
+            gitStatus: gitStatus,
+            branches: branches,
+            stashes: stashes,
+            isRemoteBusy: isGitRemoteBusy
+        )
     }
 
     private func rebuildTerminalRows() {
@@ -633,6 +684,22 @@ final class LeftSidebarViewController: NSViewController {
 
         branchButton.target = self
         branchButton.action = #selector(branchButtonTapped)
+        branchButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        pullButton.target = self
+        pullButton.action = #selector(pullButtonTapped)
+        pullButton.setContentHuggingPriority(.required, for: .horizontal)
+        pullButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        pushButton.target = self
+        pushButton.action = #selector(pushButtonTapped)
+        pushButton.setContentHuggingPriority(.required, for: .horizontal)
+        pushButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        gitMoreButton.target = self
+        gitMoreButton.action = #selector(gitMoreButtonTapped)
+        gitMoreButton.setContentHuggingPriority(.required, for: .horizontal)
+        gitMoreButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         commitField.placeholderString = "Commit message (Cmd+K)"
         commitField.font = .systemFont(ofSize: 12)
@@ -656,6 +723,9 @@ final class LeftSidebarViewController: NSViewController {
             rowHeight: 24,
             action: #selector(gitTableClicked)
         )
+        gitContextMenu.autoenablesItems = false
+        gitContextMenu.delegate = self
+        gitTableView.menu = gitContextMenu
 
         gitEmptyLabel.font = .systemFont(ofSize: 11.5)
         gitEmptyLabel.textColor = PhasmColors.textTertiary
@@ -665,6 +735,9 @@ final class LeftSidebarViewController: NSViewController {
 
         let body = gitSectionView.contentView
         body.addSubview(branchButton)
+        body.addSubview(pullButton)
+        body.addSubview(pushButton)
+        body.addSubview(gitMoreButton)
         body.addSubview(commitFieldContainer)
         body.addSubview(commitButton)
         body.addSubview(gitScrollView)
@@ -673,8 +746,23 @@ final class LeftSidebarViewController: NSViewController {
         NSLayoutConstraint.activate([
             branchButton.topAnchor.constraint(equalTo: body.topAnchor, constant: 2),
             branchButton.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: PhasmSpacing.sm),
-            branchButton.trailingAnchor.constraint(lessThanOrEqualTo: body.trailingAnchor, constant: -PhasmSpacing.sm),
+            branchButton.trailingAnchor.constraint(lessThanOrEqualTo: pullButton.leadingAnchor, constant: -4),
             branchButton.heightAnchor.constraint(equalToConstant: 24),
+
+            pullButton.centerYAnchor.constraint(equalTo: branchButton.centerYAnchor),
+            pullButton.trailingAnchor.constraint(equalTo: pushButton.leadingAnchor, constant: -2),
+            pullButton.widthAnchor.constraint(equalToConstant: 22),
+            pullButton.heightAnchor.constraint(equalToConstant: 22),
+
+            pushButton.centerYAnchor.constraint(equalTo: branchButton.centerYAnchor),
+            pushButton.trailingAnchor.constraint(equalTo: gitMoreButton.leadingAnchor, constant: -2),
+            pushButton.widthAnchor.constraint(equalToConstant: 22),
+            pushButton.heightAnchor.constraint(equalToConstant: 22),
+
+            gitMoreButton.centerYAnchor.constraint(equalTo: branchButton.centerYAnchor),
+            gitMoreButton.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -PhasmSpacing.sm),
+            gitMoreButton.widthAnchor.constraint(equalToConstant: 22),
+            gitMoreButton.heightAnchor.constraint(equalToConstant: 22),
 
             commitFieldContainer.topAnchor.constraint(equalTo: branchButton.bottomAnchor, constant: 6),
             commitFieldContainer.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: PhasmSpacing.sm),
@@ -728,9 +816,22 @@ final class LeftSidebarViewController: NSViewController {
         scrollView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     }
 
-    private func updateGitUI(rootURL: URL?, gitStatus: GitRepositoryStatus?, branches: [String]) {
+    private func updateGitUI(
+        rootURL: URL?,
+        gitStatus: GitRepositoryStatus?,
+        branches: [String],
+        stashes: [GitStashEntry],
+        isRemoteBusy: Bool
+    ) {
         let hasRepo = rootURL != nil && gitStatus != nil
+        currentGitStatus = gitStatus
+        gitStashes = hasRepo ? stashes : []
+        isGitRemoteBusy = isRemoteBusy
+
         branchButton.isHidden = !hasRepo
+        pullButton.isHidden = !hasRepo
+        pushButton.isHidden = !hasRepo
+        gitMoreButton.isHidden = !hasRepo
         commitFieldContainer.isHidden = !hasRepo
         commitButton.isHidden = !hasRepo
         gitScrollView.isHidden = !hasRepo
@@ -745,6 +846,8 @@ final class LeftSidebarViewController: NSViewController {
         }
 
         let currentBranch = gitStatus.branch.head ?? "(detached)"
+        let ahead = gitStatus.branch.ahead
+        let behind = gitStatus.branch.behind
         selectedBranchName = currentBranch
         if branches.isEmpty {
             availableBranches = [currentBranch]
@@ -753,7 +856,14 @@ final class LeftSidebarViewController: NSViewController {
         } else {
             availableBranches = [currentBranch] + branches
         }
-        branchButton.setBranchName(currentBranch)
+        branchButton.setBranchName(currentBranch, ahead: ahead, behind: behind)
+
+        pullButton.isEnabled = !isRemoteBusy
+        pushButton.isEnabled = !isRemoteBusy
+        pullButton.toolTip = behind > 0 ? "Pull (↓\(behind))" : "Pull"
+        pushButton.toolTip = ahead > 0 ? "Push (↑\(ahead))" : "Push"
+        pullButton.normalTintColor = behind > 0 ? PhasmColors.accentBlue : PhasmColors.textSecondary
+        pushButton.normalTintColor = ahead > 0 ? PhasmColors.accentBlue : PhasmColors.textSecondary
 
         var rows: [GitSidebarRow] = []
         let staged = gitStatus.stagedEntries
@@ -769,6 +879,10 @@ final class LeftSidebarViewController: NSViewController {
         }
         if rows.isEmpty {
             rows.append(.header("Working tree clean"))
+        }
+        if !stashes.isEmpty {
+            rows.append(.header("Stashes (\(stashes.count))"))
+            rows.append(contentsOf: stashes.map { .stash($0) })
         }
 
         gitRows = rows
@@ -907,6 +1021,17 @@ final class LeftSidebarViewController: NSViewController {
             }
             menu.addItem(item)
         }
+        if !availableBranches.isEmpty {
+            menu.addItem(.separator())
+        }
+        let newBranchItem = NSMenuItem(
+            title: "New Branch...",
+            action: #selector(newBranchMenuItemTapped),
+            keyEquivalent: ""
+        )
+        newBranchItem.target = self
+        menu.addItem(newBranchItem)
+
         let anchor = NSPoint(x: 0, y: branchButton.bounds.height + 4)
         menu.popUp(positioning: nil, at: anchor, in: branchButton)
     }
@@ -914,6 +1039,140 @@ final class LeftSidebarViewController: NSViewController {
     @objc private func branchMenuItemTapped(_ sender: NSMenuItem) {
         guard let branch = sender.representedObject as? String else { return }
         onSwitchBranch?(branch)
+    }
+
+    @objc private func newBranchMenuItemTapped() {
+        onNewBranch?()
+    }
+
+    @objc private func pullButtonTapped() {
+        onFocusSection?(.git)
+        onPull?()
+    }
+
+    @objc private func pushButtonTapped() {
+        onFocusSection?(.git)
+        onPush?()
+    }
+
+    @objc private func gitMoreButtonTapped() {
+        onFocusSection?(.git)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let hasUnstagedOrUntracked = currentGitStatus?.entries.contains { $0.isUnstaged || $0.isUntracked } ?? false
+        let hasStaged = !(currentGitStatus?.stagedEntries.isEmpty ?? true)
+        let hasAnyChanges = !(currentGitStatus?.entries.isEmpty ?? true)
+
+        let fetchItem = NSMenuItem(title: "Fetch", action: #selector(gitFetchMenuTapped), keyEquivalent: "")
+        fetchItem.target = self
+        fetchItem.isEnabled = !isGitRemoteBusy
+        menu.addItem(fetchItem)
+
+        menu.addItem(.separator())
+
+        let stageAllItem = NSMenuItem(title: "Stage All", action: #selector(gitStageAllMenuTapped), keyEquivalent: "")
+        stageAllItem.target = self
+        stageAllItem.isEnabled = hasUnstagedOrUntracked
+        menu.addItem(stageAllItem)
+
+        let unstageAllItem = NSMenuItem(title: "Unstage All", action: #selector(gitUnstageAllMenuTapped), keyEquivalent: "")
+        unstageAllItem.target = self
+        unstageAllItem.isEnabled = hasStaged
+        menu.addItem(unstageAllItem)
+
+        menu.addItem(.separator())
+
+        let stashItem = NSMenuItem(title: "Stash Changes...", action: #selector(gitStashChangesMenuTapped), keyEquivalent: "")
+        stashItem.target = self
+        stashItem.isEnabled = hasAnyChanges
+        menu.addItem(stashItem)
+
+        let popStashItem = NSMenuItem(title: "Pop Latest Stash", action: #selector(gitPopLatestStashMenuTapped), keyEquivalent: "")
+        popStashItem.target = self
+        popStashItem.isEnabled = !gitStashes.isEmpty
+        menu.addItem(popStashItem)
+
+        let anchor = NSPoint(x: 0, y: gitMoreButton.bounds.height + 4)
+        menu.popUp(positioning: nil, at: anchor, in: gitMoreButton)
+    }
+
+    @objc private func gitFetchMenuTapped() {
+        onFetch?()
+    }
+
+    @objc private func gitStageAllMenuTapped() {
+        onStageAll?()
+    }
+
+    @objc private func gitUnstageAllMenuTapped() {
+        onUnstageAll?()
+    }
+
+    @objc private func gitStashChangesMenuTapped() {
+        onStashChanges?()
+    }
+
+    @objc private func gitPopLatestStashMenuTapped() {
+        onPopStash?(nil)
+    }
+
+    @objc private func contextOpenDiffTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? GitEntryContextPayload else { return }
+        onOpenDiff?(payload.fileURL, payload.staged)
+    }
+
+    @objc private func contextOpenFileTapped(_ sender: NSMenuItem) {
+        guard let fileURL = sender.representedObject as? URL else { return }
+        onOpenFile?(fileURL)
+    }
+
+    @objc private func contextToggleStageTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? GitEntryContextPayload else { return }
+        if payload.staged {
+            onUnstagePath?(payload.entry.path)
+        } else {
+            onStagePath?(payload.entry.path)
+        }
+    }
+
+    @objc private func contextDiscardTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? GitEntryContextPayload else { return }
+        let entry = payload.entry
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Discard changes to \"\(entry.path)\"?"
+        alert.informativeText = entry.isUntracked
+            ? "This untracked file will be permanently deleted from disk."
+            : "Your uncommitted changes to this file will be permanently lost."
+        alert.addButton(withTitle: "Discard")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.hideAppIcon()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        onDiscardPath?(entry.path, entry.isUntracked)
+    }
+
+    @objc private func contextPopStashTapped(_ sender: NSMenuItem) {
+        guard let stash = sender.representedObject as? GitStashEntry else { return }
+        onPopStash?(stash.reference)
+    }
+
+    @objc private func contextApplyStashTapped(_ sender: NSMenuItem) {
+        guard let stash = sender.representedObject as? GitStashEntry else { return }
+        onApplyStash?(stash.reference)
+    }
+
+    @objc private func contextDropStashTapped(_ sender: NSMenuItem) {
+        guard let stash = sender.representedObject as? GitStashEntry else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Drop \(stash.reference)?"
+        alert.informativeText = "This will permanently delete stash \"\(stash.message)\"."
+        alert.addButton(withTitle: "Drop")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.hideAppIcon()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        onDropStash?(stash.reference)
     }
 }
 
@@ -1023,6 +1282,14 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
                 } else {
                     self?.onStagePath?(entry.path)
                 }
+            }
+            return cell
+        case .stash(let stash):
+            let id = NSUserInterfaceItemIdentifier("GitStashCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? GitStashCellView)
+                ?? GitStashCellView(identifier: id)
+            cell.configure(stash: stash) { [weak self] in
+                self?.onPopStash?(stash.reference)
             }
             return cell
         }
@@ -1201,6 +1468,108 @@ private enum TerminalSidebarRow: Equatable {
 private enum GitSidebarRow {
     case header(String)
     case entry(GitStatusEntry, staged: Bool)
+    case stash(GitStashEntry)
+}
+
+private final class GitEntryContextPayload: NSObject {
+    let entry: GitStatusEntry
+    let staged: Bool
+    let fileURL: URL
+
+    init(entry: GitStatusEntry, staged: Bool, fileURL: URL) {
+        self.entry = entry
+        self.staged = staged
+        self.fileURL = fileURL
+    }
+}
+
+extension LeftSidebarViewController: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === gitContextMenu else { return }
+        menu.removeAllItems()
+
+        let row = gitTableView.clickedRow
+        guard gitRows.indices.contains(row) else { return }
+
+        switch gitRows[row] {
+        case .header:
+            return
+        case .entry(let entry, let staged):
+            guard let rootURL = activeWorkspaceRootURL else { return }
+            let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
+            let payload = GitEntryContextPayload(entry: entry, staged: staged, fileURL: fileURL)
+
+            let openDiffItem = NSMenuItem(
+                title: "Open Diff",
+                action: #selector(contextOpenDiffTapped(_:)),
+                keyEquivalent: ""
+            )
+            openDiffItem.target = self
+            openDiffItem.representedObject = payload
+            menu.addItem(openDiffItem)
+
+            let openFileItem = NSMenuItem(
+                title: "Open File",
+                action: #selector(contextOpenFileTapped(_:)),
+                keyEquivalent: ""
+            )
+            openFileItem.target = self
+            openFileItem.representedObject = fileURL
+            openFileItem.isEnabled = FileManager.default.fileExists(atPath: fileURL.path)
+            menu.addItem(openFileItem)
+
+            menu.addItem(.separator())
+
+            let stageItem = NSMenuItem(
+                title: staged ? "Unstage" : "Stage",
+                action: #selector(contextToggleStageTapped(_:)),
+                keyEquivalent: ""
+            )
+            stageItem.target = self
+            stageItem.representedObject = payload
+            menu.addItem(stageItem)
+
+            if !staged {
+                let discardItem = NSMenuItem(
+                    title: "Discard Changes...",
+                    action: #selector(contextDiscardTapped(_:)),
+                    keyEquivalent: ""
+                )
+                discardItem.target = self
+                discardItem.representedObject = payload
+                menu.addItem(discardItem)
+            }
+        case .stash(let stash):
+            let popItem = NSMenuItem(
+                title: "Pop Stash",
+                action: #selector(contextPopStashTapped(_:)),
+                keyEquivalent: ""
+            )
+            popItem.target = self
+            popItem.representedObject = stash
+            menu.addItem(popItem)
+
+            let applyItem = NSMenuItem(
+                title: "Apply Stash",
+                action: #selector(contextApplyStashTapped(_:)),
+                keyEquivalent: ""
+            )
+            applyItem.target = self
+            applyItem.representedObject = stash
+            menu.addItem(applyItem)
+
+            menu.addItem(.separator())
+
+            let dropItem = NSMenuItem(
+                title: "Drop Stash...",
+                action: #selector(contextDropStashTapped(_:)),
+                keyEquivalent: ""
+            )
+            dropItem.target = self
+            dropItem.representedObject = stash
+            menu.addItem(dropItem)
+        }
+    }
 }
 
 @MainActor
@@ -1277,8 +1646,23 @@ private final class SidebarBranchButton: NSControl {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func setBranchName(_ name: String) {
-        label.stringValue = name
+    func setBranchName(_ name: String, ahead: Int = 0, behind: Int = 0) {
+        var parts = [name]
+        if ahead > 0 {
+            parts.append("↑\(ahead)")
+        }
+        if behind > 0 {
+            parts.append("↓\(behind)")
+        }
+        label.stringValue = parts.joined(separator: " ")
+        if ahead > 0 || behind > 0 {
+            let syncSummary = [ahead > 0 ? "↑\(ahead)" : nil, behind > 0 ? "↓\(behind)" : nil]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            toolTip = "Switch Git Branch (\(name) \(syncSummary))"
+        } else {
+            toolTip = "Switch Git Branch (\(name))"
+        }
     }
 
     override func updateTrackingAreas() {
@@ -1918,5 +2302,77 @@ private final class GitEntryCellView: NSView {
 
     @objc private func actionTapped() {
         onAction?()
+    }
+}
+
+@MainActor
+private final class GitStashCellView: NSView {
+    private let refLabel = NSTextField(labelWithString: "")
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let popButton = PhasmHoverButton(
+        symbolName: "arrow.uturn.backward",
+        lucideName: "undo-2",
+        iconSize: 11,
+        pointSize: 10.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Pop Stash"
+    )
+    private var onPop: (() -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        messageLabel.font = .systemFont(ofSize: 12)
+        messageLabel.textColor = PhasmColors.textPrimary
+        messageLabel.lineBreakMode = .byTruncatingTail
+        messageLabel.usesSingleLineMode = true
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+        messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        refLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        refLabel.textColor = PhasmColors.textTertiary
+        refLabel.translatesAutoresizingMaskIntoConstraints = false
+        refLabel.setContentHuggingPriority(.required, for: .horizontal)
+        refLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        popButton.target = self
+        popButton.action = #selector(popTapped)
+        popButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        addSubview(messageLabel)
+        addSubview(refLabel)
+        addSubview(popButton)
+
+        NSLayoutConstraint.activate([
+            messageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            messageLabel.trailingAnchor.constraint(lessThanOrEqualTo: refLabel.leadingAnchor, constant: -6),
+            messageLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            refLabel.trailingAnchor.constraint(equalTo: popButton.leadingAnchor, constant: -4),
+            refLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            popButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            popButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            popButton.widthAnchor.constraint(equalToConstant: 20),
+            popButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(stash: GitStashEntry, onPop: @escaping () -> Void) {
+        self.onPop = onPop
+        messageLabel.stringValue = stash.message
+        refLabel.stringValue = stash.reference
+        toolTip = "\(stash.reference): \(stash.message)"
+    }
+
+    @objc private func popTapped() {
+        onPop?()
     }
 }

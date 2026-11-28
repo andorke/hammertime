@@ -70,6 +70,10 @@ public actor GitService {
         _ = try await runGit(["add", "--", path], in: repoURL)
     }
 
+    public func stageAll(in repoURL: URL) async throws {
+        _ = try await runGit(["add", "-A"], in: repoURL)
+    }
+
     public func unstage(in repoURL: URL, path: String) async throws {
         let headExists = (try? await runGit(["rev-parse", "--verify", "HEAD"], in: repoURL)) != nil
         if headExists {
@@ -79,8 +83,79 @@ public actor GitService {
         }
     }
 
+    public func unstageAll(in repoURL: URL) async throws {
+        let headExists = (try? await runGit(["rev-parse", "--verify", "HEAD"], in: repoURL)) != nil
+        if headExists {
+            _ = try await runGit(["reset", "-q", "HEAD"], in: repoURL)
+        } else {
+            _ = try await runGit(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "."], in: repoURL)
+        }
+    }
+
     public func restore(in repoURL: URL, path: String) async throws {
         _ = try await runGit(["restore", "--worktree", "--", path], in: repoURL)
+    }
+
+    public func discard(in repoURL: URL, path: String, isUntracked: Bool) async throws {
+        if isUntracked {
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw GitServiceError.invalidOutput("Path cannot be empty.")
+            }
+
+            let resolvedRoot = repoURL.resolvingSymlinksInPath().standardizedFileURL
+            let rootPath = resolvedRoot.path
+            let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+
+            let candidateURL = resolvedRoot.appendingPathComponent(trimmed).standardizedFileURL
+            let resolvedCandidateURL = candidateURL.resolvingSymlinksInPath().standardizedFileURL
+
+            guard candidateURL.path.hasPrefix(rootPrefix),
+                  resolvedCandidateURL.path.hasPrefix(rootPrefix)
+            else {
+                throw GitServiceError.invalidOutput("Cannot discard path outside repository: \(path)")
+            }
+
+            let fm = FileManager.default
+            if fm.fileExists(atPath: candidateURL.path) || (try? fm.attributesOfItem(atPath: candidateURL.path)) != nil {
+                try fm.removeItem(at: candidateURL)
+            }
+        } else {
+            _ = try await runGit(["restore", "--worktree", "--", path], in: repoURL)
+        }
+    }
+
+    public func fetch(in repoURL: URL) async throws {
+        _ = try await runGit(["fetch", "--prune"], in: repoURL)
+    }
+
+    public func pull(in repoURL: URL) async throws {
+        _ = try await runGit(["pull"], in: repoURL)
+    }
+
+    public func push(in repoURL: URL) async throws {
+        let hasUpstream = (try? await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], in: repoURL)) != nil
+        if hasUpstream {
+            _ = try await runGit(["push"], in: repoURL)
+            return
+        }
+
+        let branchResult = try await runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: repoURL)
+        let branch = branchResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !branch.isEmpty, branch != "HEAD" else {
+            throw GitServiceError.invalidOutput("Cannot push from a detached HEAD.")
+        }
+
+        let remoteResult = try await runGit(["remote"], in: repoURL)
+        let remotes = remoteResult.stdout
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let remote = remotes.contains("origin") ? "origin" : remotes.first else {
+            throw GitServiceError.invalidOutput("No Git remote is configured for this repository.")
+        }
+
+        _ = try await runGit(["push", "-u", remote, branch], in: repoURL)
     }
 
     public func applyPatch(
@@ -118,6 +193,65 @@ public actor GitService {
 
     public func switchBranch(in repoURL: URL, name: String) async throws {
         _ = try await runGit(["switch", name], in: repoURL)
+    }
+
+    public func createBranch(in repoURL: URL, name: String) async throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GitServiceError.invalidOutput("Branch name cannot be empty.")
+        }
+        _ = try await runGit(["switch", "-c", trimmed], in: repoURL)
+    }
+
+    public func stashList(in repoURL: URL) async throws -> [GitStashEntry] {
+        let result = try await runGit(["stash", "list", "--format=%gd%x1f%gs"], in: repoURL)
+        return GitStashParser.parse(result.stdout)
+    }
+
+    public func stashPush(
+        in repoURL: URL,
+        message: String? = nil,
+        includeUntracked: Bool = true
+    ) async throws {
+        var args = ["stash", "push"]
+        if includeUntracked {
+            args.append("-u")
+        }
+        if let message {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append("-m")
+                args.append(trimmed)
+            }
+        }
+        _ = try await runGit(args, in: repoURL)
+    }
+
+    public func stashPop(in repoURL: URL, reference: String? = nil) async throws {
+        var args = ["stash", "pop"]
+        if let reference {
+            let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                args.append(trimmed)
+            }
+        }
+        _ = try await runGit(args, in: repoURL)
+    }
+
+    public func stashApply(in repoURL: URL, reference: String) async throws {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GitServiceError.invalidOutput("Stash reference cannot be empty.")
+        }
+        _ = try await runGit(["stash", "apply", trimmed], in: repoURL)
+    }
+
+    public func stashDrop(in repoURL: URL, reference: String) async throws {
+        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GitServiceError.invalidOutput("Stash reference cannot be empty.")
+        }
+        _ = try await runGit(["stash", "drop", trimmed], in: repoURL)
     }
 
     private struct CommandOutput: Sendable {

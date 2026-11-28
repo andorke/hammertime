@@ -136,6 +136,38 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.commitFromShortcut()
     }
 
+    @objc private func gitFetch(_ sender: Any?) {
+        windowController?.gitFetch()
+    }
+
+    @objc private func gitPull(_ sender: Any?) {
+        windowController?.gitPull()
+    }
+
+    @objc private func gitPush(_ sender: Any?) {
+        windowController?.gitPush()
+    }
+
+    @objc private func gitStageAll(_ sender: Any?) {
+        windowController?.gitStageAll()
+    }
+
+    @objc private func gitUnstageAll(_ sender: Any?) {
+        windowController?.gitUnstageAll()
+    }
+
+    @objc private func gitStashChanges(_ sender: Any?) {
+        windowController?.promptStashChanges()
+    }
+
+    @objc private func gitPopLatestStash(_ sender: Any?) {
+        windowController?.gitPopStash(reference: nil)
+    }
+
+    @objc private func gitNewBranch(_ sender: Any?) {
+        windowController?.promptNewBranch()
+    }
+
     @objc private func nextDiffChange(_ sender: Any?) {
         windowController?.nextDiffChange()
     }
@@ -343,6 +375,18 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let gitMenu = NSMenu(title: "Git")
         gitMenu.addItem(withTitle: "Commit", action: #selector(commitChanges(_:)), keyEquivalent: "k")
         gitMenu.addItem(.separator())
+        gitMenu.addItem(withTitle: "Fetch", action: #selector(gitFetch(_:)), keyEquivalent: "")
+        gitMenu.addItem(withTitle: "Pull", action: #selector(gitPull(_:)), keyEquivalent: "")
+        gitMenu.addItem(withTitle: "Push", action: #selector(gitPush(_:)), keyEquivalent: "")
+        gitMenu.addItem(.separator())
+        gitMenu.addItem(withTitle: "Stage All", action: #selector(gitStageAll(_:)), keyEquivalent: "")
+        gitMenu.addItem(withTitle: "Unstage All", action: #selector(gitUnstageAll(_:)), keyEquivalent: "")
+        gitMenu.addItem(.separator())
+        gitMenu.addItem(withTitle: "Stash Changes...", action: #selector(gitStashChanges(_:)), keyEquivalent: "")
+        gitMenu.addItem(withTitle: "Pop Latest Stash", action: #selector(gitPopLatestStash(_:)), keyEquivalent: "")
+        gitMenu.addItem(.separator())
+        gitMenu.addItem(withTitle: "New Branch...", action: #selector(gitNewBranch(_:)), keyEquivalent: "")
+        gitMenu.addItem(.separator())
         let f7Key = String(UnicodeScalar(NSF7FunctionKey)!)
         let nextChangeItem = gitMenu.addItem(
             withTitle: "Next Change",
@@ -416,6 +460,26 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if menuItem.action == #selector(nextDiffChange(_:))
             || menuItem.action == #selector(previousDiffChange(_:)) {
             return windowController?.canNavigateDiffChanges ?? false
+        }
+        if menuItem.action == #selector(gitFetch(_:))
+            || menuItem.action == #selector(gitPull(_:))
+            || menuItem.action == #selector(gitPush(_:)) {
+            return windowController?.canRunGitRemoteOperation ?? false
+        }
+        if menuItem.action == #selector(gitStageAll(_:)) {
+            return windowController?.canStageAllGitChanges ?? false
+        }
+        if menuItem.action == #selector(gitUnstageAll(_:)) {
+            return windowController?.canUnstageAllGitChanges ?? false
+        }
+        if menuItem.action == #selector(gitStashChanges(_:)) {
+            return windowController?.canStashGitChanges ?? false
+        }
+        if menuItem.action == #selector(gitPopLatestStash(_:)) {
+            return windowController?.canPopGitStash ?? false
+        }
+        if menuItem.action == #selector(gitNewBranch(_:)) {
+            return windowController?.hasActiveGitRepository ?? false
         }
         if menuItem.action == #selector(toggleClaudeCodeHooks(_:)) {
             let enabled = windowController?.isAgentControlEnabled ?? false
@@ -553,6 +617,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var fileWatchers: [UUID: FileWatcher] = [:]
     private var gitStatuses: [UUID: GitRepositoryStatus] = [:]
     private var gitBranches: [UUID: [String]] = [:]
+    private var gitStashes: [UUID: [GitStashEntry]] = [:]
+    private var busyGitRemoteWorkspaces: Set<UUID> = []
     private var gitRefreshGenerations: [UUID: UInt64] = [:]
     private var configs: [UUID: PhasmConfig] = [:]
     private var diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)] = [:]
@@ -1650,6 +1716,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         gitStatuses.removeValue(forKey: workspaceID)
         gitBranches.removeValue(forKey: workspaceID)
+        gitStashes.removeValue(forKey: workspaceID)
+        busyGitRemoteWorkspaces.remove(workspaceID)
         gitRefreshGenerations.removeValue(forKey: workspaceID)
         configs.removeValue(forKey: workspaceID)
         appState.removeWorkspace(id: workspaceID)
@@ -1775,6 +1843,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         fileWatchers.removeAll()
         gitStatuses.removeAll()
         gitBranches.removeAll()
+        gitStashes.removeAll()
+        busyGitRemoteWorkspaces.removeAll()
         gitRefreshGenerations.removeAll()
         configs.removeAll()
         diffCache.removeAll()
@@ -2026,23 +2096,64 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.loadDiff(for: createdTab, in: wsID)
             }
         }
+        leftController.onOpenFile = { [weak self] url in
+            self?.appState.updateActiveWorkspace { context in
+                context.openFile(url)
+            }
+            self?.syncUI()
+        }
         leftController.onStagePath = { [weak self] path in
-            self?.runGitMutation { repoURL, service in
+            self?.runGitMutation(failureTitle: "Stage Failed") { repoURL, service in
                 try await service.stage(in: repoURL, path: path)
             }
         }
         leftController.onUnstagePath = { [weak self] path in
-            self?.runGitMutation { repoURL, service in
+            self?.runGitMutation(failureTitle: "Unstage Failed") { repoURL, service in
                 try await service.unstage(in: repoURL, path: path)
+            }
+        }
+        leftController.onDiscardPath = { [weak self] path, isUntracked in
+            self?.runGitMutation(failureTitle: "Discard Failed") { repoURL, service in
+                try await service.discard(in: repoURL, path: path, isUntracked: isUntracked)
             }
         }
         leftController.onCommit = { [weak self] message in
             self?.performCommit(message: message)
         }
         leftController.onSwitchBranch = { [weak self] branch in
-            self?.runGitMutation { repoURL, service in
+            self?.runGitMutation(failureTitle: "Switch Branch Failed") { repoURL, service in
                 try await service.switchBranch(in: repoURL, name: branch)
             }
+        }
+        leftController.onNewBranch = { [weak self] in
+            self?.promptNewBranch()
+        }
+        leftController.onFetch = { [weak self] in
+            self?.gitFetch()
+        }
+        leftController.onPull = { [weak self] in
+            self?.gitPull()
+        }
+        leftController.onPush = { [weak self] in
+            self?.gitPush()
+        }
+        leftController.onStageAll = { [weak self] in
+            self?.gitStageAll()
+        }
+        leftController.onUnstageAll = { [weak self] in
+            self?.gitUnstageAll()
+        }
+        leftController.onStashChanges = { [weak self] in
+            self?.promptStashChanges()
+        }
+        leftController.onPopStash = { [weak self] reference in
+            self?.gitPopStash(reference: reference)
+        }
+        leftController.onApplyStash = { [weak self] reference in
+            self?.gitApplyStash(reference: reference)
+        }
+        leftController.onDropStash = { [weak self] reference in
+            self?.gitDropStash(reference: reference)
         }
 
         mainAreaController.onActivateGroup = { [weak self] groupID in
@@ -2398,6 +2509,124 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    var hasActiveGitRepository: Bool {
+        guard let wsID = appState.activeWorkspaceID else { return false }
+        return gitStatuses[wsID] != nil
+    }
+
+    var canRunGitRemoteOperation: Bool {
+        guard let wsID = appState.activeWorkspaceID, gitStatuses[wsID] != nil else { return false }
+        return !busyGitRemoteWorkspaces.contains(wsID)
+    }
+
+    var canStageAllGitChanges: Bool {
+        guard let wsID = appState.activeWorkspaceID, let status = gitStatuses[wsID] else { return false }
+        return status.entries.contains { $0.isUnstaged || $0.isUntracked }
+    }
+
+    var canUnstageAllGitChanges: Bool {
+        guard let wsID = appState.activeWorkspaceID, let status = gitStatuses[wsID] else { return false }
+        return !status.stagedEntries.isEmpty
+    }
+
+    var canStashGitChanges: Bool {
+        guard let wsID = appState.activeWorkspaceID, let status = gitStatuses[wsID] else { return false }
+        return !status.entries.isEmpty
+    }
+
+    var canPopGitStash: Bool {
+        guard let wsID = appState.activeWorkspaceID, gitStatuses[wsID] != nil else { return false }
+        return !(gitStashes[wsID]?.isEmpty ?? true)
+    }
+
+    func gitFetch() {
+        runGitMutation(failureTitle: "Fetch Failed", isRemote: true) { repoURL, service in
+            try await service.fetch(in: repoURL)
+        }
+    }
+
+    func gitPull() {
+        runGitMutation(failureTitle: "Pull Failed", isRemote: true) { repoURL, service in
+            try await service.pull(in: repoURL)
+        }
+    }
+
+    func gitPush() {
+        runGitMutation(failureTitle: "Push Failed", isRemote: true) { repoURL, service in
+            try await service.push(in: repoURL)
+        }
+    }
+
+    func gitStageAll() {
+        runGitMutation(failureTitle: "Stage All Failed") { repoURL, service in
+            try await service.stageAll(in: repoURL)
+        }
+    }
+
+    func gitUnstageAll() {
+        runGitMutation(failureTitle: "Unstage All Failed") { repoURL, service in
+            try await service.unstageAll(in: repoURL)
+        }
+    }
+
+    func promptNewBranch() {
+        guard let workspace = appState.activeWorkspace, gitStatuses[workspace.id] != nil else { return }
+        let currentBranch = gitStatuses[workspace.id]?.branch.head
+        guard let name = PhasmNamePrompt.run(
+            title: "New Branch",
+            subtitle: currentBranch.map { "From \($0)" },
+            placeholder: "feature/my-branch",
+            confirmTitle: "Create",
+            relativeTo: window
+        ) else { return }
+
+        runGitMutation(failureTitle: "Create Branch Failed") { repoURL, service in
+            try await service.createBranch(in: repoURL, name: name)
+        }
+    }
+
+    func promptStashChanges() {
+        guard let workspace = appState.activeWorkspace,
+              let status = gitStatuses[workspace.id],
+              !status.entries.isEmpty
+        else { return }
+
+        guard let message = PhasmNamePrompt.run(
+            title: "Stash Changes",
+            subtitle: workspace.name,
+            placeholder: "Optional stash message",
+            confirmTitle: "Stash",
+            allowEmpty: true,
+            relativeTo: window
+        ) else { return }
+
+        runGitMutation(failureTitle: "Stash Failed") { repoURL, service in
+            try await service.stashPush(
+                in: repoURL,
+                message: message.isEmpty ? nil : message,
+                includeUntracked: true
+            )
+        }
+    }
+
+    func gitPopStash(reference: String?) {
+        runGitMutation(failureTitle: "Pop Stash Failed") { repoURL, service in
+            try await service.stashPop(in: repoURL, reference: reference)
+        }
+    }
+
+    func gitApplyStash(reference: String) {
+        runGitMutation(failureTitle: "Apply Stash Failed") { repoURL, service in
+            try await service.stashApply(in: repoURL, reference: reference)
+        }
+    }
+
+    func gitDropStash(reference: String) {
+        runGitMutation(failureTitle: "Drop Stash Failed") { repoURL, service in
+            try await service.stashDrop(in: repoURL, reference: reference)
+        }
+    }
+
     private func performCommit(message: String) {
         guard let workspace = appState.activeWorkspace else { return }
         let wsID = workspace.id
@@ -2416,15 +2645,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 }
             } catch {
                 await MainActor.run {
-                    self?.showErrorAlert(error)
+                    self?.showAlert(
+                        title: "Commit Failed",
+                        message: error.localizedDescription,
+                        style: .warning
+                    )
                 }
             }
         }
     }
 
-    private func runGitMutation(_ operation: @escaping @Sendable (URL, GitService) async throws -> Void) {
+    private func runGitMutation(
+        failureTitle: String = "Git Operation Failed",
+        isRemote: Bool = false,
+        _ operation: @escaping @Sendable (URL, GitService) async throws -> Void
+    ) {
         guard let workspace = appState.activeWorkspace else { return }
         let wsID = workspace.id
+        if isRemote {
+            guard !busyGitRemoteWorkspaces.contains(wsID) else { return }
+            busyGitRemoteWorkspaces.insert(wsID)
+            syncUI()
+        }
         let rootURL = workspace.rootURL
         let service = gitService
         Task { [weak self] in
@@ -2432,16 +2674,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 try await operation(rootURL, service)
                 await MainActor.run {
                     guard let self else { return }
+                    if isRemote {
+                        self.busyGitRemoteWorkspaces.remove(wsID)
+                    }
                     if let ws = self.appState.workspaces.first(where: { $0.id == wsID }) {
                         self.mainAreaController.refreshProjectTrees(in: ws)
                         self.refreshOpenDiffTabs(in: ws)
                         self.reloadCleanOpenFiles(in: ws)
                     }
                     self.refreshGitState(for: wsID)
+                    if isRemote {
+                        self.syncUI()
+                    }
                 }
             } catch {
                 await MainActor.run {
-                    self?.showErrorAlert(error)
+                    guard let self else { return }
+                    if isRemote {
+                        self.busyGitRemoteWorkspaces.remove(wsID)
+                        self.syncUI()
+                    }
+                    self.showAlert(
+                        title: failureTitle,
+                        message: error.localizedDescription,
+                        style: .warning
+                    )
                 }
             }
         }
@@ -2462,6 +2719,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
            !FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(".git").path) {
             gitStatuses.removeValue(forKey: workspaceID)
             gitBranches.removeValue(forKey: workspaceID)
+            gitStashes.removeValue(forKey: workspaceID)
             return
         }
         let service = gitService
@@ -2470,13 +2728,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             do {
                 async let statusTask = service.status(in: rootURL)
                 async let branchesTask = service.branches(in: rootURL)
-                let (status, branches) = try await (statusTask, branchesTask)
+                async let stashesTask: [GitStashEntry] = (try? await service.stashList(in: rootURL)) ?? []
+                let (status, branches, stashes) = try await (statusTask, branchesTask, stashesTask)
                 await MainActor.run {
                     guard let self,
                           self.gitRefreshGenerations[workspaceID] == generation
                     else { return }
                     self.gitStatuses[workspaceID] = status
                     self.gitBranches[workspaceID] = branches
+                    self.gitStashes[workspaceID] = stashes
                     self.syncUI()
                     if let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) {
                         self.refreshOpenEditorGutters(in: ws)
@@ -2489,6 +2749,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     else { return }
                     self.gitStatuses.removeValue(forKey: workspaceID)
                     self.gitBranches.removeValue(forKey: workspaceID)
+                    self.gitStashes.removeValue(forKey: workspaceID)
                     self.syncUI()
                     if let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) {
                         self.clearOpenEditorGutters(in: ws)
@@ -2952,6 +3213,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let activeGitStatus = activeWorkspace.flatMap { gitStatuses[$0.id] }
         let activeBranches = activeWorkspace.flatMap { gitBranches[$0.id] } ?? []
+        let activeStashes = activeWorkspace.flatMap { gitStashes[$0.id] } ?? []
+        let isGitRemoteBusy = activeWorkspace.map { busyGitRemoteWorkspaces.contains($0.id) } ?? false
         let agentControlEnabled = isAgentControlEnabled
         leftController.update(
             appState: appState,
@@ -2960,6 +3223,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             activeProjectName: currentProject.name,
             gitStatus: activeGitStatus,
             branches: activeBranches,
+            stashes: activeStashes,
+            isGitRemoteBusy: isGitRemoteBusy,
             showAgentStatus: agentControlEnabled
         )
 

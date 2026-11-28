@@ -8,6 +8,7 @@ enum PhasmNamePrompt {
         placeholder: String,
         confirmTitle: String = "Create",
         initialValue: String = "",
+        allowEmpty: Bool = false,
         relativeTo parentWindow: NSWindow?
     ) -> String? {
         let controller = NamePromptController(
@@ -15,7 +16,8 @@ enum PhasmNamePrompt {
             subtitle: subtitle,
             placeholder: placeholder,
             confirmTitle: confirmTitle,
-            initialValue: initialValue
+            initialValue: initialValue,
+            allowEmpty: allowEmpty
         )
         return controller.runModal(relativeTo: parentWindow)
     }
@@ -27,14 +29,17 @@ private final class NamePromptController: NSObject, NSWindowDelegate, NSTextFiel
     private let textField = NSTextField()
     private let confirmButton: PhasmPillButton
     private let cancelButton: PhasmPillButton
+    private let allowEmpty: Bool
 
     init(
         title: String,
         subtitle: String?,
         placeholder: String,
         confirmTitle: String,
-        initialValue: String
+        initialValue: String,
+        allowEmpty: Bool
     ) {
+        self.allowEmpty = allowEmpty
         let trimmedSubtitle = subtitle?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasSubtitle = trimmedSubtitle.map { !$0.isEmpty } ?? false
         let panelHeight: CGFloat = hasSubtitle ? 132 : 114
@@ -83,7 +88,10 @@ private final class NamePromptController: NSObject, NSWindowDelegate, NSTextFiel
 
         guard response == .OK else { return nil }
         let trimmed = trimmedValue
-        return trimmed.isEmpty ? nil : trimmed
+        if !allowEmpty && trimmed.isEmpty {
+            return nil
+        }
+        return trimmed
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -114,11 +122,11 @@ private final class NamePromptController: NSObject, NSWindowDelegate, NSTextFiel
     }
 
     private func updateConfirmEnabled() {
-        confirmButton.isEnabled = !trimmedValue.isEmpty
+        confirmButton.isEnabled = allowEmpty || !trimmedValue.isEmpty
     }
 
     @objc private func confirmTapped() {
-        guard !trimmedValue.isEmpty else { return }
+        guard allowEmpty || !trimmedValue.isEmpty else { return }
         NSApp.stopModal(withCode: .OK)
     }
 
