@@ -9,3 +9,10 @@
 - **Resolution Options**:
   1. **Direct `GhosttyKit` integration**: Build `Vendor/GhosttyKit.xcframework` (`Xcode.app` + `zig`) or import `GhosttyKit` directly so `PhasmApp` can invoke `ghostty_surface_read_text` over the clicked row's viewport `ghostty_selection_s`.
   2. **Upstream / Fork `Lakr233/libghostty-spm`**: Fork/PR `Lakr233/libghostty-spm` (or upgrade to Swift 6.2 + a newer upstream tag if exposed) to make `readLine(atPoint:)` / `quicklookWord(at:)` public.
+
+## 2. Confirmation Dialog on Closing Terminals and Workspaces
+
+- **Status**: Open
+- **Issue**: Closing a terminal tab/pane or removing a workspace happens immediately without a confirmation dialog, risking accidental termination of active shells or running CLI agents.
+- **Expected Behavior**: Prompt with a confirmation dialog before closing terminals (especially with active processes/agents) and workspaces.
+

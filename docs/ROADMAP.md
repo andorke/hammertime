@@ -1,0 +1,70 @@
+# Phasm Roadmap
+
+Planned capabilities building on the core AIDE architecture (native macOS AppKit + `libghostty` + `STTextView` + Git diff), keeping the zero-LSP, low-overhead design.
+
+---
+
+## 1. Local Control API & Enhanced `Terminal Works`
+
+Foundation layer for agent observability, notifications, and lightweight extensions.
+
+- **Control Socket & CLI (`phasm.sock` / `phasm`)**:
+  - Local Unix domain socket started by Phasm; every spawned terminal receives `PHASM_SOCKET` and `PHASM_SESSION_ID` in its environment.
+  - CLI entrypoint (`phasm open <path[:line]>`, `phasm diff <path>`, `phasm status`, `phasm notify`) for scripts, hooks, and agents.
+- **Agent Event Reporting**:
+  - Lightweight hook/event adapters for CLI agents (Claude Code hooks, Codex, Gemini CLI, OpenCode) pushing structured events (`task_started`, `subagent_spawned`, `subagent_finished`, `needs_approval`, `idle`, `error`, usage/duration).
+- **Rich `Terminal Works` UI**:
+  - Expandable subagent tree and active task summary under each terminal row.
+  - Explicit attention states (`working`, `needs input`, `done`, `error`).
+- **Attention Queue**:
+  - macOS notifications on `needs_approval` / completion for unfocused sessions.
+  - Global shortcut (e.g. `Cmd+J`) cycling focus exclusively across terminals waiting for user action.
+
+---
+
+## 2. Inline Review -> Agent & Editor Context Sending
+
+Tight feedback loop between diff/code inspection and CLI agents.
+
+- **Inline Diff Comments**:
+  - Add inline review comments on lines or hunks in `DiffView` (GitHub PR style), stored per workspace.
+  - **Send Review -> Agent**: assemble all pending comments (`path:L10-L25`, code snippet, note) into a compact structured prompt and inject into the target terminal PTY via bracketed paste.
+- **Send Selection from Editor**:
+  - Shortcut (e.g. `Cmd+Shift+L`) sends `@relative/path:Lstart-Lend` (with optional snippet) to the active agent terminal.
+
+---
+
+## 3. Worktree Orchestrator (`1 Agent = 1 Git Worktree`)
+
+Parallel, conflict-free agent execution inside the same repository.
+
+- **One-Click Worktree Launch**:
+  - `+ Add ▾` -> **New Agent in Worktree** creates an isolated worktree outside the repo tree (e.g. `~/.local/share/phasm/worktrees/<repo>/<branch>`) and starts the chosen `AgentPreset` there.
+- **Hierarchical Workspace Sidebar**:
+  - Display active worktrees nested under their parent `WorkspaceContext`.
+- **Worktree Lifecycle Actions**:
+  - Diff against base branch, merge/squash into base, and clean up worktree + branch from the sidebar.
+
+---
+
+## 4. Editor Enhancements (Themes, Grammars, CLI Formatters)
+
+- **Themes**:
+  - Auto-sync color palette from `~/.config/ghostty/config` (matching terminal and editor out of the box).
+  - Built-in theme presets configurable via `config.toml`.
+- **Syntax Coverage**:
+  - Expand Tree-sitter language grammars beyond the initial bundled set in `STPluginNeon`.
+- **CLI Auto-Formatters**:
+  - Zero-LSP `[[formatters]]` configuration in `config.toml` / `.phasm.toml` mapping extensions to external CLI formatters (`swift-format`, `biome`, `prettier`, `ruff`, `rustfmt`, etc.).
+  - Run on save or via shortcut over stdin/stdout while respecting `AgentChangeTracker` suppression.
+
+---
+
+## 5. Lightweight Declarative Plugins
+
+Extensible workflow without an embedded JS/WASM runtime.
+
+- **Plugin Manifests** (`~/.config/phasm/plugins/<name>/plugin.toml`):
+  - **Agent Adapters**: declare custom CLI agents and their hook/status integration for `Terminal Works`.
+  - **Custom Actions**: context menu / command palette actions invoked with `PHASM_FILE`, `PHASM_LINE`, `PHASM_SELECTION`, `PHASM_WORKSPACE`, and `PHASM_SOCKET`.
+  - **External Formatters & Themes**: packaged using the same config primitives.
