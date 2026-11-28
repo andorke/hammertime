@@ -54,6 +54,7 @@ public struct PhasmConfig: Sendable, Equatable {
     public var ignoredDirectories: [String]
     public var largeFileThresholdBytes: Int
     public var agents: [AgentPreset]
+    public var enableAgentControl: Bool
 
     public init(
         theme: PhasmTheme = .system,
@@ -64,7 +65,8 @@ public struct PhasmConfig: Sendable, Equatable {
         rightTerminalWidth: Double = 420,
         ignoredDirectories: [String] = [".DS_Store", ".build", ".git", ".swiftpm", "node_modules"],
         largeFileThresholdBytes: Int = 1_048_576,
-        agents: [AgentPreset] = PhasmConfig.defaultAgents
+        agents: [AgentPreset] = PhasmConfig.defaultAgents,
+        enableAgentControl: Bool = false
     ) {
         self.theme = theme
         self.editorFontName = editorFontName
@@ -75,6 +77,7 @@ public struct PhasmConfig: Sendable, Equatable {
         self.ignoredDirectories = ignoredDirectories
         self.largeFileThresholdBytes = largeFileThresholdBytes
         self.agents = agents
+        self.enableAgentControl = enableAgentControl
     }
 }
 
@@ -192,6 +195,10 @@ public enum PhasmConfigLoader {
             if let num = parseInt(rawValue), num > 0 {
                 config.largeFileThresholdBytes = num
             }
+        case "enableagentcontrol":
+            if let flag = parseBool(rawValue) {
+                config.enableAgentControl = flag
+            }
         default:
             break
         }
@@ -215,6 +222,12 @@ public enum PhasmConfigLoader {
             switch cleanKey {
             case "leftwidth": return "leftsidebarwidth"
             case "rightwidth": return "rightterminalwidth"
+            default: return cleanKey
+            }
+        }
+        if cleanSection == "features" || cleanSection == "experimental" {
+            switch cleanKey {
+            case "agentcontrol", "enableagentcontrol": return "enableagentcontrol"
             default: return cleanKey
             }
         }
@@ -455,6 +468,14 @@ public enum PhasmConfigLoader {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "_", with: "")
         return Double(cleaned)
+    }
+
+    private static func parseBool(_ raw: String) -> Bool? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "true": return true
+        case "false": return false
+        default: return nil
+        }
     }
 
     private static func parseStringArray(_ raw: String) -> [String]? {

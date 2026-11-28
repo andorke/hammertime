@@ -59,6 +59,7 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_DIR/PhasmApp" "$MACOS_DIR/PhasmApp"
+cp "$BIN_DIR/phasm" "$MACOS_DIR/phasm"
 cp "$REPO_ROOT/Packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 

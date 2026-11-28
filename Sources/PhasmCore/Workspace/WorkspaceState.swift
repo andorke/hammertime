@@ -173,6 +173,7 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
     public var initialCommand: String?
     public var lastCommandDurationNanos: UInt64?
     public var lastExitCode: Int?
+    public var agentState: AgentSessionState
 
     public init(
         id: UUID = UUID(),
@@ -183,7 +184,8 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         splitRoot: TerminalSplitNode? = nil,
         initialCommand: String? = nil,
         lastCommandDurationNanos: UInt64? = nil,
-        lastExitCode: Int? = nil
+        lastExitCode: Int? = nil,
+        agentState: AgentSessionState = AgentSessionState()
     ) {
         self.id = id
         self.title = title
@@ -194,6 +196,11 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         self.initialCommand = initialCommand
         self.lastCommandDurationNanos = lastCommandDurationNanos
         self.lastExitCode = lastExitCode
+        self.agentState = agentState
+    }
+
+    public mutating func applyAgentEvent(_ event: ControlAgentEvent) {
+        agentState.applyAgentEvent(event)
     }
 }
 

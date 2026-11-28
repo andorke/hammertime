@@ -17,6 +17,10 @@ let package = Package(
             name: "PhasmApp",
             targets: ["PhasmApp"]
         ),
+        .executable(
+            name: "phasm",
+            targets: ["PhasmCLI"]
+        ),
     ],
     dependencies: [
         .package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "1.6.20260929"),
@@ -38,6 +42,10 @@ let package = Package(
             resources: [
                 .copy("Resources"),
             ]
+        ),
+        .executableTarget(
+            name: "PhasmCLI",
+            dependencies: ["PhasmCore"]
         ),
         .testTarget(
             name: "PhasmCoreTests",

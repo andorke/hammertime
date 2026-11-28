@@ -125,7 +125,12 @@ final class TerminalTabContentView: NSView {
         }
     }
 
-    func update(session: TerminalSession, repositoryRoot: URL?, isActive: Bool) {
+    func update(
+        session: TerminalSession,
+        repositoryRoot: URL?,
+        isActive: Bool,
+        envVars: [String: String] = [:]
+    ) {
         self.repositoryRoot = repositoryRoot?.standardizedFileURL
         self.isActiveSurface = isActive
 
@@ -146,6 +151,7 @@ final class TerminalTabContentView: NSView {
                 leafID: leafID,
                 defaultDirectory: session.workingDirectory,
                 initialCommand: launchCommand,
+                envVars: envVars,
                 context: isMultiPane ? .split : .window
             )
             host.repositoryRoot = self.repositoryRoot
@@ -189,6 +195,7 @@ final class TerminalTabContentView: NSView {
         leafID: UUID,
         defaultDirectory: URL,
         initialCommand: String?,
+        envVars: [String: String],
         context: TerminalSurfaceContext
     ) -> TerminalLeafHost {
         if let existing = leafHosts[leafID] {
@@ -203,6 +210,7 @@ final class TerminalTabContentView: NSView {
             controller: controller,
             workingDirectory: initialDirectory,
             command: resolvedCommand,
+            envVars: envVars,
             context: context
         )
         host.onTitleChanged = { [weak self] host, title in
@@ -367,6 +375,7 @@ private final class TerminalLeafHost:
         controller: TerminalController,
         workingDirectory: URL,
         command: String?,
+        envVars: [String: String] = [:],
         context: TerminalSurfaceContext
     ) {
         self.leafID = leafID
@@ -378,6 +387,7 @@ private final class TerminalLeafHost:
         terminalView.controller = controller
         terminalView.configuration = TerminalSurfaceOptions(
             workingDirectory: workingDirectory.standardizedFileURL.path,
+            envVars: envVars,
             command: command,
             waitAfterCommand: command == nil ? nil : false,
             context: context
@@ -593,8 +603,8 @@ final class PhasmTerminalSurfaceView: AppTerminalView {
         }
 
         if mods == .command {
-            let keys: Set<String> = ["t", "d", "w", "k", "o", "e", "s", "n", "\\", "1", "2", "9", "q", "h", "m", "c", "v", "x", "a", "z"]
-            let keyCodes: Set<UInt16> = [17, 2, 13, 40, 31, 14, 1, 45, 42, 18, 19, 25, 12, 4, 46, 8, 9, 7, 0, 6]
+            let keys: Set<String> = ["t", "d", "w", "k", "j", "o", "e", "s", "n", "\\", "1", "2", "9", "q", "h", "m", "c", "v", "x", "a", "z"]
+            let keyCodes: Set<UInt16> = [17, 2, 13, 40, 38, 31, 14, 1, 45, 42, 18, 19, 25, 12, 4, 46, 8, 9, 7, 0, 6]
             return keys.contains(lowerKey) || keyCodes.contains(event.keyCode)
         }
         if mods == [.command, .shift] {

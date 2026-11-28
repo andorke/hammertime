@@ -152,6 +152,7 @@ final class MainAreaViewController: NSViewController {
         agents: [AgentPreset],
         gitStatuses: [UUID: GitRepositoryStatus],
         diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)],
+        terminalEnvProvider: ((WorkspaceContext, TerminalSession) -> [String: String])? = nil,
         fileContentProvider: (WorkspaceContext, MainTabItem) -> String?
     ) {
         loadViewIfNeeded()
@@ -264,10 +265,12 @@ final class MainAreaViewController: NSViewController {
 
                 case .terminal(let session):
                     let terminalView = ensureTerminalView(for: tab.id)
+                    let envVars = terminalEnvProvider?(workspace, session) ?? [:]
                     terminalView.update(
                         session: session,
                         repositoryRoot: workspace.rootURL,
-                        isActive: isTabActiveInGroup
+                        isActive: isTabActiveInGroup,
+                        envVars: envVars
                     )
                     contentViewsByTabID[tab.id] = terminalView
                 }

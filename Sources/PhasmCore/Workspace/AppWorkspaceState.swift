@@ -885,9 +885,87 @@ public struct AppWorkspaceState: Sendable {
             if group.tabs.contains(where: { $0.id == tabID }) {
                 workspaces[wsIndex].mainPaneRoot.selectTab(id: tabID, in: group.id)
                 workspaces[wsIndex].activeGroupID = group.id
+                clearDoneAgentStatus(tabID: tabID)
                 return
             }
         }
+    }
+
+    public func nextAttentionTerminal(after currentTabID: UUID?) -> TerminalWorkItem? {
+        let works = allTerminalWorks()
+        let urgent = works.filter {
+            $0.session.agentState.status == .needsInput || $0.session.agentState.status == .error
+        }
+        let done = works.filter { $0.session.agentState.status == .done }
+        let queue = urgent + done
+        guard !queue.isEmpty else { return nil }
+
+        if let currentTabID,
+           let currentIndex = queue.firstIndex(where: { $0.tabID == currentTabID }) {
+            let nextIndex = (currentIndex + 1) % queue.count
+            return queue[nextIndex]
+        }
+        return queue.first
+    }
+
+    @discardableResult
+    public mutating func clearDoneAgentStatus(tabID: UUID) -> Bool {
+        var didChange = false
+        for wsIndex in workspaces.indices {
+            if workspaces[wsIndex].mainPaneRoot.tab(withID: tabID) != nil {
+                _ = workspaces[wsIndex].updateTerminalSession(tabID: tabID) { session in
+                    if session.agentState.status == .done {
+                        session.agentState.status = .idle
+                        didChange = true
+                    }
+                }
+                break
+            }
+        }
+        return didChange
+    }
+
+    @discardableResult
+    public mutating func applyAgentEvent(
+        _ event: ControlAgentEvent,
+        matchingSessionID sessionID: UUID
+    ) -> (workspaceID: UUID, tabID: UUID, previousStatus: AgentSessionStatus, newStatus: AgentSessionStatus)? {
+        for wsIndex in workspaces.indices {
+            let workspaceID = workspaces[wsIndex].id
+            for group in workspaces[wsIndex].mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    guard case .terminal(let session) = tab.kind else { continue }
+                    if session.id == sessionID
+                        || tab.id == sessionID
+                        || session.splitRoot.leafSessionIDs.contains(sessionID) {
+                        let previous = session.agentState.status
+                        var updatedStatus = previous
+                        _ = workspaces[wsIndex].updateTerminalSession(tabID: tab.id) { mutableSession in
+                            mutableSession.applyAgentEvent(event)
+                            updatedStatus = mutableSession.agentState.status
+                        }
+                        return (workspaceID, tab.id, previous, updatedStatus)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    public func workspaceID(forSessionID sessionID: UUID) -> UUID? {
+        for workspace in workspaces {
+            for group in workspace.mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    guard case .terminal(let session) = tab.kind else { continue }
+                    if session.id == sessionID
+                        || tab.id == sessionID
+                        || session.splitRoot.leafSessionIDs.contains(sessionID) {
+                        return workspace.id
+                    }
+                }
+            }
+        }
+        return nil
     }
 
     public mutating func toggleSidebarCollapse() {

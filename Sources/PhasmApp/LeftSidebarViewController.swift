@@ -76,6 +76,9 @@ final class LeftSidebarViewController: NSViewController {
     private var activeWorkspaceID: UUID?
     private var activeWorkspaceRootURL: URL?
     private var terminalWorks: [TerminalWorkItem] = []
+    private var terminalRows: [TerminalSidebarRow] = []
+    private var collapsedTerminalTabIDs: Set<UUID> = []
+    private var showAgentStatus: Bool = false
     private var gitRows: [GitSidebarRow] = []
     private var availableBranches: [String] = []
     private var selectedBranchName: String = ""
@@ -165,7 +168,8 @@ final class LeftSidebarViewController: NSViewController {
         activeProjectID: UUID?,
         activeProjectName: String,
         gitStatus: GitRepositoryStatus?,
-        branches: [String]
+        branches: [String],
+        showAgentStatus: Bool = false
     ) {
         loadViewIfNeeded()
 
@@ -178,6 +182,8 @@ final class LeftSidebarViewController: NSViewController {
         self.activeWorkspaceID = appState.activeWorkspaceID
         self.activeWorkspaceRootURL = appState.activeWorkspace?.rootURL
         self.terminalWorks = appState.allTerminalWorks()
+        self.showAgentStatus = showAgentStatus
+        rebuildTerminalRows()
 
         applyVisibleSections(appState.visibleSections)
 
@@ -197,7 +203,12 @@ final class LeftSidebarViewController: NSViewController {
         terminalsTableView.reloadData()
         terminalsEmptyLabel.isHidden = !terminalWorks.isEmpty
         if let activeTabID = appState.activeWorkspace?.activeTab?.id,
-           let row = terminalWorks.firstIndex(where: { $0.tabID == activeTabID && $0.workspaceID == activeWorkspaceID }) {
+           let row = terminalRows.firstIndex(where: {
+               if case .terminal(let item, _) = $0 {
+                   return item.tabID == activeTabID && item.workspaceID == activeWorkspaceID
+               }
+               return false
+           }) {
             terminalsTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         } else {
             terminalsTableView.deselectAll(nil)
@@ -205,6 +216,40 @@ final class LeftSidebarViewController: NSViewController {
         isReloadingTables = false
 
         updateGitUI(rootURL: activeWorkspaceRootURL, gitStatus: gitStatus, branches: branches)
+    }
+
+    private func rebuildTerminalRows() {
+        guard showAgentStatus else {
+            terminalRows = terminalWorks.map { .terminal($0, isExpanded: false) }
+            return
+        }
+        let validTabIDs = Set(terminalWorks.map(\.tabID))
+        collapsedTerminalTabIDs.formIntersection(validTabIDs)
+
+        var rows: [TerminalSidebarRow] = []
+        for item in terminalWorks {
+            let subagents = item.session.agentState.subagents
+            let isExpanded = !subagents.isEmpty && !collapsedTerminalTabIDs.contains(item.tabID)
+            rows.append(.terminal(item, isExpanded: isExpanded))
+            if isExpanded {
+                for subagent in subagents {
+                    rows.append(.subagent(parentTabID: item.tabID, workspaceID: item.workspaceID, subagent: subagent))
+                }
+            }
+        }
+        terminalRows = rows
+    }
+
+    private func toggleTerminalSubagentsExpanded(tabID: UUID) {
+        if collapsedTerminalTabIDs.contains(tabID) {
+            collapsedTerminalTabIDs.remove(tabID)
+        } else {
+            collapsedTerminalTabIDs.insert(tabID)
+        }
+        rebuildTerminalRows()
+        isReloadingTables = true
+        terminalsTableView.reloadData()
+        isReloadingTables = false
     }
 
     func focusCommitInput() {
@@ -815,9 +860,13 @@ final class LeftSidebarViewController: NSViewController {
     @objc private func terminalsTableClicked() {
         onFocusSection?(.terminals)
         let row = terminalsTableView.clickedRow
-        guard terminalWorks.indices.contains(row) else { return }
-        let item = terminalWorks[row]
-        onFocusTerminalWork?(item.workspaceID, item.tabID)
+        guard terminalRows.indices.contains(row) else { return }
+        switch terminalRows[row] {
+        case .terminal(let item, _):
+            onFocusTerminalWork?(item.workspaceID, item.tabID)
+        case .subagent(let parentTabID, let workspaceID, _):
+            onFocusTerminalWork?(workspaceID, parentTabID)
+        }
     }
 
     @objc private func gitTableClicked() {
@@ -868,9 +917,30 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
             return workspaces.count
         }
         if tableView === terminalsTableView {
-            return terminalWorks.count
+            return terminalRows.count
         }
         return gitRows.count
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        if tableView === workspacesTableView {
+            return 28
+        }
+        if tableView === terminalsTableView {
+            guard terminalRows.indices.contains(row) else { return 30 }
+            switch terminalRows[row] {
+            case .terminal(let item, _):
+                if showAgentStatus,
+                   item.session.agentState.isActiveOrAnnotated,
+                   item.session.agentState.displaySubtitle != nil {
+                    return 46
+                }
+                return 30
+            case .subagent:
+                return 24
+            }
+        }
+        return 24
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -902,15 +972,31 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
         }
 
         if tableView === terminalsTableView {
-            guard terminalWorks.indices.contains(row) else { return nil }
-            let item = terminalWorks[row]
-            let id = NSUserInterfaceItemIdentifier("TerminalWorkRowCell")
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TerminalWorkRowCellView)
-                ?? TerminalWorkRowCellView(identifier: id)
-            cell.configure(item: item) { [weak self] in
-                self?.onCloseTerminalWork?(item.workspaceID, item.tabID)
+            guard terminalRows.indices.contains(row) else { return nil }
+            switch terminalRows[row] {
+            case .terminal(let item, let isExpanded):
+                let id = NSUserInterfaceItemIdentifier("TerminalWorkRowCell")
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TerminalWorkRowCellView)
+                    ?? TerminalWorkRowCellView(identifier: id)
+                cell.configure(
+                    item: item,
+                    showAgentStatus: showAgentStatus,
+                    isExpanded: isExpanded,
+                    onToggleExpand: { [weak self] in
+                        self?.toggleTerminalSubagentsExpanded(tabID: item.tabID)
+                    },
+                    onClose: { [weak self] in
+                        self?.onCloseTerminalWork?(item.workspaceID, item.tabID)
+                    }
+                )
+                return cell
+            case .subagent(_, _, let subagent):
+                let id = NSUserInterfaceItemIdentifier("TerminalSubagentRowCell")
+                let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TerminalSubagentRowCellView)
+                    ?? TerminalSubagentRowCellView(identifier: id)
+                cell.configure(subagent: subagent)
+                return cell
             }
-            return cell
         }
 
         guard gitRows.indices.contains(row) else { return nil }
@@ -957,10 +1043,14 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
 
         if tableView === terminalsTableView {
             let row = terminalsTableView.selectedRow
-            guard terminalWorks.indices.contains(row) else { return }
+            guard terminalRows.indices.contains(row) else { return }
             onFocusSection?(.terminals)
-            let item = terminalWorks[row]
-            onFocusTerminalWork?(item.workspaceID, item.tabID)
+            switch terminalRows[row] {
+            case .terminal(let item, _):
+                onFocusTerminalWork?(item.workspaceID, item.tabID)
+            case .subagent(let parentTabID, let workspaceID, _):
+                onFocusTerminalWork?(workspaceID, parentTabID)
+            }
             return
         }
 
@@ -1095,6 +1185,11 @@ extension LeftSidebarViewController: NSSplitViewDelegate {
         }
         onSectionRatiosChanged?(updated)
     }
+}
+
+private enum TerminalSidebarRow {
+    case terminal(TerminalWorkItem, isExpanded: Bool)
+    case subagent(parentTabID: UUID, workspaceID: UUID, subagent: AgentSubagentState)
 }
 
 private enum GitSidebarRow {
@@ -1429,9 +1524,20 @@ private final class WorkspaceRowCellView: NSView {
 
 @MainActor
 private final class TerminalWorkRowCellView: NSView {
+    private let expandButton = PhasmHoverButton(
+        symbolName: "chevron.right",
+        lucideName: "chevron-right",
+        iconSize: 10,
+        pointSize: 9,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Toggle Subagents"
+    )
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
+    private let statusBadgeLabel = NSTextField(labelWithString: "")
+    private let taskLabel = NSTextField(labelWithString: "")
     private let statusDot = NSView()
     private let closeButton = PhasmHoverButton(
         symbolName: "xmark",
@@ -1442,11 +1548,23 @@ private final class TerminalWorkRowCellView: NSView {
         cornerRadius: PhasmRadius.xs,
         toolTip: "Close Terminal"
     )
+
+    private var iconLeadingDefaultConstraint: NSLayoutConstraint?
+    private var iconLeadingWithExpandConstraint: NSLayoutConstraint?
+    private var topRowCenterYConstraint: NSLayoutConstraint?
+    private var topRowTopConstraint: NSLayoutConstraint?
+
+    private var onToggleExpand: (() -> Void)?
     private var onClose: (() -> Void)?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
+
+        expandButton.target = self
+        expandButton.action = #selector(expandTapped)
+        expandButton.normalTintColor = PhasmColors.textTertiary
+        expandButton.isHidden = true
 
         iconView.image = PhasmIcons.lucide("terminal", size: 13, fallbackSymbol: "terminal")
         iconView.imageScaling = .scaleProportionallyDown
@@ -1466,6 +1584,21 @@ private final class TerminalWorkRowCellView: NSView {
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        statusBadgeLabel.font = .systemFont(ofSize: 10, weight: .medium)
+        statusBadgeLabel.lineBreakMode = .byClipping
+        statusBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        statusBadgeLabel.isHidden = true
+
+        taskLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        taskLabel.textColor = PhasmColors.textSecondary
+        taskLabel.lineBreakMode = .byTruncatingTail
+        taskLabel.usesSingleLineMode = true
+        taskLabel.translatesAutoresizingMaskIntoConstraints = false
+        taskLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        taskLabel.isHidden = true
+
         statusDot.wantsLayer = true
         statusDot.layer?.cornerRadius = 3
         statusDot.translatesAutoresizingMaskIntoConstraints = false
@@ -1474,34 +1607,59 @@ private final class TerminalWorkRowCellView: NSView {
         closeButton.action = #selector(closeTapped)
         closeButton.normalTintColor = PhasmColors.textTertiary
 
+        addSubview(expandButton)
         addSubview(iconView)
         addSubview(titleLabel)
         addSubview(subtitleLabel)
+        addSubview(statusBadgeLabel)
+        addSubview(taskLabel)
         addSubview(statusDot)
         addSubview(closeButton)
 
+        let defaultLeading = iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14)
+        let expandedLeading = iconView.leadingAnchor.constraint(equalTo: expandButton.trailingAnchor, constant: 2)
+        iconLeadingDefaultConstraint = defaultLeading
+        iconLeadingWithExpandConstraint = expandedLeading
+
+        let centerY = iconView.centerYAnchor.constraint(equalTo: centerYAnchor)
+        let topAnchorConstraint = iconView.topAnchor.constraint(equalTo: topAnchor, constant: 8)
+        topRowCenterYConstraint = centerY
+        topRowTopConstraint = topAnchorConstraint
+
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            expandButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            expandButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+            expandButton.widthAnchor.constraint(equalToConstant: 16),
+            expandButton.heightAnchor.constraint(equalToConstant: 16),
+
+            defaultLeading,
+            centerY,
             iconView.widthAnchor.constraint(equalToConstant: 14),
             iconView.heightAnchor.constraint(equalToConstant: 14),
 
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            titleLabel.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
 
             subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusDot.leadingAnchor, constant: -6),
-            subtitleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeLabel.leadingAnchor, constant: -6),
+            subtitleLabel.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
+
+            statusBadgeLabel.trailingAnchor.constraint(equalTo: statusDot.leadingAnchor, constant: -5),
+            statusBadgeLabel.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
 
             statusDot.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
-            statusDot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusDot.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
             statusDot.widthAnchor.constraint(equalToConstant: 6),
             statusDot.heightAnchor.constraint(equalToConstant: 6),
 
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 18),
             closeButton.heightAnchor.constraint(equalToConstant: 18),
+
+            taskLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            taskLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
+            taskLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 4),
         ])
     }
 
@@ -1510,24 +1668,161 @@ private final class TerminalWorkRowCellView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(item: TerminalWorkItem, onClose: @escaping () -> Void) {
+    func configure(
+        item: TerminalWorkItem,
+        showAgentStatus: Bool = false,
+        isExpanded: Bool = false,
+        onToggleExpand: (() -> Void)? = nil,
+        onClose: @escaping () -> Void
+    ) {
+        self.onToggleExpand = onToggleExpand
         self.onClose = onClose
-        switch item.session.activity {
-        case .running:
-            statusDot.layer?.backgroundColor = PhasmColors.runningGreen.resolvedCGColor(in: self)
-        case .bell:
-            statusDot.layer?.backgroundColor = PhasmColors.bellAmber.resolvedCGColor(in: self)
-        case .idle:
-            statusDot.layer?.backgroundColor = PhasmColors.textTertiary.resolvedCGColor(in: self)
-        }
 
         titleLabel.stringValue = item.session.title
         let folder = item.session.workingDirectory.lastPathComponent
         subtitleLabel.stringValue = "\(item.workspaceName)/\(folder)"
+
+        let agentState = item.session.agentState
+        let useAgentChrome = showAgentStatus && agentState.isActiveOrAnnotated
+
+        if useAgentChrome {
+            let hasSubagents = !agentState.subagents.isEmpty
+            expandButton.isHidden = !hasSubagents
+            iconLeadingDefaultConstraint?.isActive = !hasSubagents
+            iconLeadingWithExpandConstraint?.isActive = hasSubagents
+            if hasSubagents {
+                let iconName = isExpanded ? "chevron-down" : "chevron-right"
+                let fallback = isExpanded ? "chevron.down" : "chevron.right"
+                expandButton.image = PhasmIcons.lucide(iconName, size: 10, fallbackSymbol: fallback)
+            }
+
+            let (dotColor, badgeText) = agentStatusAppearance(agentState.status)
+            statusDot.layer?.backgroundColor = dotColor.resolvedCGColor(in: self)
+            if let badgeText {
+                statusBadgeLabel.stringValue = badgeText
+                statusBadgeLabel.textColor = dotColor
+                statusBadgeLabel.isHidden = false
+            } else {
+                statusBadgeLabel.stringValue = ""
+                statusBadgeLabel.isHidden = true
+            }
+
+            if let subtitle = agentState.displaySubtitle {
+                taskLabel.stringValue = subtitle
+                taskLabel.textColor = (agentState.status == .needsInput || agentState.status == .error)
+                    ? dotColor
+                    : PhasmColors.textSecondary
+                taskLabel.isHidden = false
+                topRowCenterYConstraint?.isActive = false
+                topRowTopConstraint?.isActive = true
+            } else {
+                taskLabel.stringValue = ""
+                taskLabel.isHidden = true
+                topRowTopConstraint?.isActive = false
+                topRowCenterYConstraint?.isActive = true
+            }
+        } else {
+            expandButton.isHidden = true
+            iconLeadingWithExpandConstraint?.isActive = false
+            iconLeadingDefaultConstraint?.isActive = true
+            statusBadgeLabel.stringValue = ""
+            statusBadgeLabel.isHidden = true
+            taskLabel.stringValue = ""
+            taskLabel.isHidden = true
+            topRowTopConstraint?.isActive = false
+            topRowCenterYConstraint?.isActive = true
+
+            switch item.session.activity {
+            case .running:
+                statusDot.layer?.backgroundColor = PhasmColors.runningGreen.resolvedCGColor(in: self)
+            case .bell:
+                statusDot.layer?.backgroundColor = PhasmColors.bellAmber.resolvedCGColor(in: self)
+            case .idle:
+                statusDot.layer?.backgroundColor = PhasmColors.textTertiary.resolvedCGColor(in: self)
+            }
+        }
+    }
+
+    private func agentStatusAppearance(_ status: AgentSessionStatus) -> (NSColor, String?) {
+        switch status {
+        case .working:
+            return (PhasmColors.runningGreen, "Working")
+        case .needsInput:
+            return (PhasmColors.bellAmber, "Needs Input")
+        case .done:
+            return (PhasmColors.accentBlue, "Done")
+        case .error:
+            return (PhasmColors.gitDeleted, "Error")
+        case .idle:
+            return (PhasmColors.textTertiary, nil)
+        }
+    }
+
+    @objc private func expandTapped() {
+        onToggleExpand?()
     }
 
     @objc private func closeTapped() {
         onClose?()
+    }
+}
+
+@MainActor
+private final class TerminalSubagentRowCellView: NSView {
+    private let statusDot = NSView()
+    private let nameLabel = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 2.5
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+
+        nameLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        nameLabel.textColor = PhasmColors.textSecondary
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.usesSingleLineMode = true
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        addSubview(statusDot)
+        addSubview(nameLabel)
+
+        NSLayoutConstraint.activate([
+            statusDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 34),
+            statusDot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 5),
+            statusDot.heightAnchor.constraint(equalToConstant: 5),
+
+            nameLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 6),
+            nameLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(subagent: AgentSubagentState) {
+        nameLabel.stringValue = subagent.name
+        switch subagent.status {
+        case .working:
+            statusDot.layer?.backgroundColor = PhasmColors.runningGreen.resolvedCGColor(in: self)
+            nameLabel.textColor = PhasmColors.textPrimary
+        case .needsInput:
+            statusDot.layer?.backgroundColor = PhasmColors.bellAmber.resolvedCGColor(in: self)
+            nameLabel.textColor = PhasmColors.bellAmber
+        case .error:
+            statusDot.layer?.backgroundColor = PhasmColors.gitDeleted.resolvedCGColor(in: self)
+            nameLabel.textColor = PhasmColors.gitDeleted
+        case .done, .idle:
+            statusDot.layer?.backgroundColor = PhasmColors.textTertiary.resolvedCGColor(in: self)
+            nameLabel.textColor = PhasmColors.textSecondary
+        }
     }
 }
 
