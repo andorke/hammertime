@@ -22,6 +22,7 @@ final class DiffContentView: NSView {
     var onDeleteReviewComment: ((UUID) -> Void)?
     var onClearReviewComments: (() -> Void)?
     var onSendReviewToTerminal: ((UUID?) -> Void)?
+    var onSendReferenceToTerminal: ((String, UUID) -> Void)?
 
     private let headerBar = NSView()
     private let headerSeparator = PhasmHairlineView(orientation: .horizontal)
@@ -395,17 +396,28 @@ final class DiffContentView: NSView {
         for (index, hunk) in hunks.enumerated() {
             let card = DiffHunkCardView(
                 hunk: hunk,
+                fileURL: fileURL,
+                workspaceRootURL: currentWorkspaceRootURL,
                 staged: currentStaged,
                 isUntracked: currentIsUntracked,
                 viewMode: viewMode,
                 isSelected: index == selectedHunkIndex,
                 comments: commentsByHunk[index],
+                availableTerminalsProvider: { [weak self] in
+                    self?.availableTerminals ?? []
+                },
                 onSelect: { [weak self] in
                     self?.selectHunk(at: index)
                 },
                 onStage: { [weak self] in self?.onStageHunk?(diff, index) },
                 onUnstage: { [weak self] in self?.onUnstageHunk?(diff, index) },
                 onRevert: { [weak self] in self?.onRevertHunk?(diff, index) },
+                onSendReferenceToTerminal: { [weak self] reference, targetTabID in
+                    self?.onSendReferenceToTerminal?(reference, targetTabID)
+                },
+                onOpenFileAtLine: { [weak self] url, line in
+                    self?.onOpenFileAtLine?(url, line)
+                },
                 onCreateComment: { [weak self] startLine, endLine, side, snippet, body in
                     let comment = InlineReviewComment(
                         fileURL: fileURL,
@@ -656,6 +668,10 @@ private final class FlippedDocumentView: NSView {
 @MainActor
 private final class DiffHunkCardView: NSView {
     private let hunk: GitDiffHunk
+    private let fileURL: URL
+    private let workspaceRootURL: URL?
+    private let staged: Bool
+    private let isUntracked: Bool
     private let viewMode: DiffViewMode
     private let sideBySideRows: [GitSideBySideRow]
     private let headerBar = NSView()
@@ -664,12 +680,16 @@ private final class DiffHunkCardView: NSView {
     private var unifiedCodeView: DiffCodeTextView?
     private var leftCodeView: DiffCodeTextView?
     private var rightCodeView: DiffCodeTextView?
+    private weak var contextMenuCodeView: DiffCodeTextView?
     private var activeComposer: DiffCommentComposerView?
 
+    private let availableTerminalsProvider: () -> [DiffTerminalTarget]
     private let onSelect: () -> Void
     private let onStage: () -> Void
     private let onUnstage: () -> Void
     private let onRevert: () -> Void
+    private let onSendReferenceToTerminal: (String, UUID) -> Void
+    private let onOpenFileAtLine: (URL, Int) -> Void
     private let onCreateComment: (Int, Int, InlineReviewSide, String?, String) -> Void
     private let onUpdateComment: (UUID, String) -> Void
     private let onDeleteComment: (UUID) -> Void
@@ -677,27 +697,39 @@ private final class DiffHunkCardView: NSView {
 
     init(
         hunk: GitDiffHunk,
+        fileURL: URL,
+        workspaceRootURL: URL?,
         staged: Bool,
         isUntracked: Bool,
         viewMode: DiffViewMode,
         isSelected: Bool,
         comments: [InlineReviewComment],
+        availableTerminalsProvider: @escaping () -> [DiffTerminalTarget],
         onSelect: @escaping () -> Void,
         onStage: @escaping () -> Void,
         onUnstage: @escaping () -> Void,
         onRevert: @escaping () -> Void,
+        onSendReferenceToTerminal: @escaping (String, UUID) -> Void,
+        onOpenFileAtLine: @escaping (URL, Int) -> Void,
         onCreateComment: @escaping (Int, Int, InlineReviewSide, String?, String) -> Void,
         onUpdateComment: @escaping (UUID, String) -> Void,
         onDeleteComment: @escaping (UUID) -> Void
     ) {
         self.hunk = hunk
+        self.fileURL = fileURL
+        self.workspaceRootURL = workspaceRootURL
+        self.staged = staged
+        self.isUntracked = isUntracked
         self.viewMode = viewMode
         self.sideBySideRows = viewMode == .sideBySide ? hunk.sideBySideRows() : []
         self.isSelected = isSelected
+        self.availableTerminalsProvider = availableTerminalsProvider
         self.onSelect = onSelect
         self.onStage = onStage
         self.onUnstage = onUnstage
         self.onRevert = onRevert
+        self.onSendReferenceToTerminal = onSendReferenceToTerminal
+        self.onOpenFileAtLine = onOpenFileAtLine
         self.onCreateComment = onCreateComment
         self.onUpdateComment = onUpdateComment
         self.onDeleteComment = onDeleteComment
@@ -880,9 +912,7 @@ private final class DiffHunkCardView: NSView {
             let codeView = Self.makeCodeTextView(wrapLines: true)
             let content = Self.attributedUnifiedLines(for: hunk.lines)
             codeView.setDiffContent(text: content.text, rowBackgrounds: content.backgrounds)
-            codeView.onRequestComment = { [weak self] in
-                self?.openInlineComposer()
-            }
+            configureContextMenu(for: codeView)
             unifiedCodeView = codeView
             return codeView
         case .sideBySide:
@@ -897,9 +927,7 @@ private final class DiffHunkCardView: NSView {
         let leftCodeView = Self.makeCodeTextView(wrapLines: false)
         let leftContent = Self.attributedSideColumn(rows: rows, isLeft: true)
         leftCodeView.setDiffContent(text: leftContent.text, rowBackgrounds: leftContent.backgrounds)
-        leftCodeView.onRequestComment = { [weak self] in
-            self?.openInlineComposer(preferredCodeView: leftCodeView)
-        }
+        configureContextMenu(for: leftCodeView)
         self.leftCodeView = leftCodeView
 
         let divider = PhasmHairlineView(orientation: .vertical)
@@ -907,9 +935,7 @@ private final class DiffHunkCardView: NSView {
         let rightCodeView = Self.makeCodeTextView(wrapLines: false)
         let rightContent = Self.attributedSideColumn(rows: rows, isLeft: false)
         rightCodeView.setDiffContent(text: rightContent.text, rowBackgrounds: rightContent.backgrounds)
-        rightCodeView.onRequestComment = { [weak self] in
-            self?.openInlineComposer(preferredCodeView: rightCodeView)
-        }
+        configureContextMenu(for: rightCodeView)
         self.rightCodeView = rightCodeView
 
         container.addSubview(leftCodeView)
@@ -1201,6 +1227,156 @@ private final class DiffHunkCardView: NSView {
         return (result, backgrounds)
     }
 
+    private func configureContextMenu(for codeView: DiffCodeTextView) {
+        codeView.onWillShowContextMenu = { [weak self] in
+            self?.onSelect()
+        }
+        codeView.onBuildContextMenu = { [weak self] view in
+            self?.buildContextMenu(for: view) ?? NSMenu()
+        }
+    }
+
+    private func buildContextMenu(for codeView: DiffCodeTextView) -> NSMenu {
+        contextMenuCodeView = codeView
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let sendItem = NSMenuItem(title: "Send to Terminal", action: nil, keyEquivalent: "")
+        let sendSubmenu = NSMenu(title: "Send to Terminal")
+        sendSubmenu.autoenablesItems = false
+        let terminals = availableTerminalsProvider()
+        if terminals.isEmpty {
+            let emptyItem = NSMenuItem(title: "No Open Terminals", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            sendSubmenu.addItem(emptyItem)
+        } else {
+            for terminal in terminals {
+                let item = NSMenuItem(
+                    title: terminal.title,
+                    action: #selector(contextSendToTerminal(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = terminal.tabID
+                sendSubmenu.addItem(item)
+            }
+        }
+        sendItem.submenu = sendSubmenu
+        menu.addItem(sendItem)
+
+        let addCommentItem = NSMenuItem(
+            title: "Add Review Comment...",
+            action: #selector(contextAddComment),
+            keyEquivalent: ""
+        )
+        addCommentItem.target = self
+        menu.addItem(addCommentItem)
+
+        menu.addItem(.separator())
+
+        let copyItem = NSMenuItem(
+            title: "Copy",
+            action: #selector(NSText.copy(_:)),
+            keyEquivalent: ""
+        )
+        copyItem.target = codeView
+        copyItem.isEnabled = codeView.selectedRange().length > 0
+        menu.addItem(copyItem)
+
+        let copyRefItem = NSMenuItem(
+            title: "Copy Reference",
+            action: #selector(contextCopyReference),
+            keyEquivalent: ""
+        )
+        copyRefItem.target = self
+        menu.addItem(copyRefItem)
+
+        menu.addItem(.separator())
+
+        let openFileItem = NSMenuItem(
+            title: "Open File at Line",
+            action: #selector(contextOpenFileAtLine),
+            keyEquivalent: ""
+        )
+        openFileItem.target = self
+        menu.addItem(openFileItem)
+
+        if !isUntracked {
+            menu.addItem(.separator())
+            if staged {
+                let unstageItem = NSMenuItem(
+                    title: "Unstage Hunk",
+                    action: #selector(unstageTapped),
+                    keyEquivalent: ""
+                )
+                unstageItem.target = self
+                menu.addItem(unstageItem)
+            } else {
+                let stageItem = NSMenuItem(
+                    title: "Stage Hunk",
+                    action: #selector(stageTapped),
+                    keyEquivalent: ""
+                )
+                stageItem.target = self
+                menu.addItem(stageItem)
+
+                let revertItem = NSMenuItem(
+                    title: "Revert Hunk",
+                    action: #selector(revertTapped),
+                    keyEquivalent: ""
+                )
+                revertItem.target = self
+                menu.addItem(revertItem)
+            }
+        }
+
+        menu.addItem(.separator())
+
+        let selectAllItem = NSMenuItem(
+            title: "Select All",
+            action: #selector(NSText.selectAll(_:)),
+            keyEquivalent: ""
+        )
+        selectAllItem.target = codeView
+        selectAllItem.isEnabled = !codeView.string.isEmpty
+        menu.addItem(selectAllItem)
+
+        return menu
+    }
+
+    private func formattedReference(for codeView: DiffCodeTextView?) -> String {
+        let target = resolveCommentTarget(preferredCodeView: codeView)
+        return InlineReviewFormatter.formatEditorReference(
+            fileURL: fileURL,
+            workspaceRoot: workspaceRootURL,
+            lineRange: target.startLine...target.endLine
+        )
+    }
+
+    @objc private func contextSendToTerminal(_ sender: NSMenuItem) {
+        guard let targetTabID = sender.representedObject as? UUID else { return }
+        let reference = formattedReference(for: contextMenuCodeView)
+        onSendReferenceToTerminal(reference, targetTabID)
+    }
+
+    @objc private func contextAddComment() {
+        openInlineComposer(preferredCodeView: contextMenuCodeView)
+    }
+
+    @objc private func contextCopyReference() {
+        let reference = formattedReference(for: contextMenuCodeView)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(reference, forType: .string)
+    }
+
+    @objc private func contextOpenFileAtLine() {
+        let target = resolveCommentTarget(preferredCodeView: contextMenuCodeView)
+        onOpenFileAtLine(fileURL, target.startLine)
+    }
+
     @objc private func stageTapped() {
         onStage()
     }
@@ -1217,25 +1393,23 @@ private final class DiffHunkCardView: NSView {
 @MainActor
 private final class DiffCodeTextView: NSTextView {
     var rowBackgrounds: [NSColor] = []
-    var onRequestComment: (() -> Void)?
+    var onWillShowContextMenu: (() -> Void)?
+    var onBuildContextMenu: ((DiffCodeTextView) -> NSMenu)?
 
-    override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = super.menu(for: event) ?? NSMenu()
-        let item = NSMenuItem(
-            title: "Add Review Comment...",
-            action: #selector(requestCommentAction),
-            keyEquivalent: ""
-        )
-        item.target = self
-        menu.insertItem(item, at: 0)
-        if menu.items.count > 1 {
-            menu.insertItem(.separator(), at: 1)
+    override func rightMouseDown(with event: NSEvent) {
+        onWillShowContextMenu?()
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
         }
-        return menu
+        if let contextMenu = menu(for: event) {
+            NSMenu.popUpContextMenu(contextMenu, with: event, for: self)
+            return
+        }
+        super.rightMouseDown(with: event)
     }
 
-    @objc private func requestCommentAction() {
-        onRequestComment?()
+    override func menu(for event: NSEvent) -> NSMenu? {
+        onBuildContextMenu?(self)
     }
 
     override var intrinsicContentSize: NSSize {

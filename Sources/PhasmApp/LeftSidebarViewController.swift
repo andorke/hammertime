@@ -1197,7 +1197,8 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
             case .terminal(let item, _):
                 if showAgentStatus,
                    item.session.agentState.isActiveOrAnnotated,
-                   item.session.agentState.displaySubtitle != nil {
+                   let subtitle = item.session.agentState.displaySubtitle,
+                   !subtitle.isEmpty {
                     return 46
                 }
                 return 30
@@ -1943,6 +1944,9 @@ private final class TerminalWorkRowCellView: NSView {
     private var iconLeadingWithExpandConstraint: NSLayoutConstraint?
     private var topRowCenterYConstraint: NSLayoutConstraint?
     private var topRowTopConstraint: NSLayoutConstraint?
+    private var subtitleLeadingConstraint: NSLayoutConstraint?
+    private var subtitleTrailingConstraint: NSLayoutConstraint?
+    private var titleTrailingToBadgeConstraint: NSLayoutConstraint?
 
     private var onToggleExpand: (() -> Void)?
     private var onClose: (() -> Void)?
@@ -1964,6 +1968,7 @@ private final class TerminalWorkRowCellView: NSView {
         titleLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
         titleLabel.textColor = PhasmColors.textPrimary
         titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.usesSingleLineMode = true
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1971,6 +1976,7 @@ private final class TerminalWorkRowCellView: NSView {
         subtitleLabel.font = .systemFont(ofSize: 11, weight: .regular)
         subtitleLabel.textColor = PhasmColors.textSecondary
         subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.usesSingleLineMode = true
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -2016,6 +2022,13 @@ private final class TerminalWorkRowCellView: NSView {
         topRowCenterYConstraint = centerY
         topRowTopConstraint = topAnchorConstraint
 
+        let subLeading = subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6)
+        let subTrailing = subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeLabel.leadingAnchor, constant: -6)
+        let titleTrailing = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeLabel.leadingAnchor, constant: -6)
+        subtitleLeadingConstraint = subLeading
+        subtitleTrailingConstraint = subTrailing
+        titleTrailingToBadgeConstraint = titleTrailing
+
         NSLayoutConstraint.activate([
             expandButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             expandButton.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
@@ -2030,8 +2043,8 @@ private final class TerminalWorkRowCellView: NSView {
             titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
             titleLabel.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
 
-            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
-            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusBadgeLabel.leadingAnchor, constant: -6),
+            subLeading,
+            subTrailing,
             subtitleLabel.centerYAnchor.constraint(equalTo: iconView.centerYAnchor),
 
             statusBadgeLabel.trailingAnchor.constraint(equalTo: statusDot.leadingAnchor, constant: -5),
@@ -2068,9 +2081,10 @@ private final class TerminalWorkRowCellView: NSView {
         self.onToggleExpand = onToggleExpand
         self.onClose = onClose
 
-        titleLabel.stringValue = item.session.title
         let folder = item.session.workingDirectory.lastPathComponent
-        subtitleLabel.stringValue = "\(item.workspaceName)/\(folder)"
+        let location = (folder.isEmpty || folder == item.workspaceName)
+            ? item.workspaceName
+            : "\(item.workspaceName)/\(folder)"
 
         let agentState = item.session.agentState
         let useAgentChrome = showAgentStatus && agentState.isActiveOrAnnotated
@@ -2097,19 +2111,28 @@ private final class TerminalWorkRowCellView: NSView {
                 statusBadgeLabel.isHidden = true
             }
 
-            if let subtitle = agentState.displaySubtitle {
-                taskLabel.stringValue = subtitle
-                taskLabel.textColor = (agentState.status == .needsInput || agentState.status == .error)
+            if let subtitle = agentState.displaySubtitle, !subtitle.isEmpty {
+                titleLabel.stringValue = subtitle
+                titleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+                titleLabel.textColor = (agentState.status == .needsInput || agentState.status == .error)
                     ? dotColor
-                    : PhasmColors.textSecondary
+                    : PhasmColors.textPrimary
+                titleLabel.toolTip = subtitle
+
+                subtitleLabel.stringValue = ""
+                subtitleLabel.isHidden = true
+                subtitleLeadingConstraint?.isActive = false
+                subtitleTrailingConstraint?.isActive = false
+                titleTrailingToBadgeConstraint?.isActive = true
+
+                taskLabel.stringValue = "\(item.session.title) · \(location)"
+                taskLabel.textColor = PhasmColors.textSecondary
                 taskLabel.isHidden = false
+
                 topRowCenterYConstraint?.isActive = false
                 topRowTopConstraint?.isActive = true
             } else {
-                taskLabel.stringValue = ""
-                taskLabel.isHidden = true
-                topRowTopConstraint?.isActive = false
-                topRowCenterYConstraint?.isActive = true
+                applyCompactOneLineLayout(title: item.session.title, location: location)
             }
         } else {
             expandButton.isHidden = true
@@ -2117,10 +2140,7 @@ private final class TerminalWorkRowCellView: NSView {
             iconLeadingDefaultConstraint?.isActive = true
             statusBadgeLabel.stringValue = ""
             statusBadgeLabel.isHidden = true
-            taskLabel.stringValue = ""
-            taskLabel.isHidden = true
-            topRowTopConstraint?.isActive = false
-            topRowCenterYConstraint?.isActive = true
+            applyCompactOneLineLayout(title: item.session.title, location: location)
 
             switch item.session.activity {
             case .running:
@@ -2131,6 +2151,25 @@ private final class TerminalWorkRowCellView: NSView {
                 statusDot.layer?.backgroundColor = PhasmColors.textTertiary.resolvedCGColor(in: self)
             }
         }
+    }
+
+    private func applyCompactOneLineLayout(title: String, location: String) {
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
+        titleLabel.textColor = PhasmColors.textPrimary
+        titleLabel.toolTip = nil
+
+        titleTrailingToBadgeConstraint?.isActive = false
+        subtitleLeadingConstraint?.isActive = true
+        subtitleTrailingConstraint?.isActive = true
+        subtitleLabel.stringValue = location
+        subtitleLabel.isHidden = false
+
+        taskLabel.stringValue = ""
+        taskLabel.isHidden = true
+
+        topRowTopConstraint?.isActive = false
+        topRowCenterYConstraint?.isActive = true
     }
 
     private func agentStatusAppearance(_ status: AgentSessionStatus) -> (NSColor, String?) {

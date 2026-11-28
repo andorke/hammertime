@@ -1606,6 +1606,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         _ = pasteTextToTerminal(reference, tabID: targetTerminalTabID, in: workspace.id)
     }
 
+    private func sendReferenceToTerminal(_ reference: String, targetTabID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: targetTabID) != nil })
+            ?? appState.activeWorkspace else {
+            return
+        }
+        _ = pasteTextToTerminal(reference, tabID: targetTabID, in: workspace.id)
+    }
+
     private func sendReviewCommentsToTerminal(targetTabID: UUID?) {
         guard let workspace = appState.activeWorkspace,
               let prompt = InlineReviewFormatter.formatReviewPrompt(comments: workspace.reviewComments) else {
@@ -2316,6 +2324,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         mainAreaController.onSendReviewToTerminal = { [weak self] targetTabID in
             self?.sendReviewCommentsToTerminal(targetTabID: targetTabID)
+        }
+        mainAreaController.onSendReferenceToTerminal = { [weak self] reference, targetTabID in
+            self?.sendReferenceToTerminal(reference, targetTabID: targetTabID)
         }
 
         mainAreaController.onTerminalTitleChanged = { [weak self] tabID, title in

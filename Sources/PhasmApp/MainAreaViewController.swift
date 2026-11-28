@@ -40,6 +40,7 @@ final class MainAreaViewController: NSViewController {
     var onDeleteReviewComment: ((UUID) -> Void)?
     var onClearReviewComments: (() -> Void)?
     var onSendReviewToTerminal: ((UUID?) -> Void)?
+    var onSendReferenceToTerminal: ((String, UUID) -> Void)?
 
     var onTerminalTitleChanged: ((UUID, String) -> Void)?
     var onTerminalDirectoryChanged: ((UUID, URL) -> Void)?
@@ -669,6 +670,9 @@ final class MainAreaViewController: NSViewController {
         }
         diffView.onSendReviewToTerminal = { [weak self] targetTabID in
             self?.onSendReviewToTerminal?(targetTabID)
+        }
+        diffView.onSendReferenceToTerminal = { [weak self] reference, targetTabID in
+            self?.onSendReferenceToTerminal?(reference, targetTabID)
         }
         diffViews[tabID] = diffView
         return diffView
