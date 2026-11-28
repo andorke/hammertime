@@ -60,11 +60,13 @@ public struct MainTabGroup: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var tabs: [MainTabItem]
     public var activeTabID: UUID?
+    public var tabAccessOrder: [UUID]
 
     public init(
         id: UUID = UUID(),
         tabs: [MainTabItem] = [],
-        activeTabID: UUID? = nil
+        activeTabID: UUID? = nil,
+        tabAccessOrder: [UUID]? = nil
     ) {
         self.id = id
         self.tabs = tabs
@@ -73,11 +75,68 @@ public struct MainTabGroup: Identifiable, Sendable, Equatable {
         } else {
             self.activeTabID = tabs.first?.id
         }
+
+        let validIDs = Set(tabs.map(\.id))
+        var order: [UUID] = []
+        if let tabAccessOrder {
+            var seen: Set<UUID> = []
+            for tabID in tabAccessOrder where validIDs.contains(tabID) && seen.insert(tabID).inserted {
+                order.append(tabID)
+            }
+            for tab in tabs where seen.insert(tab.id).inserted {
+                order.append(tab.id)
+            }
+        } else {
+            order = tabs.map(\.id)
+            if let resolvedActive = self.activeTabID,
+               let idx = order.firstIndex(of: resolvedActive) {
+                order.remove(at: idx)
+                order.append(resolvedActive)
+            }
+        }
+        self.tabAccessOrder = order
     }
 
     public var activeTab: MainTabItem? {
         guard let activeTabID else { return nil }
         return tabs.first { $0.id == activeTabID }
+    }
+
+    public mutating func touchTab(_ tabID: UUID) {
+        guard tabs.contains(where: { $0.id == tabID }) else { return }
+        tabAccessOrder.removeAll { $0 == tabID }
+        tabAccessOrder.append(tabID)
+    }
+
+    public mutating func removeAccessRecord(for tabID: UUID) {
+        tabAccessOrder.removeAll { $0 == tabID }
+    }
+
+    public mutating func enforceTabLimit(_ tabLimit: Int) {
+        guard tabLimit > 0, tabs.count > tabLimit else { return }
+
+        while tabs.count > tabLimit {
+            let candidateID = tabAccessOrder.first(where: { id in
+                guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+                return isAutoEvictable(tab)
+            }) ?? tabs.first(where: { isAutoEvictable($0) })?.id
+
+            guard let evictID = candidateID else { break }
+            tabs.removeAll { $0.id == evictID }
+            tabAccessOrder.removeAll { $0 == evictID }
+        }
+    }
+
+    private func isAutoEvictable(_ tab: MainTabItem) -> Bool {
+        guard tab.id != activeTabID, !tab.isDirty, !tab.isPinned else {
+            return false
+        }
+        switch tab.kind {
+        case .file, .diff:
+            return true
+        case .terminal, .projectTree:
+            return false
+        }
     }
 }
 
@@ -113,7 +172,7 @@ public indirect enum MainPaneNode: Sendable, Equatable {
     }
 
     @discardableResult
-    public mutating func openTab(_ tab: MainTabItem, in groupID: UUID) -> Bool {
+    public mutating func openTab(_ tab: MainTabItem, in groupID: UUID, tabLimit: Int = 0) -> Bool {
         switch self {
         case .tabs(var group):
             guard group.id == groupID else { return false }
@@ -123,14 +182,16 @@ public indirect enum MainPaneNode: Sendable, Equatable {
                 group.tabs.append(tab)
             }
             group.activeTabID = tab.id
+            group.touchTab(tab.id)
+            group.enforceTabLimit(tabLimit)
             self = .tabs(group)
             return true
         case .split(let axis, let ratio, var first, var second):
-            if first.openTab(tab, in: groupID) {
+            if first.openTab(tab, in: groupID, tabLimit: tabLimit) {
                 self = .split(axis: axis, ratio: ratio, first: first, second: second)
                 return true
             }
-            if second.openTab(tab, in: groupID) {
+            if second.openTab(tab, in: groupID, tabLimit: tabLimit) {
                 self = .split(axis: axis, ratio: ratio, first: first, second: second)
                 return true
             }
@@ -147,6 +208,7 @@ public indirect enum MainPaneNode: Sendable, Equatable {
                 return false
             }
             group.activeTabID = tabID
+            group.touchTab(tabID)
             self = .tabs(group)
             return true
         case .split(let axis, let ratio, var first, var second):
@@ -155,6 +217,96 @@ public indirect enum MainPaneNode: Sendable, Equatable {
                 return true
             }
             if second.selectTab(id: tabID, in: groupID) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public mutating func moveTab(
+        id tabID: UUID,
+        from sourceGroupID: UUID,
+        to targetGroupID: UUID,
+        at targetIndex: Int?,
+        tabLimit: Int = 0
+    ) -> Bool {
+        if sourceGroupID == targetGroupID {
+            return reorderTab(id: tabID, in: sourceGroupID, to: targetIndex)
+        }
+
+        guard let sourceGroup = group(for: sourceGroupID),
+              let tab = sourceGroup.tabs.first(where: { $0.id == tabID }),
+              group(for: targetGroupID) != nil else {
+            return false
+        }
+
+        let original = self
+        let removed = removingTab(id: tabID, in: sourceGroupID)
+        guard removed.didClose, var nextNode = removed.node else {
+            return false
+        }
+        guard nextNode.insertTab(tab, in: targetGroupID, at: targetIndex, tabLimit: tabLimit) else {
+            self = original
+            return false
+        }
+        self = nextNode
+        return true
+    }
+
+    private mutating func reorderTab(id tabID: UUID, in groupID: UUID, to targetIndex: Int?) -> Bool {
+        switch self {
+        case .tabs(var group):
+            guard group.id == groupID,
+                  let oldIndex = group.tabs.firstIndex(where: { $0.id == tabID }) else {
+                return false
+            }
+            let clampedRawTarget = targetIndex.map { min(max($0, 0), group.tabs.count) } ?? group.tabs.count
+            let tab = group.tabs.remove(at: oldIndex)
+            let adjustedTarget = clampedRawTarget > oldIndex ? clampedRawTarget - 1 : clampedRawTarget
+            let finalIndex = min(max(adjustedTarget, 0), group.tabs.count)
+            group.tabs.insert(tab, at: finalIndex)
+            group.activeTabID = tab.id
+            group.touchTab(tab.id)
+            self = .tabs(group)
+            return true
+        case .split(let axis, let ratio, var first, var second):
+            if first.reorderTab(id: tabID, in: groupID, to: targetIndex) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            if second.reorderTab(id: tabID, in: groupID, to: targetIndex) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            return false
+        }
+    }
+
+    private mutating func insertTab(
+        _ tab: MainTabItem,
+        in groupID: UUID,
+        at targetIndex: Int?,
+        tabLimit: Int
+    ) -> Bool {
+        switch self {
+        case .tabs(var group):
+            guard group.id == groupID else { return false }
+            group.tabs.removeAll { $0.id == tab.id }
+            let insertIdx = targetIndex.map { min(max($0, 0), group.tabs.count) } ?? group.tabs.count
+            group.tabs.insert(tab, at: insertIdx)
+            group.activeTabID = tab.id
+            group.touchTab(tab.id)
+            group.enforceTabLimit(tabLimit)
+            self = .tabs(group)
+            return true
+        case .split(let axis, let ratio, var first, var second):
+            if first.insertTab(tab, in: groupID, at: targetIndex, tabLimit: tabLimit) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            if second.insertTab(tab, in: groupID, at: targetIndex, tabLimit: tabLimit) {
                 self = .split(axis: axis, ratio: ratio, first: first, second: second)
                 return true
             }
@@ -240,12 +392,15 @@ public indirect enum MainPaneNode: Sendable, Equatable {
                 return (false, self)
             }
             group.tabs.remove(at: index)
+            group.removeAccessRecord(for: tabID)
             if group.tabs.isEmpty {
                 return (true, nil)
             }
             if group.activeTabID == tabID {
                 let nextIndex = min(index, group.tabs.count - 1)
-                group.activeTabID = group.tabs[nextIndex].id
+                let nextID = group.tabs[nextIndex].id
+                group.activeTabID = nextID
+                group.touchTab(nextID)
             }
             return (true, .tabs(group))
         case .split(let axis, let ratio, let first, let second):
@@ -282,6 +437,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
     public var agentTracker: AgentChangeTracker
     public var reviewComments: [InlineReviewComment]
     public var lastFocusedTerminalTabID: UUID?
+    public var tabLimit: Int
 
     public init(
         id: UUID = UUID(),
@@ -292,7 +448,8 @@ public struct WorkspaceContext: Identifiable, Sendable {
         recentFileURLs: [URL] = [],
         agentTracker: AgentChangeTracker = AgentChangeTracker(),
         reviewComments: [InlineReviewComment] = [],
-        lastFocusedTerminalTabID: UUID? = nil
+        lastFocusedTerminalTabID: UUID? = nil,
+        tabLimit: Int = 10
     ) {
         let normalizedRoot = rootURL.standardizedFileURL
         self.id = id
@@ -320,6 +477,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
         self.agentTracker = agentTracker
         self.reviewComments = reviewComments
         self.lastFocusedTerminalTabID = lastFocusedTerminalTabID
+        self.tabLimit = max(0, tabLimit)
     }
 
     @discardableResult
@@ -354,7 +512,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
             fileURL: normalized,
             kind: .file(line: line, column: column)
         )
-        mainPaneRoot.openTab(tab, in: targetGroupID)
+        mainPaneRoot.openTab(tab, in: targetGroupID, tabLimit: tabLimit)
         return tab
     }
 
@@ -380,7 +538,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
             fileURL: normalized,
             kind: .diff(staged: staged)
         )
-        mainPaneRoot.openTab(tab, in: targetGroupID)
+        mainPaneRoot.openTab(tab, in: targetGroupID, tabLimit: tabLimit)
         return tab
     }
 
@@ -405,7 +563,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
             fileURL: rootURL,
             kind: .projectTree
         )
-        mainPaneRoot.openTab(tab, in: targetGroupID)
+        mainPaneRoot.openTab(tab, in: targetGroupID, tabLimit: tabLimit)
         return tab
     }
 
@@ -434,7 +592,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
             fileURL: session.workingDirectory,
             kind: .terminal(session)
         )
-        mainPaneRoot.openTab(tab, in: targetGroupID)
+        mainPaneRoot.openTab(tab, in: targetGroupID, tabLimit: tabLimit)
         lastFocusedTerminalTabID = tab.id
         return tab
     }
@@ -535,10 +693,37 @@ public struct WorkspaceContext: Identifiable, Sendable {
     public mutating func openTab(_ tab: MainTabItem, inGroup groupID: UUID? = nil) {
         let targetGroupID = resolvedGroupID(groupID)
         activeGroupID = targetGroupID
-        mainPaneRoot.openTab(tab, in: targetGroupID)
+        mainPaneRoot.openTab(tab, in: targetGroupID, tabLimit: tabLimit)
         if case .terminal = tab.kind {
             lastFocusedTerminalTabID = tab.id
         }
+    }
+
+    @discardableResult
+    public mutating func moveTab(
+        id tabID: UUID,
+        from sourceGroupID: UUID,
+        to targetGroupID: UUID,
+        at targetIndex: Int?
+    ) -> Bool {
+        let moved = mainPaneRoot.moveTab(
+            id: tabID,
+            from: sourceGroupID,
+            to: targetGroupID,
+            at: targetIndex,
+            tabLimit: tabLimit
+        )
+        if moved {
+            if mainPaneRoot.group(for: targetGroupID) != nil {
+                activeGroupID = targetGroupID
+            } else if mainPaneRoot.group(for: activeGroupID) == nil {
+                activeGroupID = mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
+            }
+            if let tab = mainPaneRoot.tab(withID: tabID), case .terminal = tab.kind {
+                lastFocusedTerminalTabID = tabID
+            }
+        }
+        return moved
     }
 
     @discardableResult

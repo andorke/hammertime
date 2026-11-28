@@ -130,6 +130,7 @@ public struct PhasmConfig: Sendable, Equatable {
     public var editorFontName: String
     public var editorFontSize: Double
     public var tabWidth: Int
+    public var tabLimit: Int
     public var leftSidebarWidth: Double
     public var rightTerminalWidth: Double
     public var ignoredDirectories: [String]
@@ -147,6 +148,7 @@ public struct PhasmConfig: Sendable, Equatable {
         editorFontName: String = "SFMono-Regular",
         editorFontSize: Double = 13,
         tabWidth: Int = 4,
+        tabLimit: Int = 10,
         leftSidebarWidth: Double = 250,
         rightTerminalWidth: Double = 420,
         ignoredDirectories: [String] = [".DS_Store", ".build", ".git", ".swiftpm", "node_modules"],
@@ -163,6 +165,7 @@ public struct PhasmConfig: Sendable, Equatable {
         self.editorFontName = editorFontName
         self.editorFontSize = editorFontSize
         self.tabWidth = tabWidth
+        self.tabLimit = max(0, min(tabLimit, 100))
         self.leftSidebarWidth = leftSidebarWidth
         self.rightTerminalWidth = rightTerminalWidth
         self.ignoredDirectories = ignoredDirectories
@@ -682,6 +685,10 @@ public enum PhasmConfigLoader {
         case "tabwidth":
             if let num = parseInt(rawValue), num >= 1, num <= 16 {
                 config.tabWidth = num
+            }
+        case "tablimit":
+            if let num = parseInt(rawValue) {
+                config.tabLimit = max(0, min(num, 100))
             }
         case "leftsidebarwidth":
             if let num = parseDouble(rawValue), num >= 120, num <= 1000 {

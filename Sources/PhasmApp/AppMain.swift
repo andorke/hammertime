@@ -699,8 +699,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.currentProject = restoredProject
         self.appState = restoredState
         self.sectionHeightRatios = restoredRatios
-        for workspace in restoredState.workspaces {
-            self.configs[workspace.id] = PhasmConfigLoader.load(projectRoot: workspace.rootURL)
+        for index in self.appState.workspaces.indices {
+            let workspace = self.appState.workspaces[index]
+            let wsConfig = PhasmConfigLoader.load(projectRoot: workspace.rootURL)
+            self.configs[workspace.id] = wsConfig
+            self.appState.workspaces[index].tabLimit = wsConfig.tabLimit
         }
 
         let window = NSWindow(
@@ -1614,6 +1617,38 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         _ = pasteTextToTerminal(reference, tabID: targetTabID, in: workspace.id)
     }
 
+    private func sendFileURLsToTerminal(_ urls: [URL], fromTabID tabID: UUID? = nil, targetTerminalTabID: UUID) {
+        let workspace = tabID.flatMap { id in
+            appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: id) != nil })
+        } ?? appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: targetTerminalTabID) != nil })
+          ?? appState.activeWorkspace
+        guard let workspace,
+              let reference = InlineReviewFormatter.formatFileReferences(
+                  fileURLs: urls,
+                  workspaceRoot: workspace.rootURL
+              ) else {
+            return
+        }
+        _ = pasteTextToTerminal(reference, tabID: targetTerminalTabID, in: workspace.id)
+    }
+
+    private func revealFileInProjectTree(_ fileURL: URL, fromEditorTabID editorTabID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: editorTabID) != nil })
+            ?? appState.activeWorkspace else {
+            return
+        }
+        var treeTabID: UUID?
+        appState.selectWorkspace(id: workspace.id)
+        appState.updateWorkspace(id: workspace.id) { context in
+            let treeTab = context.openProjectTree()
+            treeTabID = treeTab.id
+        }
+        syncUI()
+        if let treeTabID {
+            mainAreaController.revealFile(at: fileURL, inProjectTreeTab: treeTabID)
+        }
+    }
+
     private func sendReviewCommentsToTerminal(targetTabID: UUID?) {
         guard let workspace = appState.activeWorkspace,
               let prompt = InlineReviewFormatter.formatReviewPrompt(comments: workspace.reviewComments) else {
@@ -1690,6 +1725,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let context = appState.addOrSelectWorkspace(rootURL: normalized)
         let wsConfig = PhasmConfigLoader.load(projectRoot: context.rootURL)
         configs[context.id] = wsConfig
+        appState.updateWorkspace(id: context.id) { ws in
+            ws.tabLimit = wsConfig.tabLimit
+        }
 
         if context.id == appState.activeWorkspaceID {
             applyTheme(wsConfig.theme)
@@ -1863,8 +1901,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         currentProject = project
         appState = restored.appState
         sectionHeightRatios = restored.sectionHeightRatios
-        for workspace in appState.workspaces {
-            configs[workspace.id] = PhasmConfigLoader.load(projectRoot: workspace.rootURL)
+        for index in appState.workspaces.indices {
+            let workspace = appState.workspaces[index]
+            let wsConfig = PhasmConfigLoader.load(projectRoot: workspace.rootURL)
+            configs[workspace.id] = wsConfig
+            appState.workspaces[index].tabLimit = wsConfig.tabLimit
         }
 
         try? projectStore.setLastProjectID(project.id)
@@ -2110,6 +2151,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             self?.syncUI()
         }
+        leftController.openTerminalTargetsProvider = { [weak self] in
+            guard let workspace = self?.appState.activeWorkspace else { return [] }
+            return workspace.terminalTabs().map { (tabID: $0.id, title: $0.title) }
+        }
+        leftController.onSendFileToTerminal = { [weak self] fileURL, targetTerminalTabID in
+            self?.sendFileURLsToTerminal([fileURL], targetTerminalTabID: targetTerminalTabID)
+        }
         leftController.onStagePath = { [weak self] path in
             self?.runGitMutation(failureTitle: "Stage Failed") { repoURL, service in
                 try await service.stage(in: repoURL, path: path)
@@ -2192,6 +2240,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainAreaController.onCloseTab = { [weak self] groupID, tabID in
             self?.closeTab(groupID: groupID, tabID: tabID)
         }
+        mainAreaController.onMoveTab = { [weak self] tabID, sourceGroupID, targetGroupID, targetIndex in
+            guard let self else { return }
+            self.appState.updateActiveWorkspace { context in
+                _ = context.moveTab(id: tabID, from: sourceGroupID, to: targetGroupID, at: targetIndex)
+            }
+            self.syncUI()
+        }
         mainAreaController.onSplitGroup = { [weak self] groupID, axis in
             self?.appState.updateActiveWorkspace { context in
                 _ = context.splitGroup(id: groupID, axis: axis)
@@ -2261,6 +2316,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         mainAreaController.onSendEditorSelectionToTerminal = { [weak self] editorTabID, targetTerminalTabID in
             self?.sendEditorSelectionToTerminal(editorTabID: editorTabID, targetTerminalTabID: targetTerminalTabID)
+        }
+        mainAreaController.onSendFileTreeURLsToTerminal = { [weak self] treeTabID, urls, targetTerminalTabID in
+            self?.sendFileURLsToTerminal(urls, fromTabID: treeTabID, targetTerminalTabID: targetTerminalTabID)
+        }
+        mainAreaController.onRevealFileInProjectTree = { [weak self] editorTabID, fileURL in
+            self?.revealFileInProjectTree(fileURL, fromEditorTabID: editorTabID)
         }
         mainAreaController.editorPluginActionsProvider = { [weak self] editorTabID, fileURL in
             guard let self else { return [] }

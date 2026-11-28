@@ -1203,6 +1203,24 @@ struct PhasmCoreTests {
         )
         #expect(outsideRef == "@/var/other/file.swift:L10 ")
 
+        // File reference formatting
+        #expect(InlineReviewFormatter.formatFileReference(fileURL: fileURL, workspaceRoot: root) == "@Sources/App.swift ")
+        #expect(InlineReviewFormatter.formatFileReference(fileURL: root.appendingPathComponent("Sources"), workspaceRoot: root) == "@Sources ")
+        #expect(InlineReviewFormatter.formatFileReference(fileURL: outsideURL, workspaceRoot: root) == "@/var/other/file.swift ")
+        #expect(InlineReviewFormatter.formatFileReferences(fileURLs: [], workspaceRoot: root) == nil)
+        #expect(
+            InlineReviewFormatter.formatFileReferences(
+                fileURLs: [fileURL],
+                workspaceRoot: root
+            ) == "@Sources/App.swift "
+        )
+        #expect(
+            InlineReviewFormatter.formatFileReferences(
+                fileURLs: [fileURL, root.appendingPathComponent("Sources/Other.swift")],
+                workspaceRoot: root
+            ) == "@Sources/App.swift @Sources/Other.swift "
+        )
+
         // Structured diff review prompt formatting
         #expect(InlineReviewFormatter.formatReviewPrompt(comments: []) == nil)
 
@@ -1779,6 +1797,129 @@ struct PhasmCoreTests {
         let wide = "(" + String(repeating: "x", count: 100) + ")"
         #expect(EditorEditing.findMatchingBracket(in: wide, caretLocation: 1, maxScanDistance: 20) == nil)
         #expect(EditorEditing.findMatchingBracket(in: wide, caretLocation: 1, maxScanDistance: 200) == BracketMatch(openLocation: 0, closeLocation: 101))
+    }
+
+    // MARK: - Tab Limit, LRU Eviction & Tab Move Tests
+
+    @Test("PhasmConfig parses tab_limit with default, zero unlimited, and clamping")
+    func phasmConfigTabLimitParsing() {
+        let defaultConfig = PhasmConfig()
+        #expect(defaultConfig.tabLimit == 10)
+
+        let parsed = PhasmConfigLoader.parse("tab_limit = 15\n")
+        #expect(parsed.tabLimit == 15)
+
+        let unlimited = PhasmConfigLoader.parse("[editor]\ntab_limit = 0\n")
+        #expect(unlimited.tabLimit == 0)
+
+        let negative = PhasmConfigLoader.parse("tab_limit = -5\n")
+        #expect(negative.tabLimit == 0)
+
+        let capped = PhasmConfigLoader.parse("tab_limit = 250\n")
+        #expect(capped.tabLimit == 100)
+    }
+
+    @Test("WorkspaceContext enforces LRU tab limit while protecting active, dirty, terminal, and projectTree tabs")
+    func workspaceContextLRUTabEviction() {
+        let root = URL(fileURLWithPath: "/tmp/lru-test")
+        var context = WorkspaceContext(rootURL: root, tabLimit: 3)
+
+        let fileA = context.openFile(root.appendingPathComponent("A.swift"))
+        let fileB = context.openFile(root.appendingPathComponent("B.swift"))
+        let fileC = context.openFile(root.appendingPathComponent("C.swift"))
+        #expect(context.activeGroup?.tabs.map(\.id) == [fileA.id, fileB.id, fileC.id])
+
+        // Touch fileA so fileB becomes least-recently-used
+        let didSelectA = context.selectTab(id: fileA.id)
+        #expect(didSelectA)
+
+        // Opening fileD exceeds limit 3 -> fileB should be evicted
+        let fileD = context.openFile(root.appendingPathComponent("D.swift"))
+        #expect(context.activeGroup?.tabs.map(\.id) == [fileA.id, fileC.id, fileD.id])
+        #expect(context.activeTab?.id == fileD.id)
+
+        // Opening a diff tab exceeds limit 3 -> fileC (LRU) should be evicted
+        let diffE = context.openDiff(root.appendingPathComponent("E.swift"), staged: false)
+        #expect(context.activeGroup?.tabs.map(\.id) == [fileA.id, fileD.id, diffE.id])
+
+        // Mark fileA dirty; add protected projectTree and terminal tabs
+        context.markTabDirty(id: fileA.id, isDirty: true)
+        let treeTab = context.openProjectTree()
+        // fileD is LRU and clean -> evicted (tabs: fileA(dirty), diffE, treeTab)
+        #expect(context.activeGroup?.tabs.map(\.id) == [fileA.id, diffE.id, treeTab.id])
+
+        let termTab = context.openTerminal(TerminalSession(title: "zsh", workingDirectory: root))
+        // diffE is clean and LRU -> evicted (tabs: fileA(dirty), treeTab, termTab)
+        #expect(context.activeGroup?.tabs.map(\.id) == [fileA.id, treeTab.id, termTab.id])
+
+        // All remaining tabs are protected (dirty, projectTree, terminal) + new active file -> none evicted
+        let fileF = context.openFile(root.appendingPathComponent("F.swift"))
+        #expect(context.activeGroup?.tabs.map(\.id) == [fileA.id, treeTab.id, termTab.id, fileF.id])
+
+        // tabLimit = 0 disables eviction
+        var unlimitedContext = WorkspaceContext(rootURL: root, tabLimit: 0)
+        for i in 1...15 {
+            _ = unlimitedContext.openFile(root.appendingPathComponent("File\(i).swift"))
+        }
+        #expect(unlimitedContext.activeGroup?.tabs.count == 15)
+    }
+
+    @Test("MainPaneNode and WorkspaceContext reorder tabs within a group and move tabs across split groups")
+    func tabReorderingAndCrossGroupMove() {
+        let root = URL(fileURLWithPath: "/tmp/move-test")
+        var context = WorkspaceContext(rootURL: root, tabLimit: 10)
+        let firstGroupID = context.activeGroupID
+
+        let tabA = context.openFile(root.appendingPathComponent("A.swift"))
+        let tabB = context.openFile(root.appendingPathComponent("B.swift"))
+        let tabC = context.openFile(root.appendingPathComponent("C.swift"))
+        let tabD = context.openFile(root.appendingPathComponent("D.swift"))
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.map(\.id) == [tabA.id, tabB.id, tabC.id, tabD.id])
+
+        // Reorder forward within same group: move A (0) before D (index 3 -> ends up at index 2)
+        let movedForward = context.moveTab(id: tabA.id, from: firstGroupID, to: firstGroupID, at: 3)
+        #expect(movedForward)
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.map(\.id) == [tabB.id, tabC.id, tabA.id, tabD.id])
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.activeTabID == tabA.id)
+
+        // Reorder backward within same group: move D (3) to index 0
+        let movedBackward = context.moveTab(id: tabD.id, from: firstGroupID, to: firstGroupID, at: 0)
+        #expect(movedBackward)
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.map(\.id) == [tabD.id, tabB.id, tabC.id, tabA.id])
+
+        // Split into a second group with a terminal tab
+        let termTab = MainTabItem(fileURL: root, kind: .terminal(TerminalSession(title: "zsh", workingDirectory: root)))
+        let secondGroupID = context.splitGroup(id: firstGroupID, axis: .vertical, newTab: termTab)
+        #expect(context.mainPaneRoot.allTabGroups.count == 2)
+
+        // Move tabB from firstGroup into secondGroup at index 0
+        let movedToSecond = context.moveTab(id: tabB.id, from: firstGroupID, to: secondGroupID, at: 0)
+        #expect(movedToSecond)
+        #expect(context.activeGroupID == secondGroupID)
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.map(\.id) == [tabD.id, tabC.id, tabA.id])
+        #expect(context.mainPaneRoot.group(for: secondGroupID)?.tabs.map(\.id) == [tabB.id, termTab.id])
+        #expect(context.mainPaneRoot.group(for: secondGroupID)?.activeTabID == tabB.id)
+
+        // Move terminal tab from secondGroup to firstGroup -> updates lastFocusedTerminalTabID
+        let movedTerm = context.moveTab(id: termTab.id, from: secondGroupID, to: firstGroupID, at: nil)
+        #expect(movedTerm)
+        #expect(context.activeGroupID == firstGroupID)
+        #expect(context.lastFocusedTerminalTabID == termTab.id)
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.map(\.id) == [tabD.id, tabC.id, tabA.id, termTab.id])
+        #expect(context.mainPaneRoot.group(for: secondGroupID)?.tabs.map(\.id) == [tabB.id])
+
+        // Moving last tab (tabB) out of secondGroup collapses secondGroup cleanly
+        let movedLast = context.moveTab(id: tabB.id, from: secondGroupID, to: firstGroupID, at: 1)
+        #expect(movedLast)
+        #expect(context.mainPaneRoot.allTabGroups.count == 1)
+        #expect(context.activeGroupID == firstGroupID)
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.map(\.id) == [tabD.id, tabB.id, tabC.id, tabA.id, termTab.id])
+
+        // Invalid group ID returns false and leaves state untouched
+        let beforeInvalid = context.mainPaneRoot
+        let movedInvalid = context.moveTab(id: tabB.id, from: firstGroupID, to: UUID(), at: 0)
+        #expect(!movedInvalid)
+        #expect(context.mainPaneRoot == beforeInvalid)
     }
 }
 

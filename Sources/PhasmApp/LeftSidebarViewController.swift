@@ -19,6 +19,8 @@ final class LeftSidebarViewController: NSViewController {
 
     var onOpenDiff: ((URL, Bool) -> Void)?
     var onOpenFile: ((URL) -> Void)?
+    var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
+    var onSendFileToTerminal: ((URL, UUID) -> Void)?
     var onStagePath: ((String) -> Void)?
     var onUnstagePath: ((String) -> Void)?
     var onDiscardPath: ((String, Bool) -> Void)?
@@ -1127,6 +1129,11 @@ final class LeftSidebarViewController: NSViewController {
         onOpenFile?(fileURL)
     }
 
+    @objc private func contextSendToTerminalTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? GitSendToTerminalPayload else { return }
+        onSendFileToTerminal?(payload.fileURL, payload.targetTerminalTabID)
+    }
+
     @objc private func contextToggleStageTapped(_ sender: NSMenuItem) {
         guard let payload = sender.representedObject as? GitEntryContextPayload else { return }
         if payload.staged {
@@ -1484,6 +1491,16 @@ private final class GitEntryContextPayload: NSObject {
     }
 }
 
+private final class GitSendToTerminalPayload: NSObject {
+    let fileURL: URL
+    let targetTerminalTabID: UUID
+
+    init(fileURL: URL, targetTerminalTabID: UUID) {
+        self.fileURL = fileURL
+        self.targetTerminalTabID = targetTerminalTabID
+    }
+}
+
 extension LeftSidebarViewController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard menu === gitContextMenu else { return }
@@ -1518,6 +1535,8 @@ extension LeftSidebarViewController: NSMenuDelegate {
             openFileItem.representedObject = fileURL
             openFileItem.isEnabled = FileManager.default.fileExists(atPath: fileURL.path)
             menu.addItem(openFileItem)
+
+            menu.addItem(makeSendToTerminalMenuItem(for: fileURL))
 
             menu.addItem(.separator())
 
@@ -1570,6 +1589,36 @@ extension LeftSidebarViewController: NSMenuDelegate {
             dropItem.representedObject = stash
             menu.addItem(dropItem)
         }
+    }
+
+    private func makeSendToTerminalMenuItem(for fileURL: URL) -> NSMenuItem {
+        let sendItem = NSMenuItem(title: "Send to Terminal", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Send to Terminal")
+        submenu.autoenablesItems = false
+
+        let targets = openTerminalTargetsProvider?() ?? []
+        if targets.isEmpty {
+            let emptyItem = NSMenuItem(title: "No Open Terminals", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            submenu.addItem(emptyItem)
+        } else {
+            for target in targets {
+                let item = NSMenuItem(
+                    title: target.title,
+                    action: #selector(contextSendToTerminalTapped(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = GitSendToTerminalPayload(
+                    fileURL: fileURL,
+                    targetTerminalTabID: target.tabID
+                )
+                submenu.addItem(item)
+            }
+        }
+
+        sendItem.submenu = submenu
+        return sendItem
     }
 }
 

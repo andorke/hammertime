@@ -13,6 +13,7 @@ final class EditorDocumentViewController: NSViewController {
     var onActivate: (() -> Void)?
     var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
     var onSendSelectionToTerminal: ((UUID) -> Void)?
+    var onRevealInProjectTree: ((URL) -> Void)?
     var pluginActionsProvider: ((URL?) -> [PluginAction])?
     var onRunPluginAction: ((PluginAction) -> Void)?
 
@@ -21,6 +22,24 @@ final class EditorDocumentViewController: NSViewController {
     private let pathBar = NSView()
     private let pathLabel = NSTextField(labelWithString: "")
     private let trailingActionsStack = NSStackView()
+    private let copyPathButton = PhasmHoverButton(
+        symbolName: "doc.on.doc",
+        lucideName: "copy",
+        iconSize: 12,
+        pointSize: 11,
+        weight: .regular,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Copy Path"
+    )
+    private let revealInProjectTreeButton = PhasmHoverButton(
+        symbolName: "scope",
+        lucideName: "crosshair",
+        iconSize: 12,
+        pointSize: 11,
+        weight: .regular,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Reveal in Project Files"
+    )
     private let languageButton = EditorLanguageButton()
     private let pathSeparator = PhasmHairlineView(orientation: .horizontal)
 
@@ -165,6 +184,8 @@ final class EditorDocumentViewController: NSViewController {
         if isViewLoaded {
             applyEditorFormatting()
             updatePathBar()
+            copyPathButton.applyAppearance()
+            revealInProjectTreeButton.applyAppearance()
             if !bannerView.isHidden {
                 bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
             }
@@ -361,15 +382,29 @@ final class EditorDocumentViewController: NSViewController {
         pathLabel.translatesAutoresizingMaskIntoConstraints = false
         pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        copyPathButton.target = self
+        copyPathButton.action = #selector(copyPathButtonTapped)
+
+        revealInProjectTreeButton.target = self
+        revealInProjectTreeButton.action = #selector(revealInProjectTreeButtonTapped)
+
         languageButton.target = self
         languageButton.action = #selector(languageButtonTapped)
 
         trailingActionsStack.orientation = .horizontal
         trailingActionsStack.alignment = .centerY
         trailingActionsStack.spacing = PhasmSpacing.xs
+        trailingActionsStack.detachesHiddenViews = true
         trailingActionsStack.translatesAutoresizingMaskIntoConstraints = false
         trailingActionsStack.setContentHuggingPriority(.required, for: .horizontal)
         trailingActionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        for button in [copyPathButton, revealInProjectTreeButton] {
+            trailingActionsStack.addArrangedSubview(button)
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(equalToConstant: 22),
+                button.heightAnchor.constraint(equalToConstant: 22),
+            ])
+        }
         trailingActionsStack.addArrangedSubview(languageButton)
 
         pathBar.addSubview(pathLabel)
@@ -429,6 +464,12 @@ final class EditorDocumentViewController: NSViewController {
             pathLabel.stringValue = ""
             pathLabel.toolTip = nil
         }
+
+        let hasFile = fileURL != nil
+        copyPathButton.isEnabled = hasFile
+        copyPathButton.isHidden = !hasFile
+        revealInProjectTreeButton.isEnabled = hasFile
+        revealInProjectTreeButton.isHidden = !hasFile
 
         languageButton.setTitle(effectiveLanguageInfo().displayName)
     }
@@ -598,6 +639,8 @@ final class EditorDocumentViewController: NSViewController {
         guard isViewLoaded else { return }
         applyEditorFormatting()
         updatePathBar()
+        copyPathButton.applyAppearance()
+        revealInProjectTreeButton.applyAppearance()
         if !bannerView.isHidden {
             bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
         }
@@ -796,6 +839,17 @@ final class EditorDocumentViewController: NSViewController {
         }
         highlightedBracketRanges.removeAll()
         textView.needsLayout = true
+    }
+
+    @objc private func copyPathButtonTapped() {
+        guard let fileURL else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(fileURL.path, forType: .string)
+    }
+
+    @objc private func revealInProjectTreeButtonTapped() {
+        guard let fileURL else { return }
+        onRevealInProjectTree?(fileURL)
     }
 
     @objc private func languageButtonTapped() {

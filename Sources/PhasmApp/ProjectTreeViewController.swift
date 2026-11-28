@@ -8,6 +8,8 @@ final class ProjectTreeViewController: NSViewController {
     var onWillMutatePaths: (([URL]) -> Void)?
     var onDidRenameItem: ((URL, URL) -> Void)?
     var onDidDeleteItems: (([URL]) -> Void)?
+    var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
+    var onSendURLsToTerminal: (([URL], UUID) -> Void)?
     var pluginActionsProvider: ((URL?) -> [PluginAction])?
     var onRunPluginAction: ((PluginAction, URL?) -> Void)?
 
@@ -262,6 +264,48 @@ final class ProjectTreeViewController: NSViewController {
     func refreshTree() {
         guard isViewLoaded else { return }
         reloadProjectTree(preserveExpansion: true)
+    }
+
+    func revealFile(at url: URL) {
+        loadViewIfNeeded()
+        guard let currentRootURL else { return }
+        if rootNodes.isEmpty {
+            reloadProjectTree(preserveExpansion: false)
+        }
+
+        let targetResolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let rootResolved = currentRootURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let prefix = rootResolved.hasSuffix("/") ? rootResolved : rootResolved + "/"
+        guard targetResolved.hasPrefix(prefix) else { return }
+
+        let relPath = String(targetResolved.dropFirst(prefix.count))
+        let components = relPath.split(separator: "/").map(String.init)
+        guard !components.isEmpty else { return }
+
+        var candidates = rootNodes
+        var matchedNode: ProjectOutlineNode?
+
+        for (index, component) in components.enumerated() {
+            let isLast = index == components.count - 1
+            guard let node = candidates.first(where: { $0.node.name == component }) else {
+                return
+            }
+            if isLast {
+                matchedNode = node
+            } else {
+                guard node.node.isDirectory else { return }
+                node.loadChildrenIfNeeded(ignoredNames: ignoredNames)
+                outlineView.expandItem(node)
+                candidates = node.children ?? []
+            }
+        }
+
+        guard let targetNode = matchedNode else { return }
+        let row = outlineView.row(forItem: targetNode)
+        guard row >= 0 else { return }
+        outlineView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        outlineView.scrollRowToVisible(row)
+        view.window?.makeFirstResponder(outlineView)
     }
 
     @objc private func newFileTapped() {
@@ -1012,6 +1056,8 @@ extension ProjectTreeViewController: NSMenuDelegate {
 
             copyPathItem.submenu = copyPathSubmenu
             menu.addItem(copyPathItem)
+
+            menu.addItem(makeSendToTerminalMenuItem())
         }
 
         menu.addItem(.separator())
@@ -1069,6 +1115,40 @@ extension ProjectTreeViewController: NSMenuDelegate {
         let reloadItem = NSMenuItem(title: "Reload from Disk", action: #selector(contextReloadFromDisk), keyEquivalent: "")
         reloadItem.target = self
         menu.addItem(reloadItem)
+    }
+
+    private func makeSendToTerminalMenuItem() -> NSMenuItem {
+        let sendItem = NSMenuItem(title: "Send to Terminal", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "Send to Terminal")
+        submenu.autoenablesItems = false
+
+        let targets = openTerminalTargetsProvider?() ?? []
+        if targets.isEmpty {
+            let emptyItem = NSMenuItem(title: "No Open Terminals", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            submenu.addItem(emptyItem)
+        } else {
+            for target in targets {
+                let item = NSMenuItem(
+                    title: target.title,
+                    action: #selector(contextSendToTerminal(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = target.tabID
+                submenu.addItem(item)
+            }
+        }
+
+        sendItem.submenu = submenu
+        return sendItem
+    }
+
+    @objc private func contextSendToTerminal(_ sender: NSMenuItem) {
+        guard let targetTerminalTabID = sender.representedObject as? UUID else { return }
+        let urls = activeContextNodes.map(\.node.url)
+        guard !urls.isEmpty else { return }
+        onSendURLsToTerminal?(urls, targetTerminalTabID)
     }
 
     @objc private func contextRunPluginAction(_ sender: NSMenuItem) {
