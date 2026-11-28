@@ -1,0 +1,1621 @@
+import AppKit
+import PhasmCore
+
+@MainActor
+final class LeftSidebarViewController: NSViewController {
+    var onFocusSection: ((SidebarSection) -> Void)?
+
+    var onSelectProject: ((UUID) -> Void)?
+    var onNewProject: (() -> Void)?
+    var onRenameProject: (() -> Void)?
+    var onDeleteProject: (() -> Void)?
+    var onOpenWorkspaceFolder: (() -> Void)?
+    var onSectionRatiosChanged: (([SidebarSection: Double]) -> Void)?
+
+    var onSelectWorkspace: ((UUID) -> Void)?
+    var onCloseWorkspace: ((UUID) -> Void)?
+    var onFocusTerminalWork: ((UUID, UUID) -> Void)?
+    var onCloseTerminalWork: ((UUID, UUID) -> Void)?
+
+    var onOpenDiff: ((URL, Bool) -> Void)?
+    var onStagePath: ((String) -> Void)?
+    var onUnstagePath: ((String) -> Void)?
+    var onCommit: ((String) -> Void)?
+    var onSwitchBranch: ((String) -> Void)?
+
+    private let headerBar = PhasmTitlebarDragView()
+    private let projectTitleLabel = SidebarHeaderTitleLabel(labelText: "Phasm")
+    private let openProjectButton = PhasmHoverButton(
+        symbolName: "ellipsis",
+        lucideName: "ellipsis-vertical",
+        iconSize: 14,
+        pointSize: 13,
+        weight: .medium,
+        cornerRadius: PhasmRadius.s,
+        toolTip: "Project Menu"
+    )
+    private let topDivider = PhasmHairlineView(orientation: .horizontal)
+
+    private let sectionsSplitView = PhasmSplitView()
+
+    private let workspacesSectionView = SidebarSectionContainerView(
+        title: "Workspaces",
+        addSymbolName: "folder.badge.plus",
+        addLucideName: "folder-plus",
+        addToolTip: "Open Workspace Folder... (Cmd+O)"
+    )
+    private let workspacesScrollView = NSScrollView()
+    private let workspacesTableView = NSTableView()
+
+    private let terminalsSectionView = SidebarSectionContainerView(title: "Terminal Works")
+    private let terminalsScrollView = NSScrollView()
+    private let terminalsTableView = NSTableView()
+    private let terminalsEmptyLabel = NSTextField(labelWithString: "No terminals running")
+
+    private let gitSectionView = SidebarSectionContainerView(title: "Git")
+    private let branchButton = SidebarBranchButton()
+    private let commitFieldContainer = SidebarInputContainerView()
+    private let commitField = NSTextField()
+    private let commitButton = PhasmPillButton(
+        title: "Commit",
+        fontSize: 11.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.s,
+        horizontalPadding: 10,
+        verticalPadding: 3,
+        toolTip: "Commit Staged Changes (Cmd+K)"
+    )
+    private let gitEmptyLabel = NSTextField(wrappingLabelWithString: "No Git repository")
+    private let gitScrollView = NSScrollView()
+    private let gitTableView = NSTableView()
+
+    private var projects: [PhasmProject] = []
+    private var activeProjectID: UUID?
+    private var activeProjectName: String = "Phasm"
+    private var workspaces: [WorkspaceContext] = []
+    private var activeWorkspaceID: UUID?
+    private var activeWorkspaceRootURL: URL?
+    private var terminalWorks: [TerminalWorkItem] = []
+    private var gitRows: [GitSidebarRow] = []
+    private var availableBranches: [String] = []
+    private var selectedBranchName: String = ""
+    private var isReloadingTables = false
+
+    private let canonicalSectionOrder: [SidebarSection] = [.workspaces, .terminals, .git]
+    private var visibleSections: Set<SidebarSection> = Set(SidebarSection.allCases)
+    private var sectionHeightRatios: [SidebarSection: CGFloat] = [
+        .workspaces: 0.27,
+        .terminals: 0.27,
+        .git: 0.46,
+    ]
+    private var visibleSectionWeights: [SidebarSection: CGFloat] = [
+        .workspaces: 0.27,
+        .terminals: 0.27,
+        .git: 0.46,
+    ]
+    private var didApplyInitialSplitPositions = false
+    private var isApplyingSplitLayout = false
+    private var workspacesMinHeightConstraint: NSLayoutConstraint?
+    private var terminalsMinHeightConstraint: NSLayoutConstraint?
+    private var gitMinHeightConstraint: NSLayoutConstraint?
+
+    override func loadView() {
+        view = PhasmFrostedView(frame: .zero)
+
+        setupHeaderBar()
+        setupWorkspacesSection()
+        setupTerminalsSection()
+        setupGitSection()
+
+        sectionsSplitView.isVertical = false
+        sectionsSplitView.dividerStyle = .thin
+        sectionsSplitView.delegate = self
+        sectionsSplitView.translatesAutoresizingMaskIntoConstraints = false
+        sectionsSplitView.addArrangedSubview(workspacesSectionView)
+        sectionsSplitView.addArrangedSubview(terminalsSectionView)
+        sectionsSplitView.addArrangedSubview(gitSectionView)
+
+        view.addSubview(headerBar)
+        view.addSubview(topDivider)
+        view.addSubview(sectionsSplitView)
+
+        let wsMin = workspacesSectionView.heightAnchor.constraint(greaterThanOrEqualToConstant: 56)
+        wsMin.priority = NSLayoutConstraint.Priority(750)
+        let termMin = terminalsSectionView.heightAnchor.constraint(greaterThanOrEqualToConstant: 56)
+        termMin.priority = NSLayoutConstraint.Priority(750)
+        let gitMin = gitSectionView.heightAnchor.constraint(greaterThanOrEqualToConstant: 90)
+        gitMin.priority = NSLayoutConstraint.Priority(750)
+        workspacesMinHeightConstraint = wsMin
+        terminalsMinHeightConstraint = termMin
+        gitMinHeightConstraint = gitMin
+
+        NSLayoutConstraint.activate([
+            headerBar.topAnchor.constraint(equalTo: view.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            headerBar.heightAnchor.constraint(equalToConstant: PhasmDesign.titlebarHeight),
+
+            topDivider.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            topDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            topDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            sectionsSplitView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            sectionsSplitView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            sectionsSplitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            sectionsSplitView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            wsMin,
+            termMin,
+            gitMin,
+        ])
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        guard !didApplyInitialSplitPositions else { return }
+        let totalHeight = sectionsSplitView.bounds.height
+        guard totalHeight > 220 else { return }
+        didApplyInitialSplitPositions = true
+        applySectionDividerPositions()
+    }
+
+    func update(
+        appState: AppWorkspaceState,
+        projects: [PhasmProject],
+        activeProjectID: UUID?,
+        activeProjectName: String,
+        gitStatus: GitRepositoryStatus?,
+        branches: [String]
+    ) {
+        loadViewIfNeeded()
+
+        self.projects = projects
+        self.activeProjectID = activeProjectID
+        self.activeProjectName = activeProjectName
+        self.projectTitleLabel.stringValue = activeProjectName
+
+        self.workspaces = appState.workspaces
+        self.activeWorkspaceID = appState.activeWorkspaceID
+        self.activeWorkspaceRootURL = appState.activeWorkspace?.rootURL
+        self.terminalWorks = appState.allTerminalWorks()
+
+        applyVisibleSections(appState.visibleSections)
+
+        workspacesSectionView.setFocused(appState.focusedSection == .workspaces)
+        terminalsSectionView.setFocused(appState.focusedSection == .terminals)
+        gitSectionView.setFocused(appState.focusedSection == .git)
+
+        isReloadingTables = true
+        workspacesTableView.reloadData()
+        if let activeID = activeWorkspaceID,
+           let row = workspaces.firstIndex(where: { $0.id == activeID }) {
+            workspacesTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else {
+            workspacesTableView.deselectAll(nil)
+        }
+
+        terminalsTableView.reloadData()
+        terminalsEmptyLabel.isHidden = !terminalWorks.isEmpty
+        if let activeTabID = appState.activeWorkspace?.activeTab?.id,
+           let row = terminalWorks.firstIndex(where: { $0.tabID == activeTabID && $0.workspaceID == activeWorkspaceID }) {
+            terminalsTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else {
+            terminalsTableView.deselectAll(nil)
+        }
+        isReloadingTables = false
+
+        updateGitUI(rootURL: activeWorkspaceRootURL, gitStatus: gitStatus, branches: branches)
+    }
+
+    func focusCommitInput() {
+        loadViewIfNeeded()
+        view.window?.makeFirstResponder(commitField)
+    }
+
+    func submitCommitFromShortcut() {
+        let message = commitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else {
+            focusCommitInput()
+            return
+        }
+        onCommit?(message)
+    }
+
+    func clearCommitMessage() {
+        commitField.stringValue = ""
+    }
+
+    func applySectionHeightRatios(_ ratios: [SidebarSection: Double]) {
+        for section in canonicalSectionOrder {
+            if let value = ratios[section], value.isFinite, value > 0 {
+                sectionHeightRatios[section] = CGFloat(value)
+            }
+        }
+        let order = visibleSectionOrder
+        let sum = order.reduce(CGFloat(0)) { $0 + (sectionHeightRatios[$1] ?? 0.33) }
+        visibleSectionWeights.removeAll()
+        if sum > 0.01 {
+            for section in order {
+                visibleSectionWeights[section] = (sectionHeightRatios[section] ?? 0.33) / sum
+            }
+        } else if !order.isEmpty {
+            let equal = 1.0 / CGFloat(order.count)
+            for section in order {
+                visibleSectionWeights[section] = equal
+            }
+        }
+        if isViewLoaded && didApplyInitialSplitPositions {
+            applySectionDividerPositions()
+        }
+    }
+
+    private func setupHeaderBar() {
+        headerBar.backgroundColor = nil
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+
+        projectTitleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+        projectTitleLabel.textColor = PhasmColors.textPrimary
+        projectTitleLabel.alignment = .center
+        projectTitleLabel.lineBreakMode = .byTruncatingTail
+        projectTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        projectTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        openProjectButton.target = self
+        openProjectButton.action = #selector(openProjectButtonTapped)
+        openProjectButton.setContentHuggingPriority(.required, for: .horizontal)
+        openProjectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        headerBar.addSubview(projectTitleLabel)
+        headerBar.addSubview(openProjectButton)
+
+        let centerX = projectTitleLabel.centerXAnchor.constraint(equalTo: headerBar.centerXAnchor)
+        centerX.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            centerX,
+            projectTitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: headerBar.leadingAnchor, constant: 38),
+            projectTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: openProjectButton.leadingAnchor, constant: -6),
+            projectTitleLabel.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+
+            openProjectButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -10),
+            openProjectButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            openProjectButton.widthAnchor.constraint(equalToConstant: 26),
+            openProjectButton.heightAnchor.constraint(equalToConstant: 26),
+        ])
+    }
+
+    private var visibleSectionOrder: [SidebarSection] {
+        canonicalSectionOrder.filter { visibleSections.contains($0) }
+    }
+
+    private func minHeightConstraint(for section: SidebarSection) -> NSLayoutConstraint? {
+        switch section {
+        case .workspaces: return workspacesMinHeightConstraint
+        case .terminals: return terminalsMinHeightConstraint
+        case .git: return gitMinHeightConstraint
+        }
+    }
+
+    private func currentVisibleFractions(for order: [SidebarSection]) -> [SidebarSection: CGFloat] {
+        guard !order.isEmpty else { return [:] }
+        if didApplyInitialSplitPositions, sectionsSplitView.bounds.height > 120 {
+            let heights = order.map { max(0, sectionView(for: $0).bounds.height) }
+            let total = heights.reduce(0, +)
+            if total > 40 {
+                var result: [SidebarSection: CGFloat] = [:]
+                for (section, height) in zip(order, heights) {
+                    result[section] = height / total
+                }
+                return result
+            }
+        }
+
+        let sum = order.reduce(CGFloat(0)) { $0 + (visibleSectionWeights[$1] ?? sectionHeightRatios[$1] ?? 0.33) }
+        var result: [SidebarSection: CGFloat] = [:]
+        if sum > 0.01 {
+            for section in order {
+                result[section] = (visibleSectionWeights[section] ?? sectionHeightRatios[section] ?? 0.33) / sum
+            }
+        } else {
+            let equal = 1.0 / CGFloat(order.count)
+            for section in order {
+                result[section] = equal
+            }
+        }
+        return result
+    }
+
+    private func applyVisibleSections(_ newVisibleSections: Set<SidebarSection>) {
+        let oldOrder = visibleSectionOrder
+        let newOrder = canonicalSectionOrder.filter { newVisibleSections.contains($0) }
+        let expectedViews = newOrder.map { sectionView(for: $0) }
+        let subviewsMatch = sectionsSplitView.arrangedSubviews.count == expectedViews.count
+            && zip(sectionsSplitView.arrangedSubviews, expectedViews).allSatisfy { $0 === $1 }
+
+        guard visibleSections != newVisibleSections || !subviewsMatch else { return }
+
+        if visibleSections != newVisibleSections {
+            var nextWeights = currentVisibleFractions(for: oldOrder)
+
+            let hiddenSections = oldOrder.filter { !newVisibleSections.contains($0) }
+            for section in hiddenSections {
+                let freed = nextWeights.removeValue(forKey: section) ?? 0
+                if oldOrder.count >= 2, freed > 0.05 {
+                    sectionHeightRatios[section] = min(max(freed, 0.12), 0.70)
+                }
+                let idx = canonicalSectionOrder.firstIndex(of: section) ?? 0
+                let receiver = newOrder.last(where: { (canonicalSectionOrder.firstIndex(of: $0) ?? 0) < idx })
+                    ?? newOrder.first
+                if let receiver {
+                    nextWeights[receiver, default: 0] += freed
+                }
+            }
+
+            let shownSections = newOrder.filter { !oldOrder.contains($0) }
+            for section in shownSections {
+                let desired = min(max(sectionHeightRatios[section] ?? 0.27, 0.15), 0.55)
+                if nextWeights.isEmpty {
+                    nextWeights[section] = 1.0
+                } else {
+                    let idx = canonicalSectionOrder.firstIndex(of: section) ?? 0
+                    let donor = nextWeights.keys
+                        .filter { (canonicalSectionOrder.firstIndex(of: $0) ?? 0) < idx }
+                        .max(by: { (canonicalSectionOrder.firstIndex(of: $0) ?? 0) < (canonicalSectionOrder.firstIndex(of: $1) ?? 0) })
+
+                    if let donor, let donorWeight = nextWeights[donor], donorWeight - desired >= 0.15 {
+                        nextWeights[donor] = donorWeight - desired
+                        nextWeights[section] = desired
+                    } else {
+                        let scale = max(0.1, 1.0 - desired)
+                        for key in Array(nextWeights.keys) {
+                            nextWeights[key] = (nextWeights[key] ?? 0) * scale
+                        }
+                        nextWeights[section] = desired
+                    }
+                }
+            }
+
+            let weightSum = newOrder.reduce(CGFloat(0)) { $0 + (nextWeights[$1] ?? 0) }
+            visibleSectionWeights.removeAll()
+            if weightSum > 0.01 {
+                for section in newOrder {
+                    visibleSectionWeights[section] = (nextWeights[section] ?? 0) / weightSum
+                }
+            } else if !newOrder.isEmpty {
+                let equal = 1.0 / CGFloat(newOrder.count)
+                for section in newOrder {
+                    visibleSectionWeights[section] = equal
+                }
+            }
+        }
+
+        visibleSections = newVisibleSections
+
+        isApplyingSplitLayout = true
+        for section in canonicalSectionOrder where !newVisibleSections.contains(section) {
+            minHeightConstraint(for: section)?.isActive = false
+            let v = sectionView(for: section)
+            if sectionsSplitView.arrangedSubviews.contains(where: { $0 === v }) {
+                sectionsSplitView.removeArrangedSubview(v)
+            }
+            if v.superview != nil {
+                v.removeFromSuperview()
+            }
+        }
+
+        for (index, section) in newOrder.enumerated() {
+            let v = sectionView(for: section)
+            v.isHidden = false
+            let currentIndex = sectionsSplitView.arrangedSubviews.firstIndex(where: { $0 === v })
+            if currentIndex != index {
+                if currentIndex != nil {
+                    sectionsSplitView.removeArrangedSubview(v)
+                    v.removeFromSuperview()
+                }
+                sectionsSplitView.insertArrangedSubview(v, at: min(index, sectionsSplitView.arrangedSubviews.count))
+            }
+            minHeightConstraint(for: section)?.isActive = true
+        }
+
+        sectionsSplitView.adjustSubviews()
+        isApplyingSplitLayout = false
+
+        if didApplyInitialSplitPositions {
+            applySectionDividerPositions()
+        }
+    }
+
+    private func applySectionDividerPositions() {
+        let totalHeight = sectionsSplitView.bounds.height
+        guard totalHeight > 120 else { return }
+
+        let visibleOrder = visibleSectionOrder
+        guard visibleOrder.count >= 2 else { return }
+
+        let dividerThickness = sectionsSplitView.dividerThickness
+        let availableHeight = max(0, totalHeight - CGFloat(visibleOrder.count - 1) * dividerThickness)
+        let targetHeights = computeSectionHeights(for: visibleOrder, availableHeight: availableHeight)
+
+        isApplyingSplitLayout = true
+        defer { isApplyingSplitLayout = false }
+
+        var position: CGFloat = 0
+        for index in 0..<(visibleOrder.count - 1) {
+            position += targetHeights[visibleOrder[index]] ?? 0
+            sectionsSplitView.setPosition(position, ofDividerAt: index)
+            position += dividerThickness
+        }
+    }
+
+    private func minHeight(for section: SidebarSection) -> CGFloat {
+        switch section {
+        case .workspaces: return 56
+        case .terminals: return 56
+        case .git: return 90
+        }
+    }
+
+    private func sectionView(for section: SidebarSection) -> NSView {
+        switch section {
+        case .workspaces: return workspacesSectionView
+        case .terminals: return terminalsSectionView
+        case .git: return gitSectionView
+        }
+    }
+
+    private func computeSectionHeights(for visibleOrder: [SidebarSection], availableHeight: CGFloat) -> [SidebarSection: CGFloat] {
+        guard !visibleOrder.isEmpty else { return [:] }
+        if visibleOrder.count == 1 {
+            return [visibleOrder[0]: availableHeight]
+        }
+
+        let ratioSum = visibleOrder.reduce(CGFloat(0)) { $0 + (visibleSectionWeights[$1] ?? sectionHeightRatios[$1] ?? 0.33) }
+        let safeSum = ratioSum > 0.01 ? ratioSum : CGFloat(visibleOrder.count)
+
+        let totalMin = visibleOrder.reduce(CGFloat(0)) { $0 + minHeight(for: $1) }
+        var heights: [SidebarSection: CGFloat] = [:]
+
+        if availableHeight <= totalMin {
+            let safeMin = max(totalMin, 1)
+            var used: CGFloat = 0
+            for (idx, section) in visibleOrder.enumerated() {
+                if idx == visibleOrder.count - 1 {
+                    heights[section] = max(0, availableHeight - used)
+                } else {
+                    let h = floor(availableHeight * (minHeight(for: section) / safeMin))
+                    heights[section] = h
+                    used += h
+                }
+            }
+            return heights
+        }
+
+        for section in visibleOrder {
+            let weight = ratioSum > 0.01 ? (visibleSectionWeights[section] ?? sectionHeightRatios[section] ?? 0.33) : 1
+            heights[section] = max(minHeight(for: section), floor(availableHeight * (weight / safeSum)))
+        }
+
+        var currentSum = visibleOrder.reduce(CGFloat(0)) { $0 + (heights[$1] ?? 0) }
+        if currentSum > availableHeight {
+            var excess = currentSum - availableHeight
+            for section in visibleOrder {
+                guard excess > 0 else { break }
+                let minH = minHeight(for: section)
+                let current = heights[section] ?? minH
+                let reducible = max(0, current - minH)
+                let delta = min(reducible, excess)
+                heights[section] = current - delta
+                excess -= delta
+            }
+            currentSum = visibleOrder.reduce(CGFloat(0)) { $0 + (heights[$1] ?? 0) }
+        }
+
+        if let last = visibleOrder.last, currentSum < availableHeight {
+            heights[last] = (heights[last] ?? 0) + (availableHeight - currentSum)
+        }
+        return heights
+    }
+
+    private func setupWorkspacesSection() {
+        workspacesSectionView.onAddTapped = { [weak self] in
+            self?.onFocusSection?(.workspaces)
+            self?.onOpenWorkspaceFolder?()
+        }
+        workspacesSectionView.onSectionClicked = { [weak self] in
+            self?.onFocusSection?(.workspaces)
+        }
+
+        configureSidebarTable(
+            workspacesTableView,
+            scrollView: workspacesScrollView,
+            columnID: "WorkspacesColumn",
+            rowHeight: 28,
+            action: #selector(workspacesTableClicked)
+        )
+
+        let body = workspacesSectionView.contentView
+        body.addSubview(workspacesScrollView)
+        NSLayoutConstraint.activate([
+            workspacesScrollView.topAnchor.constraint(equalTo: body.topAnchor),
+            workspacesScrollView.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            workspacesScrollView.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            workspacesScrollView.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+        ])
+    }
+
+    private func setupTerminalsSection() {
+        terminalsSectionView.onSectionClicked = { [weak self] in
+            self?.onFocusSection?(.terminals)
+        }
+
+        configureSidebarTable(
+            terminalsTableView,
+            scrollView: terminalsScrollView,
+            columnID: "TerminalsColumn",
+            rowHeight: 30,
+            action: #selector(terminalsTableClicked)
+        )
+
+        terminalsEmptyLabel.font = .systemFont(ofSize: 11.5)
+        terminalsEmptyLabel.textColor = PhasmColors.textTertiary
+        terminalsEmptyLabel.alignment = .center
+        terminalsEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let body = terminalsSectionView.contentView
+        body.addSubview(terminalsScrollView)
+        body.addSubview(terminalsEmptyLabel)
+        NSLayoutConstraint.activate([
+            terminalsScrollView.topAnchor.constraint(equalTo: body.topAnchor),
+            terminalsScrollView.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            terminalsScrollView.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            terminalsScrollView.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+
+            terminalsEmptyLabel.centerXAnchor.constraint(equalTo: body.centerXAnchor),
+            terminalsEmptyLabel.centerYAnchor.constraint(equalTo: body.centerYAnchor),
+        ])
+    }
+
+    private func setupGitSection() {
+        gitSectionView.onSectionClicked = { [weak self] in
+            self?.onFocusSection?(.git)
+        }
+
+        branchButton.target = self
+        branchButton.action = #selector(branchButtonTapped)
+
+        commitField.placeholderString = "Commit message (Cmd+K)"
+        commitField.font = .systemFont(ofSize: 12)
+        commitField.textColor = PhasmColors.textPrimary
+        commitField.focusRingType = .none
+        commitField.isBezeled = false
+        commitField.drawsBackground = false
+        commitField.translatesAutoresizingMaskIntoConstraints = false
+        commitField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        commitFieldContainer.addSubview(commitField)
+
+        commitButton.target = self
+        commitButton.action = #selector(commitTapped)
+        commitButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        configureSidebarTable(
+            gitTableView,
+            scrollView: gitScrollView,
+            columnID: "GitColumn",
+            rowHeight: 24,
+            action: #selector(gitTableClicked)
+        )
+
+        gitEmptyLabel.font = .systemFont(ofSize: 11.5)
+        gitEmptyLabel.textColor = PhasmColors.textTertiary
+        gitEmptyLabel.alignment = .center
+        gitEmptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        gitEmptyLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let body = gitSectionView.contentView
+        body.addSubview(branchButton)
+        body.addSubview(commitFieldContainer)
+        body.addSubview(commitButton)
+        body.addSubview(gitScrollView)
+        body.addSubview(gitEmptyLabel)
+
+        NSLayoutConstraint.activate([
+            branchButton.topAnchor.constraint(equalTo: body.topAnchor, constant: 2),
+            branchButton.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: PhasmSpacing.sm),
+            branchButton.trailingAnchor.constraint(lessThanOrEqualTo: body.trailingAnchor, constant: -PhasmSpacing.sm),
+            branchButton.heightAnchor.constraint(equalToConstant: 24),
+
+            commitFieldContainer.topAnchor.constraint(equalTo: branchButton.bottomAnchor, constant: 6),
+            commitFieldContainer.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: PhasmSpacing.sm),
+            commitFieldContainer.trailingAnchor.constraint(equalTo: commitButton.leadingAnchor, constant: -6),
+            commitFieldContainer.heightAnchor.constraint(equalToConstant: 26),
+
+            commitField.leadingAnchor.constraint(equalTo: commitFieldContainer.leadingAnchor, constant: PhasmSpacing.s),
+            commitField.trailingAnchor.constraint(equalTo: commitFieldContainer.trailingAnchor, constant: -PhasmSpacing.s),
+            commitField.centerYAnchor.constraint(equalTo: commitFieldContainer.centerYAnchor),
+
+            commitButton.centerYAnchor.constraint(equalTo: commitFieldContainer.centerYAnchor),
+            commitButton.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -PhasmSpacing.sm),
+            commitButton.heightAnchor.constraint(equalToConstant: 26),
+
+            gitScrollView.topAnchor.constraint(equalTo: commitFieldContainer.bottomAnchor, constant: 6),
+            gitScrollView.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            gitScrollView.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            gitScrollView.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+
+            gitEmptyLabel.centerYAnchor.constraint(equalTo: body.centerYAnchor),
+            gitEmptyLabel.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 14),
+            gitEmptyLabel.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -14),
+        ])
+    }
+
+    private func configureSidebarTable(
+        _ tableView: NSTableView,
+        scrollView: NSScrollView,
+        columnID: String,
+        rowHeight: CGFloat,
+        action: Selector
+    ) {
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(columnID))
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+        tableView.headerView = nil
+        tableView.rowHeight = rowHeight
+        tableView.backgroundColor = .clear
+        tableView.intercellSpacing = NSSize(width: 0, height: 1)
+        tableView.style = .plain
+        tableView.selectionHighlightStyle = .regular
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.action = action
+
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    private func updateGitUI(rootURL: URL?, gitStatus: GitRepositoryStatus?, branches: [String]) {
+        let hasRepo = rootURL != nil && gitStatus != nil
+        branchButton.isHidden = !hasRepo
+        commitFieldContainer.isHidden = !hasRepo
+        commitButton.isHidden = !hasRepo
+        gitScrollView.isHidden = !hasRepo
+        gitEmptyLabel.isHidden = hasRepo
+
+        guard let gitStatus else {
+            availableBranches = []
+            selectedBranchName = ""
+            gitRows = []
+            gitTableView.reloadData()
+            return
+        }
+
+        let currentBranch = gitStatus.branch.head ?? "(detached)"
+        selectedBranchName = currentBranch
+        if branches.isEmpty {
+            availableBranches = [currentBranch]
+        } else if branches.contains(currentBranch) {
+            availableBranches = branches
+        } else {
+            availableBranches = [currentBranch] + branches
+        }
+        branchButton.setBranchName(currentBranch)
+
+        var rows: [GitSidebarRow] = []
+        let staged = gitStatus.stagedEntries
+        let unstagedAndUntracked = gitStatus.entries.filter { $0.isUnstaged || $0.isUntracked }
+
+        if !staged.isEmpty {
+            rows.append(.header("Staged (\(staged.count))"))
+            rows.append(contentsOf: staged.map { .entry($0, staged: true) })
+        }
+        if !unstagedAndUntracked.isEmpty {
+            rows.append(.header("Changes (\(unstagedAndUntracked.count))"))
+            rows.append(contentsOf: unstagedAndUntracked.map { .entry($0, staged: false) })
+        }
+        if rows.isEmpty {
+            rows.append(.header("Working tree clean"))
+        }
+
+        gitRows = rows
+        commitButton.isEnabled = !staged.isEmpty
+        isReloadingTables = true
+        gitTableView.reloadData()
+        isReloadingTables = false
+    }
+
+    @objc private func openProjectButtonTapped() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        for project in projects {
+            let item = NSMenuItem(
+                title: project.name,
+                action: #selector(projectMenuSelected(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = project.id
+            item.state = (project.id == activeProjectID) ? .on : .off
+            menu.addItem(item)
+        }
+
+        if !projects.isEmpty {
+            menu.addItem(.separator())
+        }
+
+        let newProjectItem = NSMenuItem(
+            title: "New Project...",
+            action: #selector(newProjectMenuTapped),
+            keyEquivalent: ""
+        )
+        newProjectItem.target = self
+        menu.addItem(newProjectItem)
+
+        let addWorkspaceItem = NSMenuItem(
+            title: "Add Workspace Folder...",
+            action: #selector(openWorkspaceTapped),
+            keyEquivalent: ""
+        )
+        addWorkspaceItem.target = self
+        menu.addItem(addWorkspaceItem)
+
+        let renameItem = NSMenuItem(
+            title: "Rename Project...",
+            action: #selector(renameProjectMenuTapped),
+            keyEquivalent: ""
+        )
+        renameItem.target = self
+        menu.addItem(renameItem)
+
+        let deleteItem = NSMenuItem(
+            title: "Delete Project",
+            action: #selector(deleteProjectMenuTapped),
+            keyEquivalent: ""
+        )
+        deleteItem.target = self
+        deleteItem.isEnabled = projects.count > 1
+        menu.addItem(deleteItem)
+
+        let anchor = NSPoint(x: 0, y: openProjectButton.bounds.height + 4)
+        menu.popUp(positioning: nil, at: anchor, in: openProjectButton)
+    }
+
+    @objc private func projectMenuSelected(_ sender: NSMenuItem) {
+        guard let projectID = sender.representedObject as? UUID else { return }
+        onSelectProject?(projectID)
+    }
+
+    @objc private func newProjectMenuTapped() {
+        onNewProject?()
+    }
+
+    @objc private func openWorkspaceTapped() {
+        onOpenWorkspaceFolder?()
+    }
+
+    @objc private func renameProjectMenuTapped() {
+        onRenameProject?()
+    }
+
+    @objc private func deleteProjectMenuTapped() {
+        onDeleteProject?()
+    }
+
+    @objc private func workspacesTableClicked() {
+        onFocusSection?(.workspaces)
+        let row = workspacesTableView.clickedRow
+        guard workspaces.indices.contains(row) else { return }
+        onSelectWorkspace?(workspaces[row].id)
+    }
+
+    @objc private func terminalsTableClicked() {
+        onFocusSection?(.terminals)
+        let row = terminalsTableView.clickedRow
+        guard terminalWorks.indices.contains(row) else { return }
+        let item = terminalWorks[row]
+        onFocusTerminalWork?(item.workspaceID, item.tabID)
+    }
+
+    @objc private func gitTableClicked() {
+        onFocusSection?(.git)
+        let row = gitTableView.clickedRow
+        guard gitRows.indices.contains(row),
+              case .entry(let entry, let staged) = gitRows[row],
+              let rootURL = activeWorkspaceRootURL
+        else {
+            return
+        }
+        let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
+        onOpenDiff?(fileURL, staged)
+    }
+
+    @objc private func commitTapped() {
+        onFocusSection?(.git)
+        let message = commitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !message.isEmpty else { return }
+        onCommit?(message)
+    }
+
+    @objc private func branchButtonTapped() {
+        onFocusSection?(.git)
+        let menu = NSMenu()
+        for branch in availableBranches {
+            let item = NSMenuItem(title: branch, action: #selector(branchMenuItemTapped(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = branch
+            if branch == selectedBranchName {
+                item.state = .on
+            }
+            menu.addItem(item)
+        }
+        let anchor = NSPoint(x: 0, y: branchButton.bounds.height + 4)
+        menu.popUp(positioning: nil, at: anchor, in: branchButton)
+    }
+
+    @objc private func branchMenuItemTapped(_ sender: NSMenuItem) {
+        guard let branch = sender.representedObject as? String else { return }
+        onSwitchBranch?(branch)
+    }
+}
+
+extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate {
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        if tableView === workspacesTableView {
+            return workspaces.count
+        }
+        if tableView === terminalsTableView {
+            return terminalWorks.count
+        }
+        return gitRows.count
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        if tableView === gitTableView,
+           gitRows.indices.contains(row),
+           case .header = gitRows[row] {
+            let rowView = NSTableRowView()
+            rowView.selectionHighlightStyle = .none
+            return rowView
+        }
+        return PhasmRoundedSelectionRowView()
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        if tableView === workspacesTableView {
+            guard workspaces.indices.contains(row) else { return nil }
+            let workspace = workspaces[row]
+            let id = NSUserInterfaceItemIdentifier("WorkspaceRowCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? WorkspaceRowCellView)
+                ?? WorkspaceRowCellView(identifier: id)
+            cell.configure(
+                workspace: workspace,
+                isActive: workspace.id == activeWorkspaceID,
+                onClose: { [weak self] in
+                    self?.onCloseWorkspace?(workspace.id)
+                }
+            )
+            return cell
+        }
+
+        if tableView === terminalsTableView {
+            guard terminalWorks.indices.contains(row) else { return nil }
+            let item = terminalWorks[row]
+            let id = NSUserInterfaceItemIdentifier("TerminalWorkRowCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? TerminalWorkRowCellView)
+                ?? TerminalWorkRowCellView(identifier: id)
+            cell.configure(item: item) { [weak self] in
+                self?.onCloseTerminalWork?(item.workspaceID, item.tabID)
+            }
+            return cell
+        }
+
+        guard gitRows.indices.contains(row) else { return nil }
+        switch gitRows[row] {
+        case .header(let title):
+            let id = NSUserInterfaceItemIdentifier("GitHeaderCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView)
+                ?? makeGitHeaderCell(identifier: id)
+            cell.textField?.stringValue = title
+            return cell
+        case .entry(let entry, let staged):
+            let id = NSUserInterfaceItemIdentifier("GitEntryCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? GitEntryCellView)
+                ?? GitEntryCellView(identifier: id)
+            cell.configure(entry: entry, staged: staged) { [weak self] in
+                if staged {
+                    self?.onUnstagePath?(entry.path)
+                } else {
+                    self?.onStagePath?(entry.path)
+                }
+            }
+            return cell
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        if tableView === gitTableView {
+            guard gitRows.indices.contains(row) else { return false }
+            if case .header = gitRows[row] { return false }
+        }
+        return true
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isReloadingTables, let tableView = notification.object as? NSTableView else { return }
+
+        if tableView === workspacesTableView {
+            let row = workspacesTableView.selectedRow
+            guard workspaces.indices.contains(row) else { return }
+            onFocusSection?(.workspaces)
+            onSelectWorkspace?(workspaces[row].id)
+            return
+        }
+
+        if tableView === terminalsTableView {
+            let row = terminalsTableView.selectedRow
+            guard terminalWorks.indices.contains(row) else { return }
+            onFocusSection?(.terminals)
+            let item = terminalWorks[row]
+            onFocusTerminalWork?(item.workspaceID, item.tabID)
+            return
+        }
+
+        if tableView === gitTableView {
+            let row = gitTableView.selectedRow
+            guard gitRows.indices.contains(row),
+                  case .entry(let entry, let staged) = gitRows[row],
+                  let rootURL = activeWorkspaceRootURL
+            else {
+                return
+            }
+            onFocusSection?(.git)
+            let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
+            onOpenDiff?(fileURL, staged)
+        }
+    }
+
+    private func makeGitHeaderCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
+        let cell = NSTableCellView()
+        cell.identifier = identifier
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = PhasmColors.textSecondary
+        label.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(label)
+        cell.textField = label
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: PhasmSpacing.sm),
+            label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -PhasmSpacing.sm),
+            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+        ])
+        return cell
+    }
+}
+
+extension LeftSidebarViewController: NSSplitViewDelegate {
+    func splitView(_ splitView: NSSplitView, canCollapseSubview subview: NSView) -> Bool {
+        false
+    }
+
+    func splitView(_ splitView: NSSplitView, shouldHideDividerAt dividerIndex: Int) -> Bool {
+        false
+    }
+
+    func splitView(
+        _ splitView: NSSplitView,
+        constrainSplitPosition proposedPosition: CGFloat,
+        ofSubviewAt dividerIndex: Int
+    ) -> CGFloat {
+        let totalHeight = splitView.bounds.height
+        let d = splitView.dividerThickness
+        let order = visibleSectionOrder
+        guard totalHeight > 0, dividerIndex >= 0, dividerIndex < order.count - 1 else {
+            return proposedPosition
+        }
+
+        let topOffset: CGFloat = dividerIndex == 0
+            ? 0
+            : (sectionView(for: order[dividerIndex - 1]).frame.maxY + d)
+        let minPos = topOffset + minHeight(for: order[dividerIndex])
+
+        let maxPos: CGFloat
+        if dividerIndex == order.count - 2 {
+            maxPos = totalHeight - d - minHeight(for: order[dividerIndex + 1])
+        } else {
+            let nextBottom = min(
+                sectionView(for: order[dividerIndex + 1]).frame.maxY,
+                totalHeight - d - minHeight(for: order[dividerIndex + 2])
+            )
+            maxPos = nextBottom - d - minHeight(for: order[dividerIndex + 1])
+        }
+
+        return min(max(proposedPosition, minPos), max(minPos, maxPos))
+    }
+
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        let bounds = splitView.bounds
+        let width = bounds.width
+        let totalHeight = bounds.height
+        guard width > 0, totalHeight > 0 else { return }
+
+        isApplyingSplitLayout = true
+        defer { isApplyingSplitLayout = false }
+
+        let visibleOrder = visibleSectionOrder
+        guard !visibleOrder.isEmpty else { return }
+
+        if visibleOrder.count == 1 {
+            sectionView(for: visibleOrder[0]).frame = bounds
+            return
+        }
+
+        let d = splitView.dividerThickness
+        let availableHeight = max(0, totalHeight - CGFloat(visibleOrder.count - 1) * d)
+        let heights = computeSectionHeights(for: visibleOrder, availableHeight: availableHeight)
+
+        var y: CGFloat = 0
+        for section in visibleOrder {
+            let v = sectionView(for: section)
+            let h = heights[section] ?? 0
+            v.frame = NSRect(x: 0, y: y, width: width, height: h)
+            y += h + d
+        }
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !isApplyingSplitLayout,
+              didApplyInitialSplitPositions,
+              sectionsSplitView.bounds.height > 120
+        else {
+            return
+        }
+
+        let order = visibleSectionOrder
+        guard order.count >= 2 else { return }
+
+        let pairs = order.map { ($0, sectionView(for: $0)) }
+        let totalVisibleHeight = pairs.reduce(CGFloat(0)) { $0 + $1.1.bounds.height }
+        guard totalVisibleHeight > 40 else { return }
+
+        let budget = pairs.reduce(CGFloat(0)) { $0 + (sectionHeightRatios[$1.0] ?? 0.33) }
+        let safeBudget = budget > 0.01 ? budget : 1.0
+        for (section, sectionView) in pairs {
+            let fraction = sectionView.bounds.height / totalVisibleHeight
+            visibleSectionWeights[section] = fraction
+            sectionHeightRatios[section] = safeBudget * fraction
+        }
+
+        var updated: [SidebarSection: Double] = [:]
+        for (section, ratio) in sectionHeightRatios {
+            updated[section] = Double(ratio)
+        }
+        onSectionRatiosChanged?(updated)
+    }
+}
+
+private enum GitSidebarRow {
+    case header(String)
+    case entry(GitStatusEntry, staged: Bool)
+}
+
+@MainActor
+private final class SidebarHeaderTitleLabel: NSTextField {
+    convenience init(labelText: String) {
+        self.init(frame: .zero)
+        stringValue = labelText
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        isEditable = false
+        isSelectable = false
+        usesSingleLineMode = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class SidebarBranchButton: NSControl {
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private let chevronView = NSImageView()
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.s
+        translatesAutoresizingMaskIntoConstraints = false
+        toolTip = "Switch Git Branch"
+
+        iconView.image = PhasmIcons.lucide("git-branch", size: 12, fallbackSymbol: "arrow.triangle.branch")
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .systemFont(ofSize: 11.5, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        chevronView.image = PhasmIcons.lucide("chevrons-up-down", size: 10, fallbackSymbol: "chevron.up.chevron.down")
+        chevronView.imageScaling = .scaleProportionallyDown
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iconView)
+        addSubview(label)
+        addSubview(chevronView)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 12),
+            iconView.heightAnchor.constraint(equalToConstant: 12),
+
+            label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 5),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            chevronView.leadingAnchor.constraint(equalTo: label.trailingAnchor, constant: 5),
+            chevronView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setBranchName(_ name: String) {
+        label.stringValue = name
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        applyAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        applyAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let action else { return }
+        sendAction(action, to: target)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        let bg = isHovered ? PhasmColors.pillHover : PhasmColors.rowHover
+        layer?.backgroundColor = bg.resolvedCGColor(in: self)
+        iconView.contentTintColor = PhasmColors.textSecondary
+        label.textColor = PhasmColors.textPrimary
+        chevronView.contentTintColor = PhasmColors.textTertiary
+    }
+}
+
+@MainActor
+private final class SidebarInputContainerView: NSView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.s
+        layer?.borderWidth = 1
+        translatesAutoresizingMaskIntoConstraints = false
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = PhasmColors.rowHover.resolvedCGColor(in: self)
+        layer?.borderColor = PhasmColors.hairline.resolvedCGColor(in: self)
+    }
+}
+
+@MainActor
+private final class SidebarSectionContainerView: NSView {
+    var onAddTapped: (() -> Void)?
+    var onSectionClicked: (() -> Void)?
+
+    let contentView = NSView()
+    private let headerView = NSView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let addButton: PhasmHoverButton?
+    private var isFocused = false
+
+    init(title: String, addSymbolName: String? = nil, addLucideName: String? = nil, addToolTip: String? = nil) {
+        if addSymbolName != nil || addLucideName != nil {
+            self.addButton = PhasmHoverButton(
+                symbolName: addSymbolName,
+                lucideName: addLucideName,
+                iconSize: 13,
+                pointSize: 12,
+                weight: .regular,
+                cornerRadius: PhasmRadius.xs,
+                toolTip: addToolTip
+            )
+        } else {
+            self.addButton = nil
+        }
+
+        super.init(frame: .zero)
+        clipsToBounds = true
+
+        headerView.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+
+        headerView.addSubview(titleLabel)
+        if let addButton {
+            addButton.target = self
+            addButton.action = #selector(addClicked)
+            headerView.addSubview(addButton)
+        }
+
+        addSubview(headerView)
+        addSubview(contentView)
+
+        var constraints: [NSLayoutConstraint] = [
+            headerView.topAnchor.constraint(equalTo: topAnchor),
+            headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerView.heightAnchor.constraint(equalToConstant: 28),
+
+            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: PhasmSpacing.sm),
+            titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            contentView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
+            contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ]
+
+        if let addButton {
+            constraints.append(contentsOf: [
+                addButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -PhasmSpacing.s),
+                addButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+                addButton.widthAnchor.constraint(equalToConstant: 22),
+                addButton.heightAnchor.constraint(equalToConstant: 22),
+            ])
+        }
+
+        NSLayoutConstraint.activate(constraints)
+        applyFocusAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onSectionClicked?()
+        super.mouseDown(with: event)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyFocusAppearance()
+    }
+
+    func setFocused(_ focused: Bool) {
+        guard isFocused != focused else { return }
+        isFocused = focused
+        applyFocusAppearance()
+    }
+
+    private func applyFocusAppearance() {
+        titleLabel.textColor = isFocused ? PhasmColors.textPrimary : PhasmColors.textSecondary
+    }
+
+    @objc private func addClicked() {
+        onAddTapped?()
+    }
+}
+
+@MainActor
+private final class WorkspaceRowCellView: NSView {
+    private let folderIcon = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let closeButton = PhasmHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 11,
+        pointSize: 9.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Close Workspace"
+    )
+    private var onClose: (() -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        folderIcon.image = PhasmIcons.lucide("folder", size: 14, fallbackSymbol: "folder")
+        folderIcon.imageScaling = .scaleProportionallyDown
+        folderIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        nameLabel.font = .systemFont(ofSize: 13, weight: .regular)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        closeButton.normalTintColor = PhasmColors.textTertiary
+
+        addSubview(folderIcon)
+        addSubview(nameLabel)
+        addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            folderIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            folderIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            folderIcon.widthAnchor.constraint(equalToConstant: 15),
+            folderIcon.heightAnchor.constraint(equalToConstant: 15),
+
+            nameLabel.leadingAnchor.constraint(equalTo: folderIcon.trailingAnchor, constant: 8),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -4),
+            nameLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 18),
+            closeButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(workspace: WorkspaceContext, isActive: Bool, onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        nameLabel.stringValue = workspace.name
+        nameLabel.font = .systemFont(ofSize: 13, weight: isActive ? .medium : .regular)
+        nameLabel.textColor = isActive ? PhasmColors.textPrimary : PhasmColors.textSecondary
+        folderIcon.contentTintColor = isActive ? PhasmColors.textPrimary : PhasmColors.textSecondary
+        toolTip = workspace.rootURL.path
+    }
+
+    @objc private func closeTapped() {
+        onClose?()
+    }
+}
+
+@MainActor
+private final class TerminalWorkRowCellView: NSView {
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let subtitleLabel = NSTextField(labelWithString: "")
+    private let statusDot = NSView()
+    private let closeButton = PhasmHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 11,
+        pointSize: 9.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs,
+        toolTip: "Close Terminal"
+    )
+    private var onClose: (() -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        iconView.image = PhasmIcons.lucide("terminal", size: 13, fallbackSymbol: "terminal")
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = PhasmColors.textSecondary
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: .regular)
+        titleLabel.textColor = PhasmColors.textPrimary
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        subtitleLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        subtitleLabel.textColor = PhasmColors.textSecondary
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 3
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+        closeButton.normalTintColor = PhasmColors.textTertiary
+
+        addSubview(iconView)
+        addSubview(titleLabel)
+        addSubview(subtitleLabel)
+        addSubview(statusDot)
+        addSubview(closeButton)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusDot.leadingAnchor, constant: -6),
+            subtitleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            statusDot.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
+            statusDot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusDot.widthAnchor.constraint(equalToConstant: 6),
+            statusDot.heightAnchor.constraint(equalToConstant: 6),
+
+            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 18),
+            closeButton.heightAnchor.constraint(equalToConstant: 18),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(item: TerminalWorkItem, onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        switch item.session.activity {
+        case .running:
+            statusDot.layer?.backgroundColor = PhasmColors.runningGreen.resolvedCGColor(in: self)
+        case .bell:
+            statusDot.layer?.backgroundColor = PhasmColors.bellAmber.resolvedCGColor(in: self)
+        case .idle:
+            statusDot.layer?.backgroundColor = PhasmColors.textTertiary.resolvedCGColor(in: self)
+        }
+
+        titleLabel.stringValue = item.session.title
+        let folder = item.session.workingDirectory.lastPathComponent
+        subtitleLabel.stringValue = "\(item.workspaceName)/\(folder)"
+    }
+
+    @objc private func closeTapped() {
+        onClose?()
+    }
+}
+
+@MainActor
+private final class GitEntryCellView: NSView {
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let actionButton = PhasmHoverButton(
+        symbolName: "plus",
+        lucideName: "plus",
+        iconSize: 11,
+        pointSize: 10.5,
+        weight: .medium,
+        cornerRadius: PhasmRadius.xs
+    )
+    private var onAction: (() -> Void)?
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        statusLabel.font = .monospacedSystemFont(ofSize: 11, weight: .semibold)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        pathLabel.font = .systemFont(ofSize: 12)
+        pathLabel.textColor = PhasmColors.textPrimary
+        pathLabel.lineBreakMode = .byTruncatingHead
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        actionButton.target = self
+        actionButton.action = #selector(actionTapped)
+        actionButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        addSubview(statusLabel)
+        addSubview(pathLabel)
+        addSubview(actionButton)
+
+        NSLayoutConstraint.activate([
+            statusLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            pathLabel.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 6),
+            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -6),
+            pathLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            actionButton.widthAnchor.constraint(equalToConstant: 20),
+            actionButton.heightAnchor.constraint(equalToConstant: 20),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(entry: GitStatusEntry, staged: Bool, onAction: @escaping () -> Void) {
+        self.onAction = onAction
+        let kind = staged ? entry.stagedStatus : entry.unstagedStatus
+        let (letter, color) = badge(for: kind)
+        statusLabel.stringValue = letter
+        statusLabel.textColor = color
+        pathLabel.stringValue = entry.path
+        let iconName = staged ? "minus" : "plus"
+        actionButton.image = PhasmIcons.lucide(iconName, size: 11, fallbackSymbol: iconName)
+        actionButton.imageScaling = .scaleProportionallyDown
+        actionButton.setAccessibilityLabel(staged ? "Unstage" : "Stage")
+        actionButton.toolTip = staged ? "Unstage file" : "Stage file"
+    }
+
+    private func badge(for kind: GitFileChangeKind?) -> (String, NSColor) {
+        switch kind {
+        case .modified: return ("M", PhasmColors.gitModified)
+        case .added: return ("A", PhasmColors.gitAdded)
+        case .deleted: return ("D", PhasmColors.gitDeleted)
+        case .renamed: return ("R", PhasmColors.accentBlue)
+        case .copied: return ("C", PhasmColors.accentBlue)
+        case .typeChanged: return ("T", PhasmColors.gitModified)
+        case .unmerged: return ("U", PhasmColors.gitDeleted)
+        case .untracked: return ("?", PhasmColors.gitAdded)
+        case nil: return (" ", PhasmColors.textSecondary)
+        }
+    }
+
+    @objc private func actionTapped() {
+        onAction?()
+    }
+}

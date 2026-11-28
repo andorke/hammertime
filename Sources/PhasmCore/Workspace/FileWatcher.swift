@@ -1,0 +1,156 @@
+import CoreServices
+import Foundation
+
+public final class FileWatcher: @unchecked Sendable {
+    public static let defaultIgnoredComponents: Set<String> = [".git", ".build"]
+
+    private final class CallbackBox: @unchecked Sendable {
+        let queue: DispatchQueue
+        let handler: @Sendable ([String]) -> Void
+
+        init(queue: DispatchQueue, handler: @escaping @Sendable ([String]) -> Void) {
+            self.queue = queue
+            self.handler = handler
+        }
+    }
+
+    public let rootURL: URL
+    public let debounceInterval: TimeInterval
+
+    private let onChange: @Sendable ([URL]) -> Void
+    private let queue = DispatchQueue(label: "com.phasm.filewatcher")
+    private var stream: FSEventStreamRef?
+    private var pendingURLs: Set<URL> = []
+    private var debounceWorkItem: DispatchWorkItem?
+    private var isRunning = false
+
+    public init(
+        rootURL: URL,
+        debounceInterval: TimeInterval = 0.15,
+        onChange: @escaping @Sendable ([URL]) -> Void
+    ) {
+        self.rootURL = rootURL.standardizedFileURL
+        self.debounceInterval = max(0, debounceInterval)
+        self.onChange = onChange
+    }
+
+    deinit {
+        stop()
+    }
+
+    public static func shouldIgnore(path: String) -> Bool {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        return url.pathComponents.contains { defaultIgnoredComponents.contains($0) }
+    }
+
+    public static func filterRelevantURLs(from paths: [String]) -> [URL] {
+        var unique: Set<URL> = []
+        for path in paths where !shouldIgnore(path: path) {
+            unique.insert(URL(fileURLWithPath: path).standardizedFileURL)
+        }
+        return unique.sorted { $0.path < $1.path }
+    }
+
+    public func start() {
+        queue.sync {
+            guard !isRunning else { return }
+
+            let box = CallbackBox(queue: queue) { [weak self] paths in
+                self?.enqueue(paths: paths)
+            }
+
+            var context = FSEventStreamContext(
+                version: 0,
+                info: Unmanaged.passRetained(box).toOpaque(),
+                retain: { info in
+                    guard let info else { return nil }
+                    _ = Unmanaged<CallbackBox>.fromOpaque(info).retain()
+                    return info
+                },
+                release: { info in
+                    guard let info else { return }
+                    Unmanaged<CallbackBox>.fromOpaque(info).release()
+                },
+                copyDescription: nil
+            )
+
+            let pathsToWatch = [rootURL.path] as CFArray
+            let flags = FSEventStreamCreateFlags(
+                kFSEventStreamCreateFlagUseCFTypes
+                    | kFSEventStreamCreateFlagFileEvents
+                    | kFSEventStreamCreateFlagNoDefer
+            )
+
+            guard let createdStream = FSEventStreamCreate(
+                kCFAllocatorDefault,
+                { _, clientCallBackInfo, _, eventPaths, _, _ in
+                    guard let clientCallBackInfo else { return }
+                    let box = Unmanaged<CallbackBox>.fromOpaque(clientCallBackInfo).takeUnretainedValue()
+                    let paths = (unsafeBitCast(eventPaths, to: NSArray.self) as? [String]) ?? []
+                    guard !paths.isEmpty else { return }
+                    box.handler(paths)
+                },
+                &context,
+                pathsToWatch,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                0.05,
+                flags
+            ) else {
+                Unmanaged<CallbackBox>.fromOpaque(context.info!).release()
+                return
+            }
+
+            Unmanaged<CallbackBox>.fromOpaque(context.info!).release()
+
+            FSEventStreamSetDispatchQueue(createdStream, queue)
+            if FSEventStreamStart(createdStream) {
+                stream = createdStream
+                isRunning = true
+            } else {
+                FSEventStreamInvalidate(createdStream)
+                FSEventStreamRelease(createdStream)
+            }
+        }
+    }
+
+    public func stop() {
+        queue.sync {
+            debounceWorkItem?.cancel()
+            debounceWorkItem = nil
+            pendingURLs.removeAll()
+
+            guard let activeStream = stream else {
+                isRunning = false
+                return
+            }
+
+            FSEventStreamStop(activeStream)
+            FSEventStreamInvalidate(activeStream)
+            FSEventStreamRelease(activeStream)
+            stream = nil
+            isRunning = false
+        }
+    }
+
+    private func enqueue(paths: [String]) {
+        let filtered = Self.filterRelevantURLs(from: paths)
+        guard !filtered.isEmpty else { return }
+
+        pendingURLs.formUnion(filtered)
+        debounceWorkItem?.cancel()
+
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.flushPending()
+        }
+        debounceWorkItem = workItem
+        queue.asyncAfter(deadline: .now() + debounceInterval, execute: workItem)
+    }
+
+    private func flushPending() {
+        debounceWorkItem = nil
+        guard !pendingURLs.isEmpty else { return }
+        let urls = pendingURLs.sorted { $0.path < $1.path }
+        pendingURLs.removeAll()
+        onChange(urls)
+    }
+}

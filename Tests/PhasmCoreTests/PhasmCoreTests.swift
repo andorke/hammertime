@@ -1,0 +1,1020 @@
+import Foundation
+import Testing
+@testable import PhasmCore
+
+@Suite("PhasmCore")
+struct PhasmCoreTests {
+    @Test("GitStatusParser parses branch metadata and entries")
+    func gitStatusParserParsesBranchAndEntries() {
+        let sample = """
+        # branch.oid 0123456789abcdef
+        # branch.head main
+        # branch.upstream origin/main
+        # branch.ab +2 -1
+        1 M. N... 100644 100644 100644 abcdef1 abcdef2 Sources/App.swift
+        1 .M N... 100644 100644 100644 abcdef1 abcdef2 Sources/File With Spaces.swift
+        2 R. N... 100644 100644 100644 abcdef1 abcdef2 R100 Sources/NewName.swift\tSources/OldName.swift
+        u UU N... 100644 100644 100644 100644 abcdef1 abcdef2 abcdef3 Sources/Conflict.swift
+        ? Notes/todo.md
+        """
+
+        let status = GitStatusParser.parse(sample)
+
+        #expect(status.branch.head == "main")
+        #expect(status.branch.upstream == "origin/main")
+        #expect(status.branch.ahead == 2)
+        #expect(status.branch.behind == 1)
+        #expect(!status.branch.isDetached)
+        #expect(status.totalChangesCount == 5)
+
+        #expect(status.stagedEntries.map(\.path) == [
+            "Sources/App.swift",
+            "Sources/NewName.swift",
+            "Sources/Conflict.swift",
+        ])
+        #expect(status.unstagedEntries.map(\.path) == [
+            "Sources/File With Spaces.swift",
+            "Sources/Conflict.swift",
+        ])
+        #expect(status.untrackedEntries.map(\.path) == ["Notes/todo.md"])
+
+        let renamed = status.entries[2]
+        #expect(renamed.stagedStatus == .renamed)
+        #expect(renamed.originalPath == "Sources/OldName.swift")
+        #expect(status.entries[3].isConflicted)
+    }
+
+    @Test("GitStatusParser detects detached HEAD")
+    func gitStatusParserDetachedHead() {
+        let sample = """
+        # branch.oid deadbeef
+        # branch.head (detached)
+        """
+        let status = GitStatusParser.parse(sample)
+        #expect(status.branch.isDetached)
+        #expect(status.branch.oid == "deadbeef")
+        #expect(status.totalChangesCount == 0)
+    }
+
+    @Test("TerminalLinkDetector matches file links and filters URLs/timestamps")
+    func terminalLinkDetectorMatchesPathsAndFiltersNoise() {
+        let line = "error: Sources/PhasmCore/Workspace/WorkspaceState.swift:42:10 and ./main.rs:7, ignore https://example.com:8080/a.swift:1 and 12:34:56"
+        let links = TerminalLinkDetector.detectLinks(in: line)
+
+        #expect(links.count == 2)
+        #expect(links[0].path == "Sources/PhasmCore/Workspace/WorkspaceState.swift")
+        #expect(links[0].line == 42)
+        #expect(links[0].column == 10)
+
+        #expect(links[1].path == "./main.rs")
+        #expect(links[1].line == 7)
+        #expect(links[1].column == nil)
+    }
+
+    @Test("TerminalFileLink resolves cwd first then repository root")
+    func terminalLinkResolutionPrefersCwdThenRepoRoot() {
+        let link = TerminalFileLink(
+            path: "Sources/File.swift",
+            line: 12,
+            column: nil,
+            range: "Sources/File.swift:12".startIndex..<"Sources/File.swift:12".endIndex
+        )
+        let cwd = URL(fileURLWithPath: "/repo/subdir")
+        let repo = URL(fileURLWithPath: "/repo")
+
+        let resolvedRepoFallback = link.resolve(
+            workingDirectory: cwd,
+            repositoryRoot: repo,
+            fileExists: { $0.path == "/repo/Sources/File.swift" }
+        )
+        #expect(resolvedRepoFallback?.path == "/repo/Sources/File.swift")
+
+        let resolvedCwdMatch = link.resolve(
+            workingDirectory: cwd,
+            repositoryRoot: repo,
+            fileExists: { $0.path == "/repo/subdir/Sources/File.swift" }
+        )
+        #expect(resolvedCwdMatch?.path == "/repo/subdir/Sources/File.swift")
+    }
+
+    @Test("AgentChangeTracker suppresses recent editor saves and tracks agent edits")
+    func agentChangeTrackerSuppressionWindow() {
+        final class MutableClock: @unchecked Sendable {
+            var now: Date
+            init(_ now: Date) { self.now = now }
+        }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 1000))
+        var tracker = AgentChangeTracker(suppressionWindow: 0.5, clock: { clock.now })
+        let fileURL = URL(fileURLWithPath: "/tmp/example.swift")
+
+        tracker.recordEditorSave(for: fileURL)
+        clock.now = clock.now.addingTimeInterval(0.2)
+        #expect(tracker.handleFileSystemEvent(for: fileURL) == .suppressedEditorSave)
+        #expect(!tracker.isAgentTouched(fileURL))
+
+        clock.now = clock.now.addingTimeInterval(1.0)
+        #expect(tracker.handleFileSystemEvent(for: fileURL) == .externalAgentChange)
+        #expect(tracker.isAgentTouched(fileURL))
+        #expect(tracker.agentTouchedURLs == [fileURL.standardizedFileURL])
+    }
+
+    @Test("AgentChangeTracker suppresses repeated FSEvents within window and clears agent touch")
+    func agentChangeTrackerRepeatedSuppressionAndClear() {
+        final class MutableClock: @unchecked Sendable {
+            var now: Date
+            init(_ now: Date) { self.now = now }
+        }
+
+        let clock = MutableClock(Date(timeIntervalSince1970: 2000))
+        var tracker = AgentChangeTracker(suppressionWindow: 0.5, clock: { clock.now })
+        let fileURL = URL(fileURLWithPath: "/tmp/atomic-save.swift")
+        let resolvedURL = fileURL.standardizedFileURL.resolvingSymlinksInPath()
+
+        tracker.recordEditorSave(for: fileURL)
+        clock.now = clock.now.addingTimeInterval(0.1)
+        #expect(tracker.handleFileSystemEvent(for: fileURL) == .suppressedEditorSave)
+        clock.now = clock.now.addingTimeInterval(0.15)
+        #expect(tracker.handleFileSystemEvent(for: resolvedURL) == .suppressedEditorSave)
+        clock.now = clock.now.addingTimeInterval(0.2)
+        #expect(tracker.handleFileSystemEvent(for: fileURL) == .suppressedEditorSave)
+        #expect(!tracker.isAgentTouched(fileURL))
+        #expect(tracker.agentTouchedURLs.isEmpty)
+
+        clock.now = clock.now.addingTimeInterval(0.2)
+        #expect(tracker.handleFileSystemEvent(for: fileURL) == .externalAgentChange)
+        #expect(tracker.isAgentTouched(fileURL))
+        #expect(tracker.agentTouchedURLs == [fileURL.standardizedFileURL])
+
+        tracker.clearAgentTouch(for: resolvedURL)
+        #expect(!tracker.isAgentTouched(fileURL))
+        #expect(tracker.agentTouchedURLs.isEmpty)
+
+        #expect(tracker.handleFileSystemEvent(for: fileURL) == .externalAgentChange)
+        #expect(tracker.isAgentTouched(fileURL))
+        tracker.recordEditorSave(for: fileURL)
+        #expect(!tracker.isAgentTouched(fileURL))
+        #expect(tracker.agentTouchedURLs.isEmpty)
+    }
+
+    @Test("WorkspaceState toggles panes and auto-expands center on openFile")
+    func workspaceStatePaneTogglesAndFileOpen() {
+        var workspace = WorkspaceState(rootURL: URL(fileURLWithPath: "/tmp/project"))
+
+        workspace.toggleLeftPane(mode: .git)
+        #expect(workspace.layout.isLeftVisible)
+        #expect(workspace.layout.sidebarMode == .git)
+
+        workspace.toggleLeftPane(mode: .git)
+        #expect(!workspace.layout.isLeftVisible)
+
+        workspace.toggleCenterPane()
+        #expect(!workspace.layout.isCenterVisible)
+
+        let opened = workspace.openFile(URL(fileURLWithPath: "/tmp/project/main.swift"), line: 15, column: 3)
+        #expect(workspace.layout.isCenterVisible)
+        #expect(workspace.activeEditorTabID == opened.id)
+        #expect(workspace.activeEditorTab?.kind == .file(line: 15, column: 3))
+
+        workspace.toggleRightPane()
+        #expect(!workspace.layout.isRightVisible)
+    }
+
+    @Test("WorkspaceState auto-reloads clean tabs and flags dirty tabs on external change")
+    func externalFileChangeBehaviorCleanVsDirtyTab() {
+        let cleanURL = URL(fileURLWithPath: "/tmp/project/clean.swift")
+        let dirtyURL = URL(fileURLWithPath: "/tmp/project/dirty.swift")
+        let cleanTab = EditorTabItem(fileURL: cleanURL, isDirty: false)
+        let dirtyTab = EditorTabItem(fileURL: dirtyURL, isDirty: true)
+
+        var workspace = WorkspaceState(editorTabs: [cleanTab, dirtyTab])
+
+        #expect(workspace.applyExternalFileChange(at: cleanURL) == .autoReload(tabID: cleanTab.id))
+        #expect(!workspace.editorTabs[0].hasExternalUpdate)
+
+        #expect(workspace.applyExternalFileChange(at: dirtyURL) == .promptConflictBanner(tabID: dirtyTab.id))
+        #expect(workspace.editorTabs[1].hasExternalUpdate)
+    }
+
+    @Test("WorkspaceState opens diffs, closes tabs, and updates dirty state")
+    func workspaceStateDiffAndTabLifecycle() {
+        var workspace = WorkspaceState(rootURL: URL(fileURLWithPath: "/tmp/project"))
+        let fileURL = URL(fileURLWithPath: "/tmp/project/App.swift")
+
+        let diffTab = workspace.openDiff(fileURL, staged: false)
+        #expect(workspace.activeEditorTabID == diffTab.id)
+        #expect(diffTab.title == "App.swift (Diff)")
+
+        let sameDiffTab = workspace.openDiff(fileURL, staged: false)
+        #expect(sameDiffTab.id == diffTab.id)
+        #expect(workspace.editorTabs.count == 1)
+
+        let fileTab = workspace.openFile(fileURL)
+        #expect(workspace.editorTabs.count == 2)
+        workspace.markTabDirty(id: fileTab.id, isDirty: true)
+        #expect(workspace.editorTabs[1].isDirty)
+
+        workspace.markTabDirty(id: fileTab.id, isDirty: false)
+        #expect(!workspace.editorTabs[1].isDirty)
+
+        workspace.closeEditorTab(id: fileTab.id)
+        #expect(workspace.editorTabs.count == 1)
+        #expect(workspace.activeEditorTabID == diffTab.id)
+    }
+
+    @Test("FileTreeScanner sorts directories before files, loads lazily, and ignores build/git entries")
+    func fileTreeScannerSortingLazyAndIgnore() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-tree-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        for ignored in [".git", ".build", ".swiftpm", "node_modules"] {
+            try FileManager.default.createDirectory(
+                at: tempRoot.appendingPathComponent(ignored),
+                withIntermediateDirectories: true
+            )
+        }
+        try Data().write(to: tempRoot.appendingPathComponent(".DS_Store"))
+
+        let subDir = tempRoot.appendingPathComponent("betaDir")
+        let alphaDir = tempRoot.appendingPathComponent("AlphaDir")
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: alphaDir, withIntermediateDirectories: true)
+        try Data("nested".utf8).write(to: subDir.appendingPathComponent("nested.swift"))
+
+        try Data("a".utf8).write(to: tempRoot.appendingPathComponent("aFile.txt"))
+        try Data("B".utf8).write(to: tempRoot.appendingPathComponent("BFile.txt"))
+
+        var root = FileTreeScanner.rootNode(at: tempRoot)
+        let children = try #require(root.children)
+
+        #expect(children.map(\.name) == ["AlphaDir", "betaDir", "aFile.txt", "BFile.txt"])
+        #expect(children.map(\.isDirectory) == [true, true, false, false])
+        #expect(children[1].children == nil)
+
+        var betaNode = children[1]
+        FileTreeScanner.loadChildren(for: &betaNode)
+        #expect(betaNode.children?.map(\.name) == ["nested.swift"])
+        root.children?[1] = betaNode
+        #expect(root.children?[1].children?.count == 1)
+    }
+
+    @Test("GitDiffParser parses hunks, line numbers, and builds single-hunk patches")
+    func gitDiffParserParsesAndBuildsPatch() throws {
+        let rawDiff = """
+        diff --git a/Sources/App.swift b/Sources/App.swift
+        index 1111111..2222222 100644
+        --- a/Sources/App.swift
+        +++ b/Sources/App.swift
+        @@ -1,4 +1,5 @@
+         import Foundation
+        -let old = 1
+        +let new = 2
+        +let extra = 3
+         let tail = true
+        @@ -10,2 +11,3 @@
+         func end() {
+        +    print("done")
+         }
+        """
+
+        let fileDiff = try #require(GitDiffParser.parseSingle(rawDiff))
+        #expect(fileDiff.oldPath == "Sources/App.swift")
+        #expect(fileDiff.newPath == "Sources/App.swift")
+        #expect(fileDiff.hunks.count == 2)
+
+        let first = fileDiff.hunks[0]
+        #expect(first.oldStart == 1)
+        #expect(first.oldCount == 4)
+        #expect(first.newStart == 1)
+        #expect(first.newCount == 5)
+        #expect(first.lines.count == 5)
+        #expect(first.lines[0].kind == .context)
+        #expect(first.lines[0].oldLineNumber == 1)
+        #expect(first.lines[0].newLineNumber == 1)
+        #expect(first.lines[1].kind == .deleted)
+        #expect(first.lines[1].oldLineNumber == 2)
+        #expect(first.lines[1].newLineNumber == nil)
+        #expect(first.lines[2].kind == .added)
+        #expect(first.lines[2].oldLineNumber == nil)
+        #expect(first.lines[2].newLineNumber == 2)
+
+        let patch = try #require(fileDiff.buildPatch(for: 1))
+        #expect(patch.contains("--- a/Sources/App.swift"))
+        #expect(patch.contains("+++ b/Sources/App.swift"))
+        #expect(patch.contains("@@ -10,2 +11,3 @@"))
+        #expect(!patch.contains("@@ -1,4 +1,5 @@"))
+        #expect(patch.hasSuffix("\n"))
+    }
+
+    @Test("GitDiffHunk sideBySideRows pairs context, balanced blocks, surplus deletions, and surplus additions")
+    func gitDiffHunkSideBySideRows() {
+        let contextLine = GitDiffLine(kind: .context, content: "let a = 1", oldLineNumber: 1, newLineNumber: 1)
+        let del1 = GitDiffLine(kind: .deleted, content: "let b = 2", oldLineNumber: 2, newLineNumber: nil)
+        let del2 = GitDiffLine(kind: .deleted, content: "let c = 3", oldLineNumber: 3, newLineNumber: nil)
+        let add1 = GitDiffLine(kind: .added, content: "let b = 20", oldLineNumber: nil, newLineNumber: 2)
+        let add2 = GitDiffLine(kind: .added, content: "let c = 30", oldLineNumber: nil, newLineNumber: 3)
+        let add3 = GitDiffLine(kind: .added, content: "let d = 40", oldLineNumber: nil, newLineNumber: 4)
+        let delOnly = GitDiffLine(kind: .deleted, content: "let e = 5", oldLineNumber: 4, newLineNumber: nil)
+        let delOnly2 = GitDiffLine(kind: .deleted, content: "let f = 6", oldLineNumber: 5, newLineNumber: nil)
+        let tailContext = GitDiffLine(kind: .context, content: "let g = 7", oldLineNumber: 6, newLineNumber: 5)
+        let standaloneAdd = GitDiffLine(kind: .added, content: "let h = 8", oldLineNumber: nil, newLineNumber: 6)
+
+        let hunk = GitDiffHunk(
+            header: "@@ -1,6 +1,6 @@",
+            oldStart: 1,
+            oldCount: 6,
+            newStart: 1,
+            newCount: 6,
+            lines: [
+                contextLine,
+                del1, del2, add1, add2, add3,
+                delOnly, delOnly2,
+                tailContext,
+                standaloneAdd,
+            ]
+        )
+
+        let rows = hunk.sideBySideRows()
+        #expect(rows == [
+            GitSideBySideRow(left: contextLine, right: contextLine),
+            GitSideBySideRow(left: del1, right: add1),
+            GitSideBySideRow(left: del2, right: add2),
+            GitSideBySideRow(left: nil, right: add3),
+            GitSideBySideRow(left: delOnly, right: nil),
+            GitSideBySideRow(left: delOnly2, right: nil),
+            GitSideBySideRow(left: tailContext, right: tailContext),
+            GitSideBySideRow(left: nil, right: standaloneAdd),
+        ])
+    }
+
+    @Test("GitService executes status, stage, diff, applyPatch, commit, and branch switching")
+    func gitServiceTempRepoIntegration() async throws {
+        let repoURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-git-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: repoURL) }
+
+        try runShellGit(["init", "-b", "main"], in: repoURL)
+        try runShellGit(["config", "user.name", "Phasm Test"], in: repoURL)
+        try runShellGit(["config", "user.email", "test@phasm.local"], in: repoURL)
+
+        let fileURL = repoURL.appendingPathComponent("notes.txt")
+        let initialLines = (1...20).map { "line \($0)" }.joined(separator: "\n") + "\n"
+        try Data(initialLines.utf8).write(to: fileURL)
+
+        let service = GitService()
+        try await service.stage(in: repoURL, path: "notes.txt")
+        try await service.commit(in: repoURL, message: "initial commit")
+
+        var modified = (1...20).map { "line \($0)" }
+        modified[1] = "line 2 edited"
+        modified[17] = "line 18 edited"
+        try Data((modified.joined(separator: "\n") + "\n").utf8).write(to: fileURL)
+
+        let statusBefore = try await service.status(in: repoURL)
+        #expect(statusBefore.branch.head == "main")
+        #expect(statusBefore.unstagedEntries.map(\.path) == ["notes.txt"])
+
+        let unstagedRaw = try await service.diff(in: repoURL, path: "notes.txt", staged: false)
+        let parsed = try #require(GitDiffParser.parseSingle(unstagedRaw))
+        #expect(parsed.hunks.count == 2)
+
+        let firstHunkPatch = try #require(parsed.buildPatch(for: 0))
+        try await service.applyPatch(in: repoURL, patch: firstHunkPatch, cached: true, reverse: false)
+
+        let stagedRaw = try await service.diff(in: repoURL, path: "notes.txt", staged: true)
+        let stagedParsed = try #require(GitDiffParser.parseSingle(stagedRaw))
+        #expect(stagedParsed.hunks.count == 1)
+        #expect(stagedRaw.contains("line 2 edited"))
+        #expect(!stagedRaw.contains("line 18 edited"))
+
+        try await service.commit(in: repoURL, message: "partial stage commit")
+        let remainingDiff = try await service.diff(in: repoURL, path: "notes.txt", staged: false)
+        let remainingParsed = try #require(GitDiffParser.parseSingle(remainingDiff))
+        let remainingPatch = try #require(remainingParsed.buildPatch(for: 0))
+        try await service.applyPatch(in: repoURL, patch: remainingPatch, cached: false, reverse: true)
+
+        let statusClean = try await service.status(in: repoURL)
+        #expect(statusClean.totalChangesCount == 0)
+
+        try runShellGit(["branch", "feature/ui"], in: repoURL)
+        let branches = try await service.branches(in: repoURL)
+        #expect(Set(branches) == ["main", "feature/ui"])
+
+        try await service.switchBranch(in: repoURL, name: "feature/ui")
+        let switchedStatus = try await service.status(in: repoURL)
+        #expect(switchedStatus.branch.head == "feature/ui")
+    }
+
+    @Test("FileWatcher filters .git and .build paths and debounces live directory events")
+    func fileWatcherFilteringAndLiveDebounce() async throws {
+        #expect(FileWatcher.shouldIgnore(path: "/repo/.git/index"))
+        #expect(FileWatcher.shouldIgnore(path: "/repo/.build/debug/Phasm"))
+        #expect(!FileWatcher.shouldIgnore(path: "/repo/Sources/App.swift"))
+
+        let filtered = FileWatcher.filterRelevantURLs(from: [
+            "/repo/.git/HEAD",
+            "/repo/.build/checkouts/foo.swift",
+            "/repo/Sources/Main.swift",
+            "/repo/Sources/Main.swift",
+        ])
+        #expect(filtered == [URL(fileURLWithPath: "/repo/Sources/Main.swift").standardizedFileURL])
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-watch-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempDir.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        final class EventCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var batches: [[URL]] = []
+            func append(_ urls: [URL]) {
+                lock.lock()
+                batches.append(urls)
+                lock.unlock()
+            }
+            var allPaths: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return batches.flatMap { $0.map(\.lastPathComponent) }
+            }
+        }
+
+        let capture = EventCapture()
+        let watcher = FileWatcher(rootURL: tempDir, debounceInterval: 0.1) { urls in
+            capture.append(urls)
+        }
+        watcher.start()
+        defer { watcher.stop() }
+
+        try await Task.sleep(for: .milliseconds(100))
+        try Data("ignored".utf8).write(to: tempDir.appendingPathComponent(".git/HEAD"))
+        try Data("hello".utf8).write(to: tempDir.appendingPathComponent("hello.swift"))
+
+        for _ in 0..<20 {
+            if capture.allPaths.contains("hello.swift") {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        let observed = capture.allPaths
+        #expect(observed.contains("hello.swift"))
+        #expect(!observed.contains("HEAD"))
+    }
+
+    @Test("PhasmConfigLoader parses comments, sections, numbers, arrays, and overrides global with .phasm.toml")
+    func phasmConfigLoaderParsesAndOverrides() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-config-\(UUID().uuidString)")
+        let projectDir = tempDir.appendingPathComponent("repo")
+        try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let globalURL = tempDir.appendingPathComponent("global.toml")
+        let globalTOML = """
+        # Global config
+        theme = "dark" # inline comment
+        left_sidebar_width = 280.5
+
+        [editor]
+        font_name = "Menlo"
+        font_size = 15
+        tab_width = 2
+        large_file_threshold_bytes = 524_288
+
+        [files]
+        ignored_directories = [
+          ".git",
+          ".build", # skip build artifacts
+          "DerivedData",
+        ]
+        """
+        try Data(globalTOML.utf8).write(to: globalURL)
+
+        let projectTOML = """
+        theme = "light"
+        right_terminal_width = 480
+
+        [editor]
+        font_size = 16.5
+        """
+        try Data(projectTOML.utf8).write(to: projectDir.appendingPathComponent(".phasm.toml"))
+
+        let config = PhasmConfigLoader.load(globalURL: globalURL, projectRoot: projectDir)
+        #expect(config.theme == .light)
+        #expect(config.editorFontName == "Menlo")
+        #expect(config.editorFontSize == 16.5)
+        #expect(config.tabWidth == 2)
+        #expect(config.leftSidebarWidth == 280.5)
+        #expect(config.rightTerminalWidth == 480)
+        #expect(config.ignoredDirectories == [".git", ".build", "DerivedData"])
+        #expect(config.largeFileThresholdBytes == 524_288)
+
+        let missingConfig = PhasmConfigLoader.load(
+            globalURL: tempDir.appendingPathComponent("missing.toml"),
+            projectRoot: tempDir.appendingPathComponent("missing-repo")
+        )
+        #expect(missingConfig == PhasmConfig())
+    }
+
+    @Test("ProjectFileIndex skips ignored directories and FuzzyMatcher ranks boundary hits above loose matches")
+    func projectFileIndexAndFuzzyMatcherRanking() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-index-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempRoot.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempRoot.appendingPathComponent(".build/debug"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempRoot.appendingPathComponent("Sources/Workspace"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempRoot.appendingPathComponent("Sources/Misc"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("git".utf8).write(to: tempRoot.appendingPathComponent(".git/config"))
+        try Data("bin".utf8).write(to: tempRoot.appendingPathComponent(".build/debug/Phasm"))
+        try Data("ws".utf8).write(to: tempRoot.appendingPathComponent("Sources/Workspace/WorkspaceState.swift"))
+        try Data("loose".utf8).write(to: tempRoot.appendingPathComponent("Sources/Misc/bowser_test.swift"))
+        try Data("ftn".utf8).write(to: tempRoot.appendingPathComponent("Sources/Workspace/FileTreeNode.swift"))
+        try Data("aft".utf8).write(to: tempRoot.appendingPathComponent("Sources/Misc/afternoon.swift"))
+
+        let entries = ProjectFileIndex.collectFiles(in: tempRoot)
+        let paths = entries.map(\.relativePath)
+        #expect(paths.contains("Sources/Workspace/WorkspaceState.swift"))
+        #expect(paths.contains("Sources/Workspace/FileTreeNode.swift"))
+        #expect(!paths.contains(".git/config"))
+        #expect(!paths.contains(".build/debug/Phasm"))
+
+        let wsRanked = FuzzyMatcher.filterAndRank(query: "ws", entries: entries)
+        #expect(wsRanked.first?.fileName == "WorkspaceState.swift")
+
+        let ftnRanked = FuzzyMatcher.filterAndRank(query: "ftn", entries: entries)
+        #expect(ftnRanked.first?.fileName == "FileTreeNode.swift")
+
+        let boundaryScore = try #require(FuzzyMatcher.score(query: "ftn", candidate: "FileTreeNode.swift"))
+        let looseScore = try #require(FuzzyMatcher.score(query: "ftn", candidate: "afternoon.swift"))
+        #expect(boundaryScore > looseScore)
+    }
+
+    @Test("WorkspaceState tracks deduplicated recent files and combines recentAndAgentFiles")
+    func workspaceStateRecentAndAgentFiles() {
+        var workspace = WorkspaceState(rootURL: URL(fileURLWithPath: "/tmp/project"))
+        let fileA = URL(fileURLWithPath: "/tmp/project/A.swift")
+        let fileB = URL(fileURLWithPath: "/tmp/project/B.swift")
+        let fileC = URL(fileURLWithPath: "/tmp/project/C.swift")
+
+        workspace.openFile(fileA)
+        workspace.openFile(fileB)
+        workspace.openFile(fileA)
+        #expect(workspace.recentFileURLs == [fileA.standardizedFileURL, fileB.standardizedFileURL])
+
+        _ = workspace.applyExternalFileChange(at: fileC)
+        _ = workspace.applyExternalFileChange(at: fileB)
+
+        let combined = workspace.recentAndAgentFiles()
+        #expect(combined.map(\.url) == [
+            fileB.standardizedFileURL,
+            fileC.standardizedFileURL,
+            fileA.standardizedFileURL,
+        ])
+        #expect(combined.map(\.isAgentTouched) == [true, true, false])
+    }
+
+    @Test("WorkspaceState splits and closes terminal panes and tabs")
+    func workspaceStateTerminalSplitsAndTabs() {
+        let cwd = URL(fileURLWithPath: "/tmp/project")
+        let initial = TerminalSession(title: "zsh 1", workingDirectory: cwd)
+        var workspace = WorkspaceState(
+            rootURL: cwd,
+            terminalSessions: [initial],
+            activeTerminalSessionID: initial.id
+        )
+
+        let secondTab = workspace.addTerminalSession(workingDirectory: cwd)
+        #expect(workspace.terminalSessions.count == 2)
+        #expect(workspace.activeTerminalSessionID == secondTab.id)
+
+        let splitLeaf = workspace.splitTerminalSession(
+            tabID: secondTab.id,
+            targetLeafID: secondTab.id,
+            axis: .vertical
+        )
+        #expect(splitLeaf != nil)
+        #expect(workspace.terminalSessions[1].splitRoot.leafSessionIDs == [secondTab.id, splitLeaf!])
+
+        let closeSplitOutcome = workspace.closeTerminalLeaf(tabID: secondTab.id, leafID: splitLeaf!)
+        #expect(closeSplitOutcome == .closedLeaf(tabID: secondTab.id, nextFocusLeafID: secondTab.id))
+        #expect(workspace.terminalSessions[1].splitRoot == .leaf(sessionID: secondTab.id))
+
+        let closeTabOutcome = workspace.closeTerminalLeaf(tabID: secondTab.id, leafID: secondTab.id)
+        #expect(closeTabOutcome == .closedTab(closedTabID: secondTab.id, nextActiveTabID: initial.id))
+        #expect(workspace.terminalSessions.count == 1)
+        #expect(workspace.activeTerminalSessionID == initial.id)
+    }
+
+    @Test("RipgrepJSONParser parses matches, ignores non-match events and malformed lines")
+    func ripgrepJSONParserParsesAndFilters() {
+        let rootURL = URL(fileURLWithPath: "/tmp/phasm-repo")
+        let ndjson = """
+        {"type":"begin","data":{"path":{"text":"Sources/App.swift"}}}
+        not valid json
+        {"type":"match","data":{"path":{"text":"Sources/App.swift"},"lines":{"text":"    let needle = 42\\n"},"line_number":18,"submatches":[{"match":{"text":"needle"},"start":8,"end":14}]}}
+        {"type":"match","data":{"path":{"text":"./README.md"},"lines":{"text":"needle in docs\\r\\n"},"line_number":3,"submatches":[{"match":{"text":"needle"},"start":0,"end":6}]}}
+        {"type":"match","data":{"path":{"text":""},"lines":{"text":"skip"},"line_number":1}}
+        {"type":"context","data":{"path":{"text":"Sources/App.swift"},"lines":{"text":"other"},"line_number":19}}
+        {"type":"summary","data":{"stats":{"matches":2}}}
+        """
+
+        let matches = RipgrepJSONParser.parse(output: ndjson, rootURL: rootURL)
+        #expect(matches.count == 2)
+
+        #expect(matches[0].url == rootURL.appendingPathComponent("Sources/App.swift").standardizedFileURL)
+        #expect(matches[0].relativePath == "Sources/App.swift")
+        #expect(matches[0].line == 18)
+        #expect(matches[0].column == 9)
+        #expect(matches[0].lineText == "    let needle = 42")
+
+        #expect(matches[1].url == rootURL.appendingPathComponent("README.md").standardizedFileURL)
+        #expect(matches[1].relativePath == "README.md")
+        #expect(matches[1].line == 3)
+        #expect(matches[1].column == 1)
+        #expect(matches[1].lineText == "needle in docs")
+    }
+
+    @Test("RipgrepSearchService searches temporary directory and respects ignored directories")
+    func ripgrepSearchServiceIntegration() async throws {
+        guard RipgrepSearchService.findRipgrepExecutable() != nil else {
+            return
+        }
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-rg-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(
+            at: tempRoot.appendingPathComponent("Sources"),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: tempRoot.appendingPathComponent(".build"),
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        try Data("alpha\nlet searchNeedle = 123\nomega\n".utf8)
+            .write(to: tempRoot.appendingPathComponent("Sources/Sample.swift"))
+        try Data("let searchNeedle = 999\n".utf8)
+            .write(to: tempRoot.appendingPathComponent(".build/Ignored.swift"))
+
+        let service = RipgrepSearchService()
+        let matches = try await service.search(
+            query: "searchNeedle",
+            in: tempRoot,
+            ignoredDirectories: [".build", ".git"]
+        )
+
+        #expect(matches.count == 1)
+        #expect(matches[0].relativePath == "Sources/Sample.swift")
+        #expect(matches[0].line == 2)
+        #expect(matches[0].column == 5)
+        #expect(matches[0].lineText == "let searchNeedle = 123")
+
+        let emptyMatches = try await service.search(query: "noSuchSymbolAnywhere", in: tempRoot)
+        #expect(emptyMatches.isEmpty)
+    }
+
+    @Test("RipgrepSearchService resolves rg from PATH, standard fallbacks, login shell PATH, or nil")
+    func ripgrepExecutableResolutionOrder() {
+        let fromPath = RipgrepSearchService.findRipgrepExecutable(
+            environment: ["PATH": "/custom/bin:/opt/homebrew/bin"],
+            isExecutableFile: { $0 == "/custom/bin/rg" || $0 == "/opt/homebrew/bin/rg" },
+            loginShellPathProvider: {
+                Issue.record("loginShellPathProvider should not be called when rg is in PATH")
+                return nil
+            }
+        )
+        #expect(fromPath == URL(fileURLWithPath: "/custom/bin/rg"))
+
+        let fromFallback = RipgrepSearchService.findRipgrepExecutable(
+            environment: ["PATH": "/empty/bin", "HOME": "/Users/tester"],
+            isExecutableFile: { $0 == "/Users/tester/.cargo/bin/rg" },
+            loginShellPathProvider: {
+                Issue.record("loginShellPathProvider should not be called when rg is in fallback directories")
+                return nil
+            }
+        )
+        #expect(fromFallback == URL(fileURLWithPath: "/Users/tester/.cargo/bin/rg"))
+
+        let fromLoginShell = RipgrepSearchService.findRipgrepExecutable(
+            environment: ["PATH": "/usr/bin"],
+            isExecutableFile: { $0 == "/opt/mise/shims/rg" },
+            loginShellPathProvider: { "/usr/bin:/opt/mise/shims" }
+        )
+        #expect(fromLoginShell == URL(fileURLWithPath: "/opt/mise/shims/rg"))
+
+        let missing = RipgrepSearchService.findRipgrepExecutable(
+            environment: ["PATH": "/empty/bin"],
+            isExecutableFile: { _ in false },
+            loginShellPathProvider: { "/also/empty" }
+        )
+        #expect(missing == nil)
+    }
+
+    @Test("TerminalLinkDetector picks link around column and parses file URLs")
+    func terminalLinkDetectorAroundColumnAndFileURLs() {
+        let row = "first Sources/A.swift:10:2 then Sources/B.swift:25:7 end"
+        let firstStart = row.distance(from: row.startIndex, to: row.range(of: "Sources/A.swift:10:2")!.lowerBound)
+        let secondStart = row.distance(from: row.startIndex, to: row.range(of: "Sources/B.swift:25:7")!.lowerBound)
+
+        let hitFirst = TerminalLinkDetector.detectLink(in: row, aroundColumn: firstStart + 3)
+        #expect(hitFirst?.path == "Sources/A.swift")
+        #expect(hitFirst?.line == 10)
+        #expect(hitFirst?.column == 2)
+
+        let hitSecond = TerminalLinkDetector.detectLink(in: row, aroundColumn: secondStart + 4)
+        #expect(hitSecond?.path == "Sources/B.swift")
+        #expect(hitSecond?.line == 25)
+        #expect(hitSecond?.column == 7)
+
+        let hitFallback = TerminalLinkDetector.detectLink(in: row, aroundColumn: -1)
+        #expect(hitFallback?.path == "Sources/A.swift")
+
+        let parsedFragment = TerminalLinkDetector.parseFileURL("file:///tmp/Sources/App.swift#L42:9")
+        #expect(parsedFragment?.path == "/tmp/Sources/App.swift")
+        #expect(parsedFragment?.line == 42)
+        #expect(parsedFragment?.column == 9)
+
+        let parsedColon = TerminalLinkDetector.parseFileURL("file:///tmp/Sources/App.swift:15:3")
+        #expect(parsedColon?.path == "/tmp/Sources/App.swift")
+        #expect(parsedColon?.line == 15)
+        #expect(parsedColon?.column == 3)
+
+        let parsedPlain = TerminalLinkDetector.parseFileURL("file://localhost/tmp/My%20File.swift")
+        #expect(parsedPlain?.path == "/tmp/My File.swift")
+        #expect(parsedPlain?.line == nil)
+        #expect(parsedPlain?.column == nil)
+
+        #expect(TerminalLinkDetector.parseFileURL("https://example.com/a.swift:1") == nil)
+    }
+
+    @Test("PhasmConfigLoader provides default agents and overrides or extends via [[agents]]")
+    func phasmConfigLoaderAgentsParsing() {
+        let defaults = PhasmConfig()
+        #expect(defaults.agents.map(\.name) == ["Claude Code", "Codex", "Gemini CLI", "OpenCode"])
+        #expect(defaults.agents.map(\.command) == ["claude", "codex", "gemini", "opencode"])
+
+        let toml = """
+        theme = "dark"
+
+        [[agents]]
+        name = "Claude Code"
+        command = "claude --model opus"
+
+        [[agents]]
+        name = "Aider"
+        command = "aider --watch"
+
+        [[agents]]
+        name = "Incomplete"
+
+        [editor]
+        tab_width = 2
+        """
+
+        let parsed = PhasmConfigLoader.parse(toml)
+        #expect(parsed.theme == .dark)
+        #expect(parsed.tabWidth == 2)
+        #expect(parsed.agents.count == 5)
+        #expect(parsed.agents[0].name == "Claude Code")
+        #expect(parsed.agents[0].command == "claude --model opus")
+        #expect(parsed.agents[1].command == "codex")
+        #expect(parsed.agents[4].name == "Aider")
+        #expect(parsed.agents[4].command == "aider --watch")
+    }
+
+    @Test("MainPaneNode splits groups, selects tabs, closes tabs, and collapses empty split branches")
+    func mainPaneNodeSplitSelectCloseAndCollapse() {
+        let fileA = MainTabItem(fileURL: URL(fileURLWithPath: "/tmp/A.swift"), kind: .file())
+        let fileB = MainTabItem(fileURL: URL(fileURLWithPath: "/tmp/B.swift"), kind: .file())
+        let diffB = MainTabItem(fileURL: URL(fileURLWithPath: "/tmp/B.swift"), kind: .diff(staged: false))
+
+        let rootGroup = MainTabGroup(tabs: [fileA])
+        var root = MainPaneNode.tabs(rootGroup)
+
+        #expect(root.allTabGroups.count == 1)
+        #expect(root.tab(withID: fileA.id)?.title == "A.swift")
+
+        let secondGroupID = root.splitGroup(id: rootGroup.id, axis: .vertical, newTab: fileB, ratio: 0.6)
+        #expect(root.allTabGroups.count == 2)
+        #expect(root.group(for: secondGroupID)?.activeTabID == fileB.id)
+
+        root.openTab(diffB, in: secondGroupID)
+        #expect(root.group(for: secondGroupID)?.tabs.count == 2)
+        #expect(root.group(for: secondGroupID)?.activeTabID == diffB.id)
+
+        root.selectTab(id: fileB.id, in: secondGroupID)
+        #expect(root.group(for: secondGroupID)?.activeTabID == fileB.id)
+
+        let closedFirst = root.closeTab(id: fileB.id, in: secondGroupID)
+        #expect(closedFirst)
+        #expect(root.group(for: secondGroupID)?.tabs.map(\.id) == [diffB.id])
+        #expect(root.group(for: secondGroupID)?.activeTabID == diffB.id)
+
+        // Closing last tab in secondGroup collapses the split back to rootGroup
+        let closedSecond = root.closeTab(id: diffB.id, in: secondGroupID)
+        #expect(closedSecond)
+        #expect(root.allTabGroups.count == 1)
+        #expect(root.group(for: rootGroup.id)?.tabs.map(\.id) == [fileA.id])
+
+        // Closing last tab at root keeps an empty MainTabGroup
+        let closedRoot = root.closeTab(id: fileA.id, in: rootGroup.id)
+        #expect(closedRoot)
+        #expect(root.allTabGroups.count == 1)
+        #expect(root.allTabGroups[0].tabs.isEmpty)
+        #expect(root.allTabGroups[0].activeTabID == nil)
+    }
+
+    @Test("AppWorkspaceState manages multi-workspace switching, terminal works, project tree, and per-workspace agent tracking")
+    func appWorkspaceStateMultiWorkspaceAndTerminalWorks() {
+        let repoA = URL(fileURLWithPath: "/tmp/repo-a")
+        let repoB = URL(fileURLWithPath: "/tmp/repo-b")
+        var state = AppWorkspaceState()
+
+        #expect(state.visibleSections == Set(SidebarSection.allCases))
+        state.toggleSection(.terminals)
+        #expect(state.isSidebarVisible)
+        #expect(state.visibleSections == [.workspaces, .git])
+        state.toggleSection(.workspaces)
+        #expect(state.isSidebarVisible)
+        #expect(state.visibleSections == [.git])
+        // Hiding last visible section collapses sidebar while preserving visibleSections
+        state.toggleSection(.git)
+        #expect(!state.isSidebarVisible)
+        #expect(state.visibleSections == [.git])
+        // Collapse toggle restores preserved visibleSections
+        state.toggleSidebarCollapse()
+        #expect(state.isSidebarVisible)
+        #expect(state.visibleSections == [.git])
+        // Clicking section while collapsed opens only that section
+        state.toggleSidebarCollapse()
+        #expect(!state.isSidebarVisible)
+        state.toggleSection(.terminals)
+        #expect(state.isSidebarVisible)
+        #expect(state.visibleSections == [.terminals])
+        #expect(state.focusedSection == .terminals)
+        // openOnlySection selects single section and expands sidebar
+        state.openOnlySection(.workspaces)
+        #expect(state.isSidebarVisible)
+        #expect(state.visibleSections == [.workspaces])
+        #expect(state.focusedSection == .workspaces)
+
+        let wsA = state.addOrSelectWorkspace(rootURL: repoA)
+        let wsB = state.addOrSelectWorkspace(rootURL: repoB)
+        #expect(state.workspaces.count == 2)
+        #expect(state.activeWorkspaceID == wsB.id)
+
+        // Deduplicates existing workspace
+        let reselectedA = state.addOrSelectWorkspace(rootURL: repoA)
+        #expect(reselectedA.id == wsA.id)
+        #expect(state.workspaces.count == 2)
+        #expect(state.activeWorkspaceID == wsA.id)
+
+        // Open project tree and terminal in workspace A
+        let treeTabA = state.workspaces[0].openProjectTree()
+        #expect(treeTabA.kind == .projectTree)
+        #expect(treeTabA.title == "Files")
+        let sameTreeTabA = state.workspaces[0].openProjectTree()
+        #expect(sameTreeTabA.id == treeTabA.id)
+
+        let sessionA = TerminalSession(
+            title: "claude",
+            workingDirectory: repoA,
+            foregroundProcess: "claude",
+            activity: .running,
+            lastCommandDurationNanos: 1_500_000_000,
+            lastExitCode: 0
+        )
+        let termTabA = state.workspaces[0].openTerminal(sessionA)
+
+        // Open terminal in workspace B inside a split group
+        let sessionB = TerminalSession(
+            title: "codex",
+            workingDirectory: repoB,
+            foregroundProcess: "codex",
+            activity: .bell,
+            lastCommandDurationNanos: 2_000_000_000,
+            lastExitCode: 1
+        )
+        let termTabB = MainTabItem(fileURL: repoB, kind: .terminal(sessionB))
+        let splitGroupB = state.workspaces[1].splitGroup(axis: .vertical, newTab: termTabB)
+        #expect(state.workspaces[1].activeGroupID == splitGroupB)
+
+        // Cross-workspace terminal works listing
+        let works = state.allTerminalWorks()
+        #expect(works.count == 2)
+        #expect(works[0].workspaceID == wsA.id)
+        #expect(works[0].tabID == termTabA.id)
+        #expect(works[0].lastCommandDurationNanos == 1_500_000_000)
+        #expect(works[0].lastExitCode == 0)
+        #expect(works[1].workspaceID == wsB.id)
+        #expect(works[1].tabID == termTabB.id)
+        #expect(works[1].groupID == splitGroupB)
+        #expect(works[1].lastExitCode == 1)
+
+        // Focus terminal in workspace B switches active workspace & group tab
+        state.selectWorkspace(id: wsA.id)
+        #expect(state.activeWorkspaceID == wsA.id)
+        state.focusTerminal(tabID: termTabB.id, in: wsB.id)
+        #expect(state.activeWorkspaceID == wsB.id)
+        #expect(state.activeWorkspace?.mainPaneRoot.group(for: splitGroupB)?.activeTabID == termTabB.id)
+
+        // Per-workspace AgentChangeTracker reactivity
+        let cleanFileA = repoA.appendingPathComponent("Clean.swift")
+        let dirtyFileB = repoB.appendingPathComponent("Dirty.swift")
+        let cleanTab = state.workspaces[0].openFile(cleanFileA)
+        let dirtyTab = state.workspaces[1].openFile(dirtyFileB)
+        state.workspaces[1].mainPaneRoot.updateTab(id: dirtyTab.id) { $0.isDirty = true }
+
+        #expect(state.workspaces[0].applyExternalFileChange(at: cleanFileA) == .autoReload(tabID: cleanTab.id))
+        #expect(state.workspaces[1].applyExternalFileChange(at: dirtyFileB) == .promptConflictBanner(tabID: dirtyTab.id))
+        #expect(state.workspaces[0].agentTracker.isAgentTouched(cleanFileA))
+        #expect(!state.workspaces[0].agentTracker.isAgentTouched(dirtyFileB))
+        #expect(state.workspaces[1].agentTracker.isAgentTouched(dirtyFileB))
+
+        // Removing active workspace selects remaining workspace
+        state.removeWorkspace(id: wsB.id)
+        #expect(state.workspaces.count == 1)
+        #expect(state.activeWorkspaceID == wsA.id)
+    }
+
+    @Test("WorkspaceContext updates terminal sessions, splits/closes terminal leaves, and tracks dirty state")
+    func workspaceContextTerminalLeafAndDirtyHelpers() {
+        let repo = URL(fileURLWithPath: "/tmp/repo-helpers")
+        var state = AppWorkspaceState()
+        let ws = state.addOrSelectWorkspace(rootURL: repo)
+
+        let session = TerminalSession(
+            title: "Claude Code",
+            workingDirectory: repo,
+            foregroundProcess: "claude",
+            activity: .running,
+            initialCommand: "claude"
+        )
+        let termTab = MainTabItem(fileURL: repo, kind: .terminal(session))
+        state.updateActiveWorkspace { context in
+            context.openTab(termTab)
+        }
+
+        let fileURL = repo.appendingPathComponent("Main.swift")
+        state.updateActiveWorkspace { context in
+            let fileTab = context.openFile(fileURL)
+            context.markTabDirty(id: fileTab.id, isDirty: true)
+            #expect(context.activeTab?.isDirty == true)
+            _ = context.applyExternalFileChange(at: fileURL)
+            #expect(context.activeTab?.hasExternalUpdate == true)
+            context.clearExternalUpdate(id: fileTab.id)
+            #expect(context.activeTab?.hasExternalUpdate == false)
+            context.markTabDirty(id: fileTab.id, isDirty: false)
+            #expect(context.activeTab?.isDirty == false)
+        }
+
+        state.updateWorkspace(id: ws.id) { context in
+            let newLeaf = context.splitTerminalLeaf(tabID: termTab.id, targetLeafID: session.id, axis: .vertical)
+            #expect(newLeaf != nil)
+            let updated = context.updateTerminalSession(tabID: termTab.id) { sess in
+                sess.title = "Claude Active"
+                sess.lastExitCode = 0
+                sess.lastCommandDurationNanos = 42_000_000
+            }
+            #expect(updated)
+            #expect(context.mainPaneRoot.tab(withID: termTab.id)?.title == "Claude Active")
+
+            let leafOutcome = context.closeTerminalLeaf(tabID: termTab.id, leafID: newLeaf!)
+            #expect(leafOutcome == .closedLeaf(tabID: termTab.id, nextFocusLeafID: session.id))
+
+            let tabOutcome = context.closeTerminalLeaf(tabID: termTab.id, leafID: session.id)
+            if case .closedTab(let closedTabID, _) = tabOutcome {
+                #expect(closedTabID == termTab.id)
+            } else {
+                Issue.record("Expected closing last terminal leaf to close the tab")
+            }
+            #expect(context.mainPaneRoot.tab(withID: termTab.id) == nil)
+        }
+    }
+}
+
+private func runShellGit(_ arguments: [String], in repoURL: URL) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    process.arguments = arguments
+    process.currentDirectoryURL = repoURL
+    let stderr = Pipe()
+    process.standardError = stderr
+    try process.run()
+    process.waitUntilExit()
+    if process.terminationStatus != 0 {
+        let errText = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        struct ShellGitError: Error, CustomStringConvertible {
+            let description: String
+        }
+        throw ShellGitError(description: "git \(arguments.joined(separator: " ")) failed: \(errText)")
+    }
+}

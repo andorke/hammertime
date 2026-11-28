@@ -1,0 +1,933 @@
+import Foundation
+
+public enum SidebarSection: String, Sendable, Equatable, Codable, CaseIterable {
+    case workspaces
+    case terminals
+    case git
+}
+
+public enum MainTabKind: Sendable, Equatable {
+    case file(line: Int? = nil, column: Int? = nil)
+    case diff(staged: Bool)
+    case projectTree
+    case terminal(TerminalSession)
+}
+
+public struct MainTabItem: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var title: String
+    public var fileURL: URL?
+    public var kind: MainTabKind
+    public var isDirty: Bool
+    public var hasExternalUpdate: Bool
+    public var isPinned: Bool
+
+    public init(
+        id: UUID = UUID(),
+        title: String? = nil,
+        fileURL: URL? = nil,
+        kind: MainTabKind,
+        isDirty: Bool = false,
+        hasExternalUpdate: Bool = false,
+        isPinned: Bool = false
+    ) {
+        let normalizedURL = fileURL?.standardizedFileURL
+        self.id = id
+        self.fileURL = normalizedURL
+        self.kind = kind
+        self.isDirty = isDirty
+        self.hasExternalUpdate = hasExternalUpdate
+        self.isPinned = isPinned
+        self.title = title ?? Self.defaultTitle(for: kind, fileURL: normalizedURL)
+    }
+
+    private static func defaultTitle(for kind: MainTabKind, fileURL: URL?) -> String {
+        switch kind {
+        case .file:
+            return fileURL?.lastPathComponent ?? "Untitled"
+        case .diff:
+            let name = fileURL?.lastPathComponent ?? "Diff"
+            return "\(name) (Diff)"
+        case .projectTree:
+            return "Files"
+        case .terminal(let session):
+            return session.title
+        }
+    }
+}
+
+public struct MainTabGroup: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public var tabs: [MainTabItem]
+    public var activeTabID: UUID?
+
+    public init(
+        id: UUID = UUID(),
+        tabs: [MainTabItem] = [],
+        activeTabID: UUID? = nil
+    ) {
+        self.id = id
+        self.tabs = tabs
+        if let activeTabID, tabs.contains(where: { $0.id == activeTabID }) {
+            self.activeTabID = activeTabID
+        } else {
+            self.activeTabID = tabs.first?.id
+        }
+    }
+
+    public var activeTab: MainTabItem? {
+        guard let activeTabID else { return nil }
+        return tabs.first { $0.id == activeTabID }
+    }
+}
+
+public indirect enum MainPaneNode: Sendable, Equatable {
+    case tabs(MainTabGroup)
+    case split(axis: TerminalSplitAxis, ratio: Double, first: MainPaneNode, second: MainPaneNode)
+
+    public var allTabGroups: [MainTabGroup] {
+        switch self {
+        case .tabs(let group):
+            return [group]
+        case .split(_, _, let first, let second):
+            return first.allTabGroups + second.allTabGroups
+        }
+    }
+
+    public func group(for id: UUID) -> MainTabGroup? {
+        switch self {
+        case .tabs(let group):
+            return group.id == id ? group : nil
+        case .split(_, _, let first, let second):
+            return first.group(for: id) ?? second.group(for: id)
+        }
+    }
+
+    public func tab(withID id: UUID) -> MainTabItem? {
+        switch self {
+        case .tabs(let group):
+            return group.tabs.first { $0.id == id }
+        case .split(_, _, let first, let second):
+            return first.tab(withID: id) ?? second.tab(withID: id)
+        }
+    }
+
+    @discardableResult
+    public mutating func openTab(_ tab: MainTabItem, in groupID: UUID) -> Bool {
+        switch self {
+        case .tabs(var group):
+            guard group.id == groupID else { return false }
+            if let existingIndex = group.tabs.firstIndex(where: { $0.id == tab.id }) {
+                group.tabs[existingIndex] = tab
+            } else {
+                group.tabs.append(tab)
+            }
+            group.activeTabID = tab.id
+            self = .tabs(group)
+            return true
+        case .split(let axis, let ratio, var first, var second):
+            if first.openTab(tab, in: groupID) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            if second.openTab(tab, in: groupID) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public mutating func selectTab(id tabID: UUID, in groupID: UUID) -> Bool {
+        switch self {
+        case .tabs(var group):
+            guard group.id == groupID,
+                  group.tabs.contains(where: { $0.id == tabID }) else {
+                return false
+            }
+            group.activeTabID = tabID
+            self = .tabs(group)
+            return true
+        case .split(let axis, let ratio, var first, var second):
+            if first.selectTab(id: tabID, in: groupID) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            if second.selectTab(id: tabID, in: groupID) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    public mutating func closeTab(id tabID: UUID, in groupID: UUID) -> Bool {
+        let result = removingTab(id: tabID, in: groupID)
+        guard result.didClose else { return false }
+        self = result.node ?? .tabs(MainTabGroup())
+        return true
+    }
+
+    @discardableResult
+    public mutating func splitGroup(
+        id groupID: UUID,
+        axis: TerminalSplitAxis,
+        newTab: MainTabItem? = nil,
+        ratio: Double = 0.5
+    ) -> UUID {
+        let clampedRatio = min(max(ratio, 0.1), 0.9)
+        switch self {
+        case .tabs(let group):
+            guard group.id == groupID else {
+                return group.id
+            }
+            let newGroup = MainTabGroup(
+                tabs: newTab.map { [$0] } ?? [],
+                activeTabID: newTab?.id
+            )
+            self = .split(
+                axis: axis,
+                ratio: clampedRatio,
+                first: .tabs(group),
+                second: .tabs(newGroup)
+            )
+            return newGroup.id
+        case .split(let currentAxis, let currentRatio, var first, var second):
+            if first.group(for: groupID) != nil {
+                let createdID = first.splitGroup(id: groupID, axis: axis, newTab: newTab, ratio: clampedRatio)
+                self = .split(axis: currentAxis, ratio: currentRatio, first: first, second: second)
+                return createdID
+            }
+            if second.group(for: groupID) != nil {
+                let createdID = second.splitGroup(id: groupID, axis: axis, newTab: newTab, ratio: clampedRatio)
+                self = .split(axis: currentAxis, ratio: currentRatio, first: first, second: second)
+                return createdID
+            }
+            return allTabGroups.first?.id ?? groupID
+        }
+    }
+
+    @discardableResult
+    public mutating func updateTab(id tabID: UUID, transform: (inout MainTabItem) -> Void) -> Bool {
+        switch self {
+        case .tabs(var group):
+            guard let index = group.tabs.firstIndex(where: { $0.id == tabID }) else {
+                return false
+            }
+            transform(&group.tabs[index])
+            self = .tabs(group)
+            return true
+        case .split(let axis, let ratio, var first, var second):
+            if first.updateTab(id: tabID, transform: transform) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            if second.updateTab(id: tabID, transform: transform) {
+                self = .split(axis: axis, ratio: ratio, first: first, second: second)
+                return true
+            }
+            return false
+        }
+    }
+
+    private func removingTab(id tabID: UUID, in groupID: UUID) -> (didClose: Bool, node: MainPaneNode?) {
+        switch self {
+        case .tabs(var group):
+            guard group.id == groupID,
+                  let index = group.tabs.firstIndex(where: { $0.id == tabID }) else {
+                return (false, self)
+            }
+            group.tabs.remove(at: index)
+            if group.tabs.isEmpty {
+                return (true, nil)
+            }
+            if group.activeTabID == tabID {
+                let nextIndex = min(index, group.tabs.count - 1)
+                group.activeTabID = group.tabs[nextIndex].id
+            }
+            return (true, .tabs(group))
+        case .split(let axis, let ratio, let first, let second):
+            let firstResult = first.removingTab(id: tabID, in: groupID)
+            if firstResult.didClose {
+                switch (firstResult.node, second) {
+                case (.none, let remaining):
+                    return (true, remaining)
+                case (.some(let updatedFirst), let currentSecond):
+                    return (true, .split(axis: axis, ratio: ratio, first: updatedFirst, second: currentSecond))
+                }
+            }
+            let secondResult = second.removingTab(id: tabID, in: groupID)
+            if secondResult.didClose {
+                switch (first, secondResult.node) {
+                case (let currentFirst, .none):
+                    return (true, currentFirst)
+                case (let currentFirst, .some(let updatedSecond)):
+                    return (true, .split(axis: axis, ratio: ratio, first: currentFirst, second: updatedSecond))
+                }
+            }
+            return (false, self)
+        }
+    }
+}
+
+public struct WorkspaceContext: Identifiable, Sendable {
+    public let id: UUID
+    public var rootURL: URL
+    public var name: String
+    public var mainPaneRoot: MainPaneNode
+    public var activeGroupID: UUID
+    public var recentFileURLs: [URL]
+    public var agentTracker: AgentChangeTracker
+
+    public init(
+        id: UUID = UUID(),
+        rootURL: URL,
+        name: String? = nil,
+        mainPaneRoot: MainPaneNode? = nil,
+        activeGroupID: UUID? = nil,
+        recentFileURLs: [URL] = [],
+        agentTracker: AgentChangeTracker = AgentChangeTracker()
+    ) {
+        let normalizedRoot = rootURL.standardizedFileURL
+        self.id = id
+        self.rootURL = normalizedRoot
+        self.name = name ?? (normalizedRoot.lastPathComponent.isEmpty ? normalizedRoot.path : normalizedRoot.lastPathComponent)
+
+        if let mainPaneRoot {
+            self.mainPaneRoot = mainPaneRoot
+            if let activeGroupID, mainPaneRoot.group(for: activeGroupID) != nil {
+                self.activeGroupID = activeGroupID
+            } else if let firstGroupID = mainPaneRoot.allTabGroups.first?.id {
+                self.activeGroupID = firstGroupID
+            } else {
+                let fallback = MainTabGroup()
+                self.mainPaneRoot = .tabs(fallback)
+                self.activeGroupID = fallback.id
+            }
+        } else {
+            let initialGroup = MainTabGroup()
+            self.mainPaneRoot = .tabs(initialGroup)
+            self.activeGroupID = initialGroup.id
+        }
+
+        self.recentFileURLs = recentFileURLs.map(\.standardizedFileURL)
+        self.agentTracker = agentTracker
+    }
+
+    @discardableResult
+    public mutating func openFile(
+        _ url: URL,
+        line: Int? = nil,
+        column: Int? = nil,
+        inGroup groupID: UUID? = nil
+    ) -> MainTabItem {
+        let normalized = url.standardizedFileURL
+        recordRecentFile(normalized)
+        let targetGroupID = resolvedGroupID(groupID)
+        activeGroupID = targetGroupID
+
+        if let group = mainPaneRoot.group(for: targetGroupID),
+           let existing = group.tabs.first(where: {
+               if case .file = $0.kind {
+                   return $0.fileURL == normalized
+               }
+               return false
+           }) {
+            if line != nil || column != nil {
+                mainPaneRoot.updateTab(id: existing.id) { tab in
+                    tab.kind = .file(line: line, column: column)
+                }
+            }
+            mainPaneRoot.selectTab(id: existing.id, in: targetGroupID)
+            return mainPaneRoot.tab(withID: existing.id) ?? existing
+        }
+
+        let tab = MainTabItem(
+            fileURL: normalized,
+            kind: .file(line: line, column: column)
+        )
+        mainPaneRoot.openTab(tab, in: targetGroupID)
+        return tab
+    }
+
+    @discardableResult
+    public mutating func openDiff(
+        _ url: URL,
+        staged: Bool,
+        inGroup groupID: UUID? = nil
+    ) -> MainTabItem {
+        let normalized = url.standardizedFileURL
+        let targetGroupID = resolvedGroupID(groupID)
+        activeGroupID = targetGroupID
+
+        if let group = mainPaneRoot.group(for: targetGroupID),
+           let existing = group.tabs.first(where: {
+               $0.fileURL == normalized && $0.kind == .diff(staged: staged)
+           }) {
+            mainPaneRoot.selectTab(id: existing.id, in: targetGroupID)
+            return existing
+        }
+
+        let tab = MainTabItem(
+            fileURL: normalized,
+            kind: .diff(staged: staged)
+        )
+        mainPaneRoot.openTab(tab, in: targetGroupID)
+        return tab
+    }
+
+    @discardableResult
+    public mutating func openProjectTree(inGroup groupID: UUID? = nil) -> MainTabItem {
+        let targetGroupID = resolvedGroupID(groupID)
+        activeGroupID = targetGroupID
+
+        if let group = mainPaneRoot.group(for: targetGroupID),
+           let existing = group.tabs.first(where: {
+               if case .projectTree = $0.kind {
+                   return true
+               }
+               return false
+           }) {
+            mainPaneRoot.selectTab(id: existing.id, in: targetGroupID)
+            return existing
+        }
+
+        let tab = MainTabItem(
+            title: "Files",
+            fileURL: rootURL,
+            kind: .projectTree
+        )
+        mainPaneRoot.openTab(tab, in: targetGroupID)
+        return tab
+    }
+
+    @discardableResult
+    public mutating func openTerminal(
+        _ session: TerminalSession,
+        inGroup groupID: UUID? = nil
+    ) -> MainTabItem {
+        let targetGroupID = resolvedGroupID(groupID)
+        activeGroupID = targetGroupID
+
+        if let group = mainPaneRoot.group(for: targetGroupID),
+           let existing = group.tabs.first(where: {
+               if case .terminal(let existingSession) = $0.kind {
+                   return existingSession.id == session.id
+               }
+               return false
+           }) {
+            mainPaneRoot.selectTab(id: existing.id, in: targetGroupID)
+            return existing
+        }
+
+        let tab = MainTabItem(
+            title: session.title,
+            fileURL: session.workingDirectory,
+            kind: .terminal(session)
+        )
+        mainPaneRoot.openTab(tab, in: targetGroupID)
+        return tab
+    }
+
+    @discardableResult
+    public mutating func closeTab(id tabID: UUID, inGroup groupID: UUID? = nil) -> Bool {
+        let targetGroupID = resolvedGroupID(groupID)
+        let closed = mainPaneRoot.closeTab(id: tabID, in: targetGroupID)
+        if closed, mainPaneRoot.group(for: activeGroupID) == nil {
+            activeGroupID = mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
+        }
+        return closed
+    }
+
+    @discardableResult
+    public mutating func splitGroup(
+        id groupID: UUID? = nil,
+        axis: TerminalSplitAxis,
+        newTab: MainTabItem? = nil,
+        ratio: Double = 0.5
+    ) -> UUID {
+        let targetGroupID = resolvedGroupID(groupID)
+        let newGroupID = mainPaneRoot.splitGroup(
+            id: targetGroupID,
+            axis: axis,
+            newTab: newTab,
+            ratio: ratio
+        )
+        activeGroupID = newGroupID
+        return newGroupID
+    }
+
+    public mutating func applyExternalFileChange(at url: URL) -> ExternalReloadAction {
+        let outcome = agentTracker.handleFileSystemEvent(for: url)
+        guard outcome == .externalAgentChange else {
+            return .suppressed
+        }
+
+        let normalized = url.standardizedFileURL
+        var firstAction: ExternalReloadAction = .noOpenTab
+
+        for group in mainPaneRoot.allTabGroups {
+            for tab in group.tabs where tab.fileURL == normalized {
+                guard case .file = tab.kind else { continue }
+                if tab.isDirty {
+                    mainPaneRoot.updateTab(id: tab.id) { $0.hasExternalUpdate = true }
+                    if firstAction == .noOpenTab {
+                        firstAction = .promptConflictBanner(tabID: tab.id)
+                    }
+                } else {
+                    mainPaneRoot.updateTab(id: tab.id) { $0.hasExternalUpdate = false }
+                    if firstAction == .noOpenTab {
+                        firstAction = .autoReload(tabID: tab.id)
+                    }
+                }
+            }
+        }
+
+        return firstAction
+    }
+
+    public func recentAndAgentFiles() -> [(url: URL, isAgentTouched: Bool)] {
+        var result: [(url: URL, isAgentTouched: Bool)] = []
+        var seen: Set<String> = []
+
+        for url in agentTracker.agentTouchedURLs {
+            let normalized = url.standardizedFileURL
+            let key = normalized.resolvingSymlinksInPath().path
+            if seen.insert(key).inserted {
+                result.append((url: normalized, isAgentTouched: true))
+            }
+        }
+
+        for url in recentFileURLs {
+            let normalized = url.standardizedFileURL
+            let key = normalized.resolvingSymlinksInPath().path
+            if seen.insert(key).inserted {
+                result.append((url: normalized, isAgentTouched: false))
+            }
+        }
+
+        return result
+    }
+
+    public var activeGroup: MainTabGroup? {
+        mainPaneRoot.group(for: activeGroupID) ?? mainPaneRoot.allTabGroups.first
+    }
+
+    public var activeTab: MainTabItem? {
+        activeGroup?.activeTab
+    }
+
+    public mutating func openTab(_ tab: MainTabItem, inGroup groupID: UUID? = nil) {
+        let targetGroupID = resolvedGroupID(groupID)
+        activeGroupID = targetGroupID
+        mainPaneRoot.openTab(tab, in: targetGroupID)
+    }
+
+    @discardableResult
+    public mutating func selectTab(id tabID: UUID, inGroup groupID: UUID? = nil) -> Bool {
+        let targetGroupID = resolvedGroupID(groupID)
+        guard mainPaneRoot.selectTab(id: tabID, in: targetGroupID) else {
+            return false
+        }
+        activeGroupID = targetGroupID
+        return true
+    }
+
+    public mutating func markTabDirty(id tabID: UUID, isDirty: Bool) {
+        mainPaneRoot.updateTab(id: tabID) { tab in
+            tab.isDirty = isDirty
+            if !isDirty {
+                tab.hasExternalUpdate = false
+            }
+        }
+    }
+
+    public mutating func clearExternalUpdate(id tabID: UUID) {
+        mainPaneRoot.updateTab(id: tabID) { tab in
+            tab.hasExternalUpdate = false
+        }
+    }
+
+    @discardableResult
+    public mutating func updateTerminalSession(
+        tabID: UUID,
+        transform: (inout TerminalSession) -> Void
+    ) -> Bool {
+        mainPaneRoot.updateTab(id: tabID) { tab in
+            guard case .terminal(var session) = tab.kind else { return }
+            transform(&session)
+            tab.kind = .terminal(session)
+            tab.title = session.title
+            tab.fileURL = session.workingDirectory
+        }
+    }
+
+    @discardableResult
+    public mutating func splitTerminalLeaf(
+        tabID: UUID,
+        targetLeafID: UUID,
+        axis: TerminalSplitAxis,
+        newLeafID: UUID = UUID()
+    ) -> UUID? {
+        guard let existingTab = mainPaneRoot.tab(withID: tabID),
+              case .terminal(let session) = existingTab.kind,
+              session.splitRoot.leafSessionIDs.contains(targetLeafID)
+        else {
+            return nil
+        }
+
+        _ = updateTerminalSession(tabID: tabID) { session in
+            session.splitRoot = session.splitRoot.splitting(
+                targetID: targetLeafID,
+                axis: axis,
+                newSessionID: newLeafID
+            )
+        }
+        return newLeafID
+    }
+
+    @discardableResult
+    public mutating func closeTerminalLeaf(tabID: UUID, leafID: UUID) -> TerminalLeafCloseOutcome {
+        for group in mainPaneRoot.allTabGroups {
+            guard let tab = group.tabs.first(where: { $0.id == tabID }),
+                  case .terminal(var session) = tab.kind
+            else {
+                continue
+            }
+
+            let existingLeaves = session.splitRoot.leafSessionIDs
+            guard let leafIndex = existingLeaves.firstIndex(of: leafID) else {
+                return .notFound
+            }
+
+            if let updatedRoot = session.splitRoot.removing(sessionID: leafID) {
+                session.splitRoot = updatedRoot
+                _ = updateTerminalSession(tabID: tabID) { $0.splitRoot = updatedRoot }
+                let remaining = updatedRoot.leafSessionIDs
+                let fallbackIndex = min(max(0, leafIndex - 1), remaining.count - 1)
+                return .closedLeaf(tabID: tabID, nextFocusLeafID: remaining[fallbackIndex])
+            }
+
+            _ = closeTab(id: tabID, inGroup: group.id)
+            return .closedTab(closedTabID: tabID, nextActiveTabID: activeTab?.id)
+        }
+        return .notFound
+    }
+
+    @discardableResult
+    public mutating func handleRenamedItem(from oldURL: URL, to newURL: URL) -> [UUID] {
+        let normalizedOld = oldURL.standardizedFileURL
+        let normalizedNew = newURL.standardizedFileURL
+        var updatedTabIDs: [UUID] = []
+
+        for group in mainPaneRoot.allTabGroups {
+            for tab in group.tabs {
+                guard let tabURL = tab.fileURL else { continue }
+                switch tab.kind {
+                case .file, .diff:
+                    break
+                case .projectTree, .terminal:
+                    continue
+                }
+                guard let remapped = Self.remappedURL(tabURL, from: normalizedOld, to: normalizedNew) else {
+                    continue
+                }
+                mainPaneRoot.updateTab(id: tab.id) { item in
+                    item.fileURL = remapped
+                    switch item.kind {
+                    case .file:
+                        item.title = remapped.lastPathComponent
+                    case .diff:
+                        item.title = "\(remapped.lastPathComponent) (Diff)"
+                    case .projectTree, .terminal:
+                        break
+                    }
+                }
+                updatedTabIDs.append(tab.id)
+            }
+        }
+
+        recentFileURLs = recentFileURLs.map { url in
+            Self.remappedURL(url, from: normalizedOld, to: normalizedNew) ?? url
+        }
+
+        return updatedTabIDs
+    }
+
+    @discardableResult
+    public mutating func handleDeletedItems(at deletedURLs: [URL]) -> [UUID] {
+        let normalizedDeleted = deletedURLs.map(\.standardizedFileURL)
+        guard !normalizedDeleted.isEmpty else { return [] }
+
+        var tabsToClose: [(groupID: UUID, tabID: UUID)] = []
+        for group in mainPaneRoot.allTabGroups {
+            for tab in group.tabs {
+                guard let tabURL = tab.fileURL else { continue }
+                switch tab.kind {
+                case .file, .diff:
+                    break
+                case .projectTree, .terminal:
+                    continue
+                }
+                if Self.matchesAnyPath(tabURL, targets: normalizedDeleted) {
+                    tabsToClose.append((group.id, tab.id))
+                }
+            }
+        }
+
+        var closedTabIDs: [UUID] = []
+        for entry in tabsToClose {
+            if closeTab(id: entry.tabID, inGroup: entry.groupID) {
+                closedTabIDs.append(entry.tabID)
+            }
+        }
+
+        recentFileURLs.removeAll { Self.matchesAnyPath($0, targets: normalizedDeleted) }
+
+        return closedTabIDs
+    }
+
+    private static func remappedURL(_ url: URL, from oldURL: URL, to newURL: URL) -> URL? {
+        let itemPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let oldPath = oldURL.standardizedFileURL.resolvingSymlinksInPath().path
+        if itemPath == oldPath {
+            return newURL.standardizedFileURL
+        }
+        let oldPrefix = oldPath.hasSuffix("/") ? oldPath : oldPath + "/"
+        if itemPath.hasPrefix(oldPrefix) {
+            let suffix = String(itemPath.dropFirst(oldPrefix.count))
+            return newURL.appendingPathComponent(suffix).standardizedFileURL
+        }
+        return nil
+    }
+
+    private static func matchesAnyPath(_ url: URL, targets: [URL]) -> Bool {
+        let itemPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        for target in targets {
+            let targetPath = target.standardizedFileURL.resolvingSymlinksInPath().path
+            if itemPath == targetPath {
+                return true
+            }
+            let prefix = targetPath.hasSuffix("/") ? targetPath : targetPath + "/"
+            if itemPath.hasPrefix(prefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func resolvedGroupID(_ groupID: UUID?) -> UUID {
+        if let groupID, mainPaneRoot.group(for: groupID) != nil {
+            return groupID
+        }
+        if mainPaneRoot.group(for: activeGroupID) != nil {
+            return activeGroupID
+        }
+        return mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
+    }
+
+    private mutating func recordRecentFile(_ url: URL) {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        recentFileURLs.removeAll { $0.standardizedFileURL.resolvingSymlinksInPath().path == key }
+        recentFileURLs.insert(url.standardizedFileURL, at: 0)
+        if recentFileURLs.count > 100 {
+            recentFileURLs.removeLast(recentFileURLs.count - 100)
+        }
+    }
+}
+
+public struct TerminalWorkItem: Identifiable, Sendable, Equatable {
+    public var id: UUID { tabID }
+    public let workspaceID: UUID
+    public let workspaceName: String
+    public let tabID: UUID
+    public let groupID: UUID
+    public let session: TerminalSession
+    public let lastCommandDurationNanos: UInt64?
+    public let lastExitCode: Int?
+
+    public init(
+        workspaceID: UUID,
+        workspaceName: String,
+        tabID: UUID,
+        groupID: UUID,
+        session: TerminalSession,
+        lastCommandDurationNanos: UInt64? = nil,
+        lastExitCode: Int? = nil
+    ) {
+        self.workspaceID = workspaceID
+        self.workspaceName = workspaceName
+        self.tabID = tabID
+        self.groupID = groupID
+        self.session = session
+        self.lastCommandDurationNanos = lastCommandDurationNanos
+        self.lastExitCode = lastExitCode
+    }
+}
+
+public struct AppWorkspaceState: Sendable {
+    public var workspaces: [WorkspaceContext]
+    public var activeWorkspaceID: UUID?
+    public var isSidebarVisible: Bool
+    public var visibleSections: Set<SidebarSection>
+    public var focusedSection: SidebarSection?
+    public var sidebarWidth: Double
+
+    public init(
+        workspaces: [WorkspaceContext] = [],
+        activeWorkspaceID: UUID? = nil,
+        isSidebarVisible: Bool = true,
+        visibleSections: Set<SidebarSection> = Set(SidebarSection.allCases),
+        focusedSection: SidebarSection? = .workspaces,
+        sidebarWidth: Double = 260
+    ) {
+        self.workspaces = workspaces
+        if let activeWorkspaceID, workspaces.contains(where: { $0.id == activeWorkspaceID }) {
+            self.activeWorkspaceID = activeWorkspaceID
+        } else {
+            self.activeWorkspaceID = workspaces.first?.id
+        }
+        self.isSidebarVisible = isSidebarVisible
+        self.visibleSections = visibleSections
+        self.focusedSection = focusedSection
+        self.sidebarWidth = sidebarWidth
+    }
+
+    public var activeWorkspace: WorkspaceContext? {
+        guard let activeWorkspaceID else { return nil }
+        return workspaces.first { $0.id == activeWorkspaceID }
+    }
+
+    @discardableResult
+    public mutating func addOrSelectWorkspace(rootURL: URL) -> WorkspaceContext {
+        let normalized = rootURL.standardizedFileURL
+        let resolvedPath = normalized.resolvingSymlinksInPath().path
+
+        if let existing = workspaces.first(where: {
+            $0.rootURL.resolvingSymlinksInPath().path == resolvedPath
+        }) {
+            activeWorkspaceID = existing.id
+            return existing
+        }
+
+        let context = WorkspaceContext(rootURL: normalized)
+        workspaces.append(context)
+        activeWorkspaceID = context.id
+        return context
+    }
+
+    public mutating func removeWorkspace(id: UUID) {
+        guard let index = workspaces.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        workspaces.remove(at: index)
+        if activeWorkspaceID == id {
+            if workspaces.isEmpty {
+                activeWorkspaceID = nil
+            } else {
+                let nextIndex = min(index, workspaces.count - 1)
+                activeWorkspaceID = workspaces[nextIndex].id
+            }
+        }
+    }
+
+    public mutating func selectWorkspace(id: UUID) {
+        guard workspaces.contains(where: { $0.id == id }) else {
+            return
+        }
+        activeWorkspaceID = id
+    }
+
+    public mutating func updateActiveWorkspace(_ transform: (inout WorkspaceContext) -> Void) {
+        guard let activeWorkspaceID else { return }
+        updateWorkspace(id: activeWorkspaceID, transform)
+    }
+
+    public mutating func updateWorkspace(id: UUID, _ transform: (inout WorkspaceContext) -> Void) {
+        guard let index = workspaces.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        transform(&workspaces[index])
+    }
+
+    public func allTerminalWorks() -> [TerminalWorkItem] {
+        var items: [TerminalWorkItem] = []
+        for workspace in workspaces {
+            for group in workspace.mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    if case .terminal(let session) = tab.kind {
+                        items.append(
+                            TerminalWorkItem(
+                                workspaceID: workspace.id,
+                                workspaceName: workspace.name,
+                                tabID: tab.id,
+                                groupID: group.id,
+                                session: session,
+                                lastCommandDurationNanos: session.lastCommandDurationNanos,
+                                lastExitCode: session.lastExitCode
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return items
+    }
+
+    public mutating func focusTerminal(tabID: UUID, in workspaceID: UUID) {
+        guard let wsIndex = workspaces.firstIndex(where: { $0.id == workspaceID }) else {
+            return
+        }
+        activeWorkspaceID = workspaceID
+        for group in workspaces[wsIndex].mainPaneRoot.allTabGroups {
+            if group.tabs.contains(where: { $0.id == tabID }) {
+                workspaces[wsIndex].mainPaneRoot.selectTab(id: tabID, in: group.id)
+                workspaces[wsIndex].activeGroupID = group.id
+                return
+            }
+        }
+    }
+
+    public mutating func toggleSidebarCollapse() {
+        isSidebarVisible.toggle()
+        if isSidebarVisible && visibleSections.isEmpty {
+            visibleSections = Set(SidebarSection.allCases)
+        }
+    }
+
+    public mutating func openOnlySection(_ section: SidebarSection) {
+        visibleSections = [section]
+        focusedSection = section
+        isSidebarVisible = true
+    }
+
+    public mutating func toggleSection(_ section: SidebarSection) {
+        if !isSidebarVisible {
+            openOnlySection(section)
+            return
+        }
+        if visibleSections.contains(section) {
+            if visibleSections.count == 1 {
+                isSidebarVisible = false
+                return
+            }
+            visibleSections.remove(section)
+            if focusedSection == section {
+                focusedSection = SidebarSection.allCases.first { visibleSections.contains($0) }
+            }
+        } else {
+            visibleSections.insert(section)
+            focusedSection = section
+        }
+    }
+
+    public mutating func toggleSidebar(section: SidebarSection? = nil) {
+        if let section {
+            toggleSection(section)
+            return
+        }
+        toggleSidebarCollapse()
+    }
+}

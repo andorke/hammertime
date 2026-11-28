@@ -1,0 +1,362 @@
+import AppKit
+import PhasmCore
+
+@MainActor
+final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    var onSelectMatch: ((ProjectSearchMatch) -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "Find in Files (Cmd+Shift+F)")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let searchField = NSTextField()
+    private let emptyLabel = NSTextField(labelWithString: "Type to search in project files")
+    private let scrollView = NSScrollView()
+    private let tableView = NSTableView()
+
+    private let searchService = RipgrepSearchService()
+    private var rootURL: URL?
+    private var ignoredDirectories: [String] = []
+    private var results: [ProjectSearchMatch] = []
+    private var searchTask: Task<Void, Never>?
+
+    init() {
+        let panel = FindInFilesPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 720, height: 460),
+            styleMask: [.titled, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = true
+        panel.hasShadow = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.standardWindowButton(.closeButton)?.isHidden = true
+        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        panel.standardWindowButton(.zoomButton)?.isHidden = true
+
+        super.init(window: panel)
+        panel.delegate = self
+        setupUI(in: panel)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func show(
+        relativeTo parentWindow: NSWindow?,
+        rootURL: URL?,
+        ignoredDirectories: [String]
+    ) {
+        let normalizedRoot = rootURL?.standardizedFileURL
+        let rootChanged = self.rootURL != normalizedRoot
+        self.rootURL = normalizedRoot
+        self.ignoredDirectories = ignoredDirectories
+
+        searchField.placeholderString = normalizedRoot == nil
+            ? "Open a project folder first..."
+            : "Search text or regex in project files..."
+
+        if rootChanged {
+            results = []
+            tableView.reloadData()
+        }
+
+        positionPanel(relativeTo: parentWindow)
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(searchField)
+
+        if !searchField.stringValue.isEmpty {
+            searchField.selectText(nil)
+        }
+
+        scheduleSearch(debounce: false)
+    }
+
+    func closePanel() {
+        searchTask?.cancel()
+        searchTask = nil
+        window?.orderOut(nil)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        closePanel()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        scheduleSearch(debounce: true)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.moveUp(_:)):
+            moveSelection(delta: -1)
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            moveSelection(delta: 1)
+            return true
+        case #selector(NSResponder.insertNewline(_:)):
+            confirmSelection()
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            closePanel()
+            return true
+        default:
+            return false
+        }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        results.count
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        PhasmRoundedSelectionRowView()
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard results.indices.contains(row) else { return nil }
+        let match = results[row]
+        let id = NSUserInterfaceItemIdentifier("FindInFilesCell")
+        let cell = (tableView.makeView(withIdentifier: id, owner: self) as? FindInFilesResultCellView)
+            ?? FindInFilesResultCellView(identifier: id)
+        cell.configure(match: match)
+        return cell
+    }
+
+    @objc private func tableDoubleClicked() {
+        let row = tableView.clickedRow
+        guard results.indices.contains(row) else { return }
+        openMatch(at: row)
+    }
+
+    private func setupUI(in panel: NSPanel) {
+        let container = PhasmHudPanelContainerView()
+        panel.contentView = container
+
+        titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.textColor = PhasmColors.textSecondary
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        countLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        countLabel.textColor = PhasmColors.textSecondary
+        countLabel.alignment = .right
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        searchField.font = .systemFont(ofSize: 15)
+        searchField.textColor = PhasmColors.textPrimary
+        searchField.focusRingType = .none
+        searchField.isBezeled = false
+        searchField.drawsBackground = false
+        searchField.delegate = self
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+
+        let separator = PhasmHairlineView(orientation: .horizontal)
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("FindResultColumn"))
+        column.resizingMask = .autoresizingMask
+        tableView.addTableColumn(column)
+        tableView.headerView = nil
+        tableView.rowHeight = 42
+        tableView.backgroundColor = .clear
+        tableView.style = .plain
+        tableView.selectionHighlightStyle = .regular
+        tableView.dataSource = self
+        tableView.delegate = self
+        tableView.target = self
+        tableView.doubleAction = #selector(tableDoubleClicked)
+
+        scrollView.documentView = tableView
+        scrollView.hasVerticalScroller = true
+        scrollView.drawsBackground = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        emptyLabel.font = .systemFont(ofSize: 12.5)
+        emptyLabel.textColor = PhasmColors.textSecondary
+        emptyLabel.alignment = .center
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(titleLabel)
+        container.addSubview(countLabel)
+        container.addSubview(searchField)
+        container.addSubview(separator)
+        container.addSubview(scrollView)
+        container.addSubview(emptyLabel)
+
+        NSLayoutConstraint.activate([
+            titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: PhasmSpacing.sm),
+            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+
+            countLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: PhasmSpacing.sm),
+            countLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+
+            searchField.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            searchField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            searchField.heightAnchor.constraint(equalToConstant: 24),
+
+            separator.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: PhasmSpacing.s),
+            separator.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+            scrollView.topAnchor.constraint(equalTo: separator.bottomAnchor, constant: PhasmSpacing.xs),
+            scrollView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -PhasmSpacing.xs),
+
+            emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+        ])
+    }
+
+    private func positionPanel(relativeTo parentWindow: NSWindow?) {
+        guard let panel = window else { return }
+        if let parentFrame = parentWindow?.frame {
+            let x = parentFrame.midX - (panel.frame.width / 2)
+            let y = parentFrame.maxY - panel.frame.height - 90
+            panel.setFrameOrigin(NSPoint(x: x, y: max(40, y)))
+        } else {
+            panel.center()
+        }
+    }
+
+    private func scheduleSearch(debounce: Bool) {
+        searchTask?.cancel()
+
+        guard let rootURL else {
+            results = []
+            countLabel.stringValue = ""
+            emptyLabel.stringValue = "Open a project folder first"
+            emptyLabel.isHidden = false
+            tableView.reloadData()
+            return
+        }
+
+        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            results = []
+            countLabel.stringValue = ""
+            emptyLabel.stringValue = "Type to search in project files"
+            emptyLabel.isHidden = false
+            tableView.reloadData()
+            return
+        }
+
+        let ignored = ignoredDirectories
+        let service = searchService
+        countLabel.stringValue = "Searching..."
+
+        searchTask = Task { [weak self] in
+            if debounce {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            guard !Task.isCancelled, let self else { return }
+
+            do {
+                let matches = try await service.search(
+                    query: query,
+                    in: rootURL,
+                    ignoredDirectories: ignored
+                )
+                guard !Task.isCancelled else { return }
+                self.results = matches
+                self.countLabel.stringValue = matches.isEmpty ? "0 matches" : "\(matches.count) matches"
+                self.emptyLabel.stringValue = "No matches found"
+                self.emptyLabel.isHidden = !matches.isEmpty
+                self.tableView.reloadData()
+                if !matches.isEmpty {
+                    self.tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                    self.tableView.scrollRowToVisible(0)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.results = []
+                self.countLabel.stringValue = ""
+                self.emptyLabel.stringValue = error.localizedDescription
+                self.emptyLabel.isHidden = false
+                self.tableView.reloadData()
+            }
+        }
+    }
+
+    private func moveSelection(delta: Int) {
+        guard !results.isEmpty else { return }
+        let current = tableView.selectedRow
+        let next = current < 0 ? 0 : max(0, min(results.count - 1, current + delta))
+        tableView.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        tableView.scrollRowToVisible(next)
+    }
+
+    private func confirmSelection() {
+        let row = tableView.selectedRow
+        let targetRow = row >= 0 ? row : 0
+        guard results.indices.contains(targetRow) else { return }
+        openMatch(at: targetRow)
+    }
+
+    private func openMatch(at row: Int) {
+        let match = results[row]
+        closePanel()
+        onSelectMatch?(match)
+    }
+}
+
+@MainActor
+private final class FindInFilesPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+private final class FindInFilesResultCellView: NSView {
+    private let locationLabel = NSTextField(labelWithString: "")
+    private let snippetLabel = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+
+        locationLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        locationLabel.textColor = PhasmColors.textPrimary
+        locationLabel.lineBreakMode = .byTruncatingMiddle
+        locationLabel.translatesAutoresizingMaskIntoConstraints = false
+        locationLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        snippetLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        snippetLabel.textColor = PhasmColors.textSecondary
+        snippetLabel.lineBreakMode = .byTruncatingTail
+        snippetLabel.translatesAutoresizingMaskIntoConstraints = false
+        snippetLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        addSubview(locationLabel)
+        addSubview(snippetLabel)
+
+        NSLayoutConstraint.activate([
+            locationLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            locationLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            locationLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+
+            snippetLabel.topAnchor.constraint(equalTo: locationLabel.bottomAnchor, constant: 2),
+            snippetLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            snippetLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(match: ProjectSearchMatch) {
+        locationLabel.stringValue = "\(match.relativePath):\(match.line)"
+        snippetLabel.stringValue = match.lineText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

@@ -1,0 +1,790 @@
+import AppKit
+import PhasmCore
+import STPluginNeon
+import STTextView
+
+@MainActor
+final class EditorDocumentViewController: NSViewController {
+    var onMarkDirty: ((Bool) -> Void)?
+    var onSave: ((String) -> Void)?
+    var onReloadExternalChange: (() -> Void)?
+    var onKeepLocalChanges: (() -> Void)?
+    var onActivate: (() -> Void)?
+
+    let tabID: UUID
+
+    private let pathBar = NSView()
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let trailingActionsStack = NSStackView()
+    private let languageButton = EditorLanguageButton()
+    private let pathSeparator = PhasmHairlineView(orientation: .horizontal)
+
+    private let bannerView = NSView()
+    private let bannerSeparator = PhasmHairlineView(orientation: .horizontal)
+    private let bannerLabel = NSTextField(labelWithString: "File changed on disk.")
+    private let reloadButton = PhasmPillButton(
+        title: "Reload",
+        fontSize: 11.5,
+        cornerRadius: PhasmRadius.s,
+        horizontalPadding: 10,
+        verticalPadding: 3
+    )
+    private let keepButton = PhasmPillButton(
+        title: "Keep",
+        fontSize: 11.5,
+        cornerRadius: PhasmRadius.s,
+        horizontalPadding: 10,
+        verticalPadding: 3
+    )
+    private var bannerHeightConstraint: NSLayoutConstraint?
+
+    private let editorScrollView: NSScrollView
+    private let textView: PhasmTextView
+    private let workspacePillView = PhasmWorkspaceStatusPillView()
+    private let cursorPillView = EditorCursorPillView()
+
+    private var fileURL: URL?
+    private var manualLanguageOverride: EditorLanguageInfo?
+    private var hasLoadedInitialContent = false
+    private var isProgrammaticEdit = false
+    private var editorFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
+    private var editorFontName: String = "SFMono-Regular"
+    private var editorFontSize: CGFloat = 13
+    private var tabWidth: Int = 4
+    private var themePreference: PhasmTheme = .system
+    private var largeFileThresholdBytes: Int = 1_048_576
+    private var byteCount: Int = 0
+    private var hasExternalUpdate = false
+    private var cursorPosition: (line: Int, column: Int) = (1, 1)
+
+    private let syntaxPluginID = STPluginIdentifier("phasm.neon.syntax")
+    private var activeSyntaxLanguage: EditorSyntaxLanguage?
+    private var activeThemeSignature: ThemeSignature?
+    private var isSyntaxHighlightingActive = false
+    private var lastAppliedNavigation: (line: Int?, column: Int?) = (nil, nil)
+
+    private struct ThemeSignature: Equatable {
+        let isDark: Bool
+        let fontName: String
+        let fontSize: CGFloat
+    }
+
+    init(tabID: UUID, fileURL: URL?) {
+        self.tabID = tabID
+        self.fileURL = fileURL?.standardizedFileURL
+        let scrollView = PhasmTextView.scrollableTextView()
+        self.editorScrollView = scrollView
+        self.textView = scrollView.documentView as! PhasmTextView
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let rootView = EditorContainerView()
+        rootView.wantsLayer = true
+        rootView.onEffectiveAppearanceChange = { [weak self] in
+            self?.handleAppearanceChanged()
+        }
+        rootView.onMouseDown = { [weak self] in
+            self?.onActivate?()
+        }
+        view = rootView
+
+        setupPathBar()
+        setupBanner()
+        setupEditor()
+
+        workspacePillView.isHidden = true
+
+        view.addSubview(pathBar)
+        view.addSubview(pathSeparator)
+        view.addSubview(bannerView)
+        view.addSubview(editorScrollView)
+        view.addSubview(workspacePillView)
+        view.addSubview(cursorPillView)
+
+        let bannerHeight = bannerView.heightAnchor.constraint(equalToConstant: 0)
+        bannerHeightConstraint = bannerHeight
+
+        NSLayoutConstraint.activate([
+            pathBar.topAnchor.constraint(equalTo: view.topAnchor),
+            pathBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pathBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            pathBar.heightAnchor.constraint(equalToConstant: PhasmDesign.pathBarHeight),
+
+            pathSeparator.topAnchor.constraint(equalTo: pathBar.bottomAnchor),
+            pathSeparator.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pathSeparator.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            bannerView.topAnchor.constraint(equalTo: pathSeparator.bottomAnchor),
+            bannerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            bannerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            bannerHeight,
+
+            editorScrollView.topAnchor.constraint(equalTo: bannerView.bottomAnchor),
+            editorScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            editorScrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            editorScrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            workspacePillView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            workspacePillView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            workspacePillView.trailingAnchor.constraint(lessThanOrEqualTo: cursorPillView.leadingAnchor, constant: -8),
+
+            cursorPillView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            cursorPillView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+        ])
+
+        updatePathBar()
+        updateCursorPosition()
+    }
+
+    func applyConfig(_ config: PhasmConfig) {
+        let size = CGFloat(config.editorFontSize)
+        editorFontName = config.editorFontName
+        editorFontSize = size
+        editorFont = NSFont(name: config.editorFontName, size: size)
+            ?? .monospacedSystemFont(ofSize: size, weight: .regular)
+        tabWidth = config.tabWidth
+        themePreference = config.theme
+        largeFileThresholdBytes = config.largeFileThresholdBytes
+
+        if isViewLoaded {
+            applyEditorFormatting()
+            if hasLoadedInitialContent {
+                applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: hasExternalUpdate)
+                let isLarge = byteCount > largeFileThresholdBytes
+                syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+            }
+        }
+    }
+
+    func configure(
+        tab: MainTabItem,
+        workspaceName: String? = nil,
+        branchName: String? = nil,
+        showWorkspacePill: Bool = false,
+        fileContentProvider: () -> String?
+    ) {
+        loadViewIfNeeded()
+        fileURL = tab.fileURL?.standardizedFileURL
+        hasExternalUpdate = tab.hasExternalUpdate
+
+        if !hasLoadedInitialContent {
+            let loaded = fileContentProvider() ?? ""
+            hasLoadedInitialContent = true
+            setTextProgrammatically(loaded)
+        }
+
+        let currentText = textView.text ?? ""
+        byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: currentText) } ?? currentText.utf8.count
+        let isLarge = byteCount > largeFileThresholdBytes
+        applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: tab.hasExternalUpdate)
+        updatePathBar()
+        syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+
+        if case .file(let line, let column) = tab.kind,
+           let line,
+           (lastAppliedNavigation.line != line || lastAppliedNavigation.column != column) {
+            lastAppliedNavigation = (line, column)
+            scrollTo(line: line, column: column ?? 1)
+        }
+
+        updateCursorPosition()
+
+        let hasWorkspace = !(workspaceName?.isEmpty ?? true)
+        workspacePillView.update(workspaceName: workspaceName, branchName: branchName)
+        workspacePillView.isHidden = !showWorkspacePill || !hasWorkspace
+    }
+
+    func reloadContent(_ content: String) {
+        loadViewIfNeeded()
+        hasLoadedInitialContent = true
+        hasExternalUpdate = false
+        removeSyntaxHighlightingPlugin()
+        setTextProgrammatically(content)
+        byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: content) } ?? content.utf8.count
+        let isLarge = byteCount > largeFileThresholdBytes
+        applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: false)
+        updatePathBar()
+        syncSyntaxHighlighting(isLarge: isLarge, forceReattach: true)
+        updateCursorPosition()
+    }
+
+    func currentText() -> String {
+        textView.text ?? ""
+    }
+
+    func currentCursorPosition() -> (line: Int, column: Int) {
+        cursorPosition
+    }
+
+    func saveDocument() {
+        guard hasLoadedInitialContent else { return }
+        onSave?(textView.text ?? "")
+    }
+
+    func focusEditor() {
+        loadViewIfNeeded()
+        view.window?.makeFirstResponder(textView)
+    }
+
+    private func setupPathBar() {
+        pathBar.translatesAutoresizingMaskIntoConstraints = false
+
+        pathLabel.font = .systemFont(ofSize: 12, weight: .regular)
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        languageButton.target = self
+        languageButton.action = #selector(languageButtonTapped)
+
+        trailingActionsStack.orientation = .horizontal
+        trailingActionsStack.alignment = .centerY
+        trailingActionsStack.spacing = PhasmSpacing.xs
+        trailingActionsStack.translatesAutoresizingMaskIntoConstraints = false
+        trailingActionsStack.setContentHuggingPriority(.required, for: .horizontal)
+        trailingActionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        trailingActionsStack.addArrangedSubview(languageButton)
+
+        pathBar.addSubview(pathLabel)
+        pathBar.addSubview(trailingActionsStack)
+
+        NSLayoutConstraint.activate([
+            pathLabel.leadingAnchor.constraint(equalTo: pathBar.leadingAnchor, constant: PhasmSpacing.sm),
+            pathLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingActionsStack.leadingAnchor, constant: -PhasmSpacing.s),
+            pathLabel.centerYAnchor.constraint(equalTo: pathBar.centerYAnchor),
+
+            trailingActionsStack.trailingAnchor.constraint(equalTo: pathBar.trailingAnchor, constant: -PhasmSpacing.s),
+            trailingActionsStack.centerYAnchor.constraint(equalTo: pathBar.centerYAnchor),
+        ])
+    }
+
+    private func effectiveLanguageInfo() -> EditorLanguageInfo {
+        if let manualLanguageOverride {
+            return manualLanguageOverride
+        }
+        if let fileURL {
+            return EditorLanguageInfo.detect(for: fileURL)
+        }
+        return .plainText
+    }
+
+    private func updatePathBar() {
+        if let fileURL {
+            let fullPath = fileURL.path
+            let fileName = fileURL.lastPathComponent
+            let directoryPrefix = String(fullPath.dropLast(fileName.count))
+
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingMiddle
+
+            let font = NSFont.systemFont(ofSize: 12, weight: .regular)
+            let attributed = NSMutableAttributedString(
+                string: directoryPrefix,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: PhasmColors.textSecondary,
+                    .paragraphStyle: paragraph,
+                ]
+            )
+            attributed.append(
+                NSAttributedString(
+                    string: fileName,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: PhasmColors.textPrimary,
+                        .paragraphStyle: paragraph,
+                    ]
+                )
+            )
+            pathLabel.attributedStringValue = attributed
+            pathLabel.toolTip = fullPath
+        } else {
+            pathLabel.stringValue = ""
+            pathLabel.toolTip = nil
+        }
+
+        languageButton.setTitle(effectiveLanguageInfo().displayName)
+    }
+
+    private func setupBanner() {
+        bannerView.wantsLayer = true
+        bannerView.translatesAutoresizingMaskIntoConstraints = false
+        bannerView.isHidden = true
+
+        bannerLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        bannerLabel.textColor = PhasmColors.textPrimary
+        bannerLabel.lineBreakMode = .byTruncatingTail
+        bannerLabel.translatesAutoresizingMaskIntoConstraints = false
+        bannerLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        reloadButton.target = self
+        reloadButton.action = #selector(reloadBannerTapped)
+
+        keepButton.target = self
+        keepButton.action = #selector(keepBannerTapped)
+
+        bannerView.addSubview(bannerLabel)
+        bannerView.addSubview(reloadButton)
+        bannerView.addSubview(keepButton)
+        bannerView.addSubview(bannerSeparator)
+
+        NSLayoutConstraint.activate([
+            bannerLabel.leadingAnchor.constraint(equalTo: bannerView.leadingAnchor, constant: PhasmSpacing.sm),
+            bannerLabel.trailingAnchor.constraint(lessThanOrEqualTo: reloadButton.leadingAnchor, constant: -PhasmSpacing.s),
+            bannerLabel.centerYAnchor.constraint(equalTo: bannerView.centerYAnchor),
+
+            keepButton.trailingAnchor.constraint(equalTo: bannerView.trailingAnchor, constant: -PhasmSpacing.sm),
+            keepButton.centerYAnchor.constraint(equalTo: bannerView.centerYAnchor),
+
+            reloadButton.trailingAnchor.constraint(equalTo: keepButton.leadingAnchor, constant: -6),
+            reloadButton.centerYAnchor.constraint(equalTo: bannerView.centerYAnchor),
+
+            bannerSeparator.leadingAnchor.constraint(equalTo: bannerView.leadingAnchor),
+            bannerSeparator.trailingAnchor.constraint(equalTo: bannerView.trailingAnchor),
+            bannerSeparator.bottomAnchor.constraint(equalTo: bannerView.bottomAnchor),
+        ])
+    }
+
+    private func setupEditor() {
+        editorScrollView.hasVerticalScroller = true
+        editorScrollView.hasHorizontalScroller = false
+        editorScrollView.drawsBackground = true
+        editorScrollView.backgroundColor = PhasmColors.mainBackground
+        editorScrollView.translatesAutoresizingMaskIntoConstraints = false
+        editorScrollView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.allowsUndo = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isAutomaticTextCompletionEnabled = false
+        textView.highlightSelectedLine = true
+        textView.showsLineNumbers = true
+        textView.isHorizontallyResizable = false
+        textView.textDelegate = self
+
+        if let gutterView = textView.gutterView {
+            gutterView.highlightSelectedLine = true
+            gutterView.drawSeparator = true
+        }
+
+        applyEditorFormatting()
+    }
+
+    private func applyEditorFormatting() {
+        view.layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: view)
+        editorScrollView.backgroundColor = PhasmColors.mainBackground
+
+        textView.font = editorFont
+        textView.textColor = PhasmColors.textPrimary
+        textView.insertionPointColor = PhasmColors.textPrimary
+        textView.backgroundColor = PhasmColors.mainBackground
+        textView.selectedLineHighlightColor = PhasmColors.selectedLineHighlight
+
+        if let gutterView = textView.gutterView {
+            gutterView.font = editorFont
+            gutterView.textColor = PhasmColors.textTertiary
+            gutterView.selectedLineTextColor = PhasmColors.textSecondary
+            gutterView.selectedLineHighlightColor = PhasmColors.selectedLineHighlight
+            gutterView.separatorColor = PhasmColors.hairline
+            gutterView.drawSeparator = true
+        }
+
+        let spaceWidth = (" " as NSString).size(withAttributes: [.font: editorFont]).width
+        let tabInterval = max(12, spaceWidth * CGFloat(tabWidth))
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.tabStops = []
+        paragraph.defaultTabInterval = tabInterval
+        textView.defaultParagraphStyle = paragraph
+    }
+
+    private func currentThemeSignature() -> ThemeSignature {
+        let isDark: Bool
+        switch themePreference {
+        case .dark:
+            isDark = true
+        case .light:
+            isDark = false
+        case .system:
+            let effective = isViewLoaded ? view.effectiveAppearance : NSApp.effectiveAppearance
+            isDark = effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+        return ThemeSignature(isDark: isDark, fontName: editorFontName, fontSize: editorFontSize)
+    }
+
+    private func handleAppearanceChanged() {
+        guard isViewLoaded else { return }
+        applyEditorFormatting()
+        updatePathBar()
+        if !bannerView.isHidden {
+            bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
+        }
+        guard hasLoadedInitialContent else { return }
+        let isLarge = byteCount > largeFileThresholdBytes
+        syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+    }
+
+    private func syncSyntaxHighlighting(isLarge: Bool, forceReattach: Bool) {
+        let targetLanguage: EditorSyntaxLanguage? = isLarge ? nil : effectiveLanguageInfo().syntax
+        let signature = currentThemeSignature()
+        let shouldBeActive = targetLanguage != nil
+
+        if !forceReattach,
+           activeSyntaxLanguage == targetLanguage,
+           activeThemeSignature == signature,
+           isSyntaxHighlightingActive == shouldBeActive {
+            return
+        }
+
+        removeSyntaxHighlightingPlugin()
+        applyEditorFormatting()
+
+        guard let targetLanguage else {
+            activeThemeSignature = signature
+            return
+        }
+
+        let theme = EditorThemeBuilder.makeTheme(isDark: signature.isDark, baseFont: editorFont)
+        textView.addPlugin(targetLanguage.makeNeonPlugin(theme: theme), id: syntaxPluginID)
+        activeSyntaxLanguage = targetLanguage
+        activeThemeSignature = signature
+        isSyntaxHighlightingActive = true
+    }
+
+    private func removeSyntaxHighlightingPlugin() {
+        if isSyntaxHighlightingActive {
+            textView.removePlugin(syntaxPluginID)
+        }
+        if !textView.textLayoutManager.documentRange.isEmpty {
+            textView.textLayoutManager.removeRenderingAttribute(
+                .foregroundColor,
+                for: textView.textLayoutManager.documentRange
+            )
+        }
+        activeSyntaxLanguage = nil
+        isSyntaxHighlightingActive = false
+    }
+
+    private func fileByteSize(for url: URL, fallbackText: String) -> Int {
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+            return size
+        }
+        return fallbackText.utf8.count
+    }
+
+    private func applyLargeFileBehavior(byteCount: Int, hasExternalUpdate: Bool) {
+        let isLarge = byteCount > largeFileThresholdBytes
+        editorScrollView.hasHorizontalScroller = !isLarge
+        textView.isHorizontallyResizable = !isLarge
+        updateBanner(
+            hasExternalUpdate: hasExternalUpdate,
+            largeFileByteCount: isLarge ? byteCount : nil
+        )
+    }
+
+    private func updateBanner(hasExternalUpdate: Bool, largeFileByteCount: Int?) {
+        if hasExternalUpdate {
+            bannerLabel.stringValue = "File changed on disk."
+            reloadButton.isHidden = false
+            keepButton.isHidden = false
+            bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
+            setBannerVisible(true)
+        } else if let largeFileByteCount {
+            let formatted = ByteCountFormatter.string(fromByteCount: Int64(largeFileByteCount), countStyle: .file)
+            bannerLabel.stringValue = "Large file (\(formatted)) — syntax highlighting and line wrapping disabled for performance."
+            reloadButton.isHidden = true
+            keepButton.isHidden = true
+            bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
+            setBannerVisible(true)
+        } else {
+            setBannerVisible(false)
+        }
+    }
+
+    private func setBannerVisible(_ visible: Bool) {
+        bannerView.isHidden = !visible
+        bannerHeightConstraint?.constant = visible ? 34 : 0
+    }
+
+    private func setTextProgrammatically(_ text: String) {
+        isProgrammaticEdit = true
+        textView.text = text
+        isProgrammaticEdit = false
+    }
+
+    private func scrollTo(line: Int, column: Int) {
+        let text = (textView.text ?? "") as NSString
+        guard text.length > 0 else { return }
+
+        var currentLine = 1
+        var index = 0
+        while currentLine < line && index < text.length {
+            let lineRange = text.lineRange(for: NSRange(location: index, length: 0))
+            index = NSMaxRange(lineRange)
+            currentLine += 1
+        }
+
+        let targetLineRange = text.lineRange(for: NSRange(location: min(index, text.length), length: 0))
+        let colOffset = max(0, column - 1)
+        let targetLocation = min(targetLineRange.location + colOffset, NSMaxRange(targetLineRange))
+        let selection = NSRange(location: min(targetLocation, text.length), length: 0)
+        textView.textSelection = selection
+        textView.scrollRangeToVisible(selection)
+    }
+
+    private func updateCursorPosition() {
+        let text = (textView.text ?? "") as NSString
+        let rawLocation = textView.selectedRange().location
+        let location = rawLocation == NSNotFound ? 0 : min(rawLocation, text.length)
+        let prefix = text.substring(to: location)
+        let lines = prefix.split(separator: "\n", omittingEmptySubsequences: false)
+        let lineNumber = max(1, lines.count)
+        let columnNumber = (lines.last?.count ?? 0) + 1
+        cursorPosition = (lineNumber, columnNumber)
+        cursorPillView.update(line: lineNumber, column: columnNumber)
+    }
+
+    @objc private func languageButtonTapped() {
+        let menu = NSMenu()
+        let activeSyntax = effectiveLanguageInfo().syntax
+
+        let plainItem = NSMenuItem(
+            title: EditorLanguageInfo.plainText.displayName,
+            action: #selector(languageMenuItemTapped(_:)),
+            keyEquivalent: ""
+        )
+        plainItem.target = self
+        plainItem.tag = -1
+        plainItem.state = (activeSyntax == nil) ? .on : .off
+        menu.addItem(plainItem)
+        menu.addItem(.separator())
+
+        for (index, language) in EditorSyntaxLanguage.allCases.enumerated() {
+            let item = NSMenuItem(
+                title: language.displayName,
+                action: #selector(languageMenuItemTapped(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = index
+            item.state = (activeSyntax == language) ? .on : .off
+            menu.addItem(item)
+        }
+
+        let anchor = NSPoint(x: 0, y: languageButton.bounds.height + 4)
+        menu.popUp(positioning: nil, at: anchor, in: languageButton)
+    }
+
+    @objc private func languageMenuItemTapped(_ sender: NSMenuItem) {
+        if sender.tag < 0 {
+            manualLanguageOverride = .plainText
+        } else if EditorSyntaxLanguage.allCases.indices.contains(sender.tag) {
+            manualLanguageOverride = EditorLanguageInfo(syntax: EditorSyntaxLanguage.allCases[sender.tag])
+        } else {
+            return
+        }
+        updatePathBar()
+        let isLarge = byteCount > largeFileThresholdBytes
+        syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+    }
+
+    @objc private func reloadBannerTapped() {
+        onReloadExternalChange?()
+    }
+
+    @objc private func keepBannerTapped() {
+        onKeepLocalChanges?()
+    }
+}
+
+extension EditorDocumentViewController: @preconcurrency STTextViewDelegate {
+    func textViewDidChangeText(_ notification: Notification) {
+        guard !isProgrammaticEdit else { return }
+        onMarkDirty?(true)
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        updateCursorPosition()
+    }
+}
+
+@MainActor
+private final class PhasmTextView: STTextView {
+    override func mouseDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.type == .leftMouseDown,
+           event.clickCount == 1,
+           flags == [.command] || flags == [.option, .shift],
+           let translatedEvent = NSEvent.mouseEvent(
+               with: event.type,
+               location: event.locationInWindow,
+               modifierFlags: [.control, .shift],
+               timestamp: event.timestamp,
+               windowNumber: event.windowNumber,
+               context: nil,
+               eventNumber: event.eventNumber,
+               clickCount: event.clickCount,
+               pressure: event.pressure
+           ) {
+            super.mouseDown(with: translatedEvent)
+            return
+        }
+
+        super.mouseDown(with: event)
+    }
+}
+
+@MainActor
+private final class EditorContainerView: NSView {
+    var onEffectiveAppearanceChange: (() -> Void)?
+    var onMouseDown: (() -> Void)?
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        onEffectiveAppearanceChange?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?()
+        super.mouseDown(with: event)
+    }
+}
+
+@MainActor
+private final class EditorLanguageButton: NSControl {
+    private let label = NSTextField(labelWithString: "")
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.xs
+        translatesAutoresizingMaskIntoConstraints = false
+        toolTip = "Select Syntax Language"
+
+        label.font = .systemFont(ofSize: 12, weight: .regular)
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 22),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setTitle(_ title: String) {
+        label.stringValue = title
+        invalidateIntrinsicContentSize()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        applyAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        applyAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, let action else { return }
+        sendAction(action, to: target)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        let bg: NSColor = isHovered ? PhasmColors.rowHover : .clear
+        layer?.backgroundColor = bg.resolvedCGColor(in: self)
+        label.textColor = isHovered ? PhasmColors.textPrimary : PhasmColors.textSecondary
+    }
+}
+
+@MainActor
+private final class EditorCursorPillView: NSView {
+    private let label = NSTextField(labelWithString: "Ln 1, Col 1 · UTF-8")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.s
+        layer?.borderWidth = 1
+        translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        label.textColor = PhasmColors.textSecondary
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func update(line: Int, column: Int) {
+        label.stringValue = "Ln \(line), Col \(column) · UTF-8"
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: self)
+        layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: self)
+    }
+}

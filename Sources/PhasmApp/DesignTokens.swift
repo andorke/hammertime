@@ -1,0 +1,836 @@
+import AppKit
+
+enum PhasmSpacing {
+    static let xxs: CGFloat = 2
+    static let xs: CGFloat = 4
+    static let s: CGFloat = 8
+    static let sm: CGFloat = 12
+    static let m: CGFloat = 16
+    static let l: CGFloat = 24
+    static let xl: CGFloat = 32
+    static let xxl: CGFloat = 48
+}
+
+enum PhasmRadius {
+    static let xs: CGFloat = 4
+    static let s: CGFloat = 6
+    static let m: CGFloat = 8
+    static let l: CGFloat = 12
+}
+
+enum PhasmDesign {
+    static let titlebarHeight: CGFloat = 40
+    static let toolRailWidth: CGFloat = 44
+    static let defaultSidebarWidth: CGFloat = 260
+    static let pathBarHeight: CGFloat = 30
+    static let tabPillHeight: CGFloat = 26
+    static let collapsedTabsLeadingInset: CGFloat = 36
+}
+
+enum PhasmColors {
+    static var mainBackground: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.0784, green: 0.0784, blue: 0.0863, alpha: 1),
+            light: NSColor(srgbRed: 0.9804, green: 0.9804, blue: 0.9804, alpha: 1)
+        )
+    }
+
+    static var elevatedSurface: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.1020, green: 0.1020, blue: 0.1137, alpha: 1),
+            light: NSColor(srgbRed: 0.9529, green: 0.9529, blue: 0.9608, alpha: 1)
+        )
+    }
+
+    static var sidebarOverlay: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.14, green: 0.15, blue: 0.17, alpha: 0.38),
+            light: NSColor(srgbRed: 0.95, green: 0.95, blue: 0.97, alpha: 0.28)
+        )
+    }
+
+    static var pillFill: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.08),
+            light: NSColor.black.withAlphaComponent(0.06)
+        )
+    }
+
+    static var pillHover: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.11),
+            light: NSColor.black.withAlphaComponent(0.09)
+        )
+    }
+
+    static var rowHover: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.06),
+            light: NSColor.black.withAlphaComponent(0.04)
+        )
+    }
+
+    static var selectedRow: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.10),
+            light: NSColor.black.withAlphaComponent(0.08)
+        )
+    }
+
+    static var tabActive: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.09),
+            light: NSColor.black.withAlphaComponent(0.08)
+        )
+    }
+
+    static var tabHover: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.05),
+            light: NSColor.black.withAlphaComponent(0.04)
+        )
+    }
+
+    static var pillBorder: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.09),
+            light: NSColor.black.withAlphaComponent(0.09)
+        )
+    }
+
+    static var panelBorder: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.10),
+            light: NSColor.black.withAlphaComponent(0.10)
+        )
+    }
+
+    static var hairline: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.08),
+            light: NSColor.black.withAlphaComponent(0.08)
+        )
+    }
+
+    static var focusBorder: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.18),
+            light: NSColor.black.withAlphaComponent(0.20)
+        )
+    }
+
+    static var selectedLineHighlight: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.04),
+            light: NSColor.black.withAlphaComponent(0.04)
+        )
+    }
+
+    static var textPrimary: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.9490, green: 0.9490, blue: 0.9608, alpha: 1),
+            light: NSColor(srgbRed: 0.1020, green: 0.1020, blue: 0.1137, alpha: 1)
+        )
+    }
+
+    static var textSecondary: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.5569, green: 0.5647, blue: 0.5961, alpha: 1),
+            light: NSColor(srgbRed: 0.4196, green: 0.4275, blue: 0.4588, alpha: 1)
+        )
+    }
+
+    static var textTertiary: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.3686, green: 0.3765, blue: 0.4078, alpha: 1),
+            light: NSColor(srgbRed: 0.5961, green: 0.6039, blue: 0.6353, alpha: 1)
+        )
+    }
+
+    static var runningGreen: NSColor {
+        NSColor(srgbRed: 0.2902, green: 0.8706, blue: 0.5020, alpha: 1) // #4ADE80
+    }
+
+    static var bellAmber: NSColor {
+        NSColor(srgbRed: 0.9843, green: 0.7490, blue: 0.1412, alpha: 1) // #FBBF24
+    }
+
+    static var gitModified: NSColor {
+        NSColor(srgbRed: 0.8980, green: 0.6627, blue: 0.2353, alpha: 1) // #E5A93C
+    }
+
+    static var gitAdded: NSColor {
+        NSColor(srgbRed: 0.2902, green: 0.8706, blue: 0.5020, alpha: 1) // #4ADE80
+    }
+
+    static var gitDeleted: NSColor {
+        NSColor(srgbRed: 0.9725, green: 0.4431, blue: 0.4431, alpha: 1) // #F87171
+    }
+
+    static var accentBlue: NSColor {
+        NSColor(srgbRed: 0.3059, green: 0.5569, blue: 0.9686, alpha: 1) // #4E8EF7
+    }
+
+    static var folderNeutral: NSColor {
+        dynamic(
+            dark: NSColor(srgbRed: 0.6118, green: 0.6392, blue: 0.6863, alpha: 1), // #9CA3AF
+            light: NSColor(srgbRed: 0.4196, green: 0.4275, blue: 0.4588, alpha: 1)
+        )
+    }
+
+    private static func dynamic(dark: NSColor, light: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [.darkAqua, .aqua])
+            return match == .aqua ? light : dark
+        }
+    }
+}
+
+extension NSColor {
+    @MainActor
+    func resolvedCGColor(in view: NSView) -> CGColor {
+        var resolved: CGColor = cgColor
+        view.effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = self.cgColor
+        }
+        return resolved
+    }
+}
+
+extension NSAlert {
+    @MainActor
+    func hideAppIcon() {
+        icon = NSImage(size: .zero)
+        layout()
+
+        guard let contentView = window.contentView else { return }
+        let imageViews = collectAlertImageViews(in: contentView)
+        guard !imageViews.isEmpty else { return }
+
+        for imageView in imageViews {
+            imageView.isHidden = true
+            imageView.image = nil
+
+            for constraint in imageView.constraints where constraint.firstAttribute == .width || constraint.firstAttribute == .height {
+                constraint.constant = 0
+            }
+        }
+
+        if contentView.constraints.isEmpty {
+            guard let topImageView = imageViews.first(where: { $0.superview === contentView }) else { return }
+            let topInset = max(0, contentView.frame.height - topImageView.frame.maxY)
+            let maxRemainingY = contentView.subviews
+                .filter { !$0.isHidden }
+                .map(\.frame.maxY)
+                .max() ?? 0
+            let targetHeight = maxRemainingY + topInset
+            guard targetHeight > 0, targetHeight < contentView.frame.height else { return }
+
+            let savedMasks = contentView.subviews.map { ($0, $0.autoresizingMask) }
+            for subview in contentView.subviews {
+                subview.autoresizingMask.remove(.minYMargin)
+            }
+            window.setContentSize(NSSize(width: contentView.frame.width, height: targetHeight))
+            for (subview, mask) in savedMasks {
+                subview.autoresizingMask = mask
+            }
+        } else {
+            let verticalAttributes: Set<NSLayoutConstraint.Attribute> = [.top, .bottom, .firstBaseline, .lastBaseline]
+            for constraint in contentView.constraints {
+                let referencesImageView = imageViews.contains {
+                    constraint.firstItem === $0 || constraint.secondItem === $0
+                }
+                guard referencesImageView else { continue }
+                if verticalAttributes.contains(constraint.firstAttribute) || verticalAttributes.contains(constraint.secondAttribute) {
+                    constraint.constant = 0
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func collectAlertImageViews(in root: NSView) -> [NSImageView] {
+        var result: [NSImageView] = []
+        for subview in root.subviews where subview !== accessoryView {
+            if let imageView = subview as? NSImageView {
+                result.append(imageView)
+            } else {
+                result.append(contentsOf: collectAlertImageViews(in: subview))
+            }
+        }
+        return result
+    }
+}
+
+@MainActor
+final class PhasmHairlineView: NSView {
+    enum Orientation {
+        case horizontal
+        case vertical
+    }
+
+    private let orientation: Orientation
+    private var color: NSColor
+
+    init(orientation: Orientation = .horizontal, color: NSColor = PhasmColors.hairline) {
+        self.orientation = orientation
+        self.color = color
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        applyColor()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        switch orientation {
+        case .horizontal:
+            return NSSize(width: NSView.noIntrinsicMetric, height: 1)
+        case .vertical:
+            return NSSize(width: 1, height: NSView.noIntrinsicMetric)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyColor()
+    }
+
+    func setColor(_ newColor: NSColor) {
+        color = newColor
+        applyColor()
+    }
+
+    private func applyColor() {
+        layer?.backgroundColor = color.resolvedCGColor(in: self)
+    }
+}
+
+@MainActor
+final class PhasmFrostedView: NSVisualEffectView {
+    private let tintOverlay = NSView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        material = .sidebar
+        blendingMode = .behindWindow
+        state = .followsWindowActiveState
+
+        tintOverlay.wantsLayer = true
+        tintOverlay.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(tintOverlay)
+
+        NSLayoutConstraint.activate([
+            tintOverlay.topAnchor.constraint(equalTo: topAnchor),
+            tintOverlay.leadingAnchor.constraint(equalTo: leadingAnchor),
+            tintOverlay.trailingAnchor.constraint(equalTo: trailingAnchor),
+            tintOverlay.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        tintOverlay.layer?.backgroundColor = PhasmColors.sidebarOverlay.resolvedCGColor(in: self)
+    }
+}
+
+@MainActor
+class PhasmSplitView: NSSplitView {
+    override var dividerThickness: CGFloat { 1 }
+    override var dividerColor: NSColor { PhasmColors.hairline }
+}
+
+@MainActor
+final class PhasmRoundedSelectionRowView: NSTableRowView {
+    private let horizontalInset: CGFloat
+    private let verticalInset: CGFloat
+    private let radius: CGFloat
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    init(
+        horizontalInset: CGFloat = PhasmSpacing.s,
+        verticalInset: CGFloat = 1,
+        cornerRadius: CGFloat = PhasmRadius.s
+    ) {
+        self.horizontalInset = horizontalInset
+        self.verticalInset = verticalInset
+        self.radius = cornerRadius
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        .normal
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        needsDisplay = true
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        guard !isSelected, isHovered else { return }
+        drawPill(color: PhasmColors.rowHover)
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        drawPill(color: PhasmColors.selectedRow)
+    }
+
+    private func drawPill(color: NSColor) {
+        let rect = bounds.insetBy(dx: horizontalInset, dy: verticalInset)
+        guard rect.width > 0, rect.height > 0 else { return }
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        color.setFill()
+        path.fill()
+    }
+}
+
+@MainActor
+final class PhasmHoverButton: NSButton {
+    var isActiveState = false {
+        didSet {
+            guard isActiveState != oldValue else { return }
+            applyAppearance()
+        }
+    }
+
+    var activeBackgroundColor: NSColor = PhasmColors.selectedRow {
+        didSet { applyAppearance() }
+    }
+
+    var hoverBackgroundColor: NSColor = PhasmColors.rowHover {
+        didSet { applyAppearance() }
+    }
+
+    var normalTintColor: NSColor = PhasmColors.textSecondary {
+        didSet { applyAppearance() }
+    }
+
+    var activeTintColor: NSColor = PhasmColors.textPrimary {
+        didSet { applyAppearance() }
+    }
+
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    init(
+        symbolName: String? = nil,
+        lucideName: String? = nil,
+        iconSize: CGFloat = 14,
+        pointSize: CGFloat = 13,
+        weight: NSFont.Weight = .regular,
+        title: String = "",
+        cornerRadius: CGFloat = PhasmRadius.s,
+        toolTip: String? = nil
+    ) {
+        super.init(frame: .zero)
+        self.title = title
+        isBordered = false
+        bezelStyle = .regularSquare
+        focusRingType = .none
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        translatesAutoresizingMaskIntoConstraints = false
+        self.toolTip = toolTip
+
+        if let lucideName, let icon = PhasmIcons.lucide(lucideName, size: iconSize, fallbackSymbol: symbolName) {
+            image = icon
+            imageScaling = .scaleProportionallyDown
+            imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+            setAccessibilityLabel(toolTip ?? title)
+        } else if let symbolName {
+            image = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip ?? title)
+            symbolConfiguration = .init(pointSize: pointSize, weight: weight)
+            imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        } else {
+            imagePosition = .noImage
+        }
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override var isEnabled: Bool {
+        didSet { applyAppearance() }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        applyAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        applyAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func applyAppearance() {
+        let tint: NSColor
+        if !isEnabled {
+            tint = PhasmColors.textTertiary
+        } else if isActiveState || isHovered {
+            tint = activeTintColor
+        } else {
+            tint = normalTintColor
+        }
+        contentTintColor = tint
+
+        let bg: NSColor
+        if isActiveState {
+            bg = activeBackgroundColor
+        } else if isHovered && isEnabled {
+            bg = hoverBackgroundColor
+        } else {
+            bg = .clear
+        }
+        layer?.backgroundColor = bg.resolvedCGColor(in: self)
+    }
+}
+
+@MainActor
+final class PhasmPillButton: NSButton {
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+    private let horizontalPadding: CGFloat
+    private let verticalPadding: CGFloat
+
+    init(
+        title: String,
+        symbolName: String? = nil,
+        lucideName: String? = nil,
+        iconSize: CGFloat = 13,
+        symbolPointSize: CGFloat = 12,
+        fontSize: CGFloat = 12,
+        weight: NSFont.Weight = .medium,
+        cornerRadius: CGFloat = PhasmRadius.m,
+        horizontalPadding: CGFloat = 10,
+        verticalPadding: CGFloat = 5,
+        toolTip: String? = nil
+    ) {
+        self.horizontalPadding = horizontalPadding
+        self.verticalPadding = verticalPadding
+        super.init(frame: .zero)
+        self.title = title
+        self.font = .systemFont(ofSize: fontSize, weight: weight)
+        isBordered = false
+        bezelStyle = .regularSquare
+        focusRingType = .none
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.borderWidth = 1
+        translatesAutoresizingMaskIntoConstraints = false
+        self.toolTip = toolTip
+
+        if let lucideName, let icon = PhasmIcons.lucide(lucideName, size: iconSize, fallbackSymbol: symbolName) {
+            image = icon
+            imageScaling = .scaleProportionallyDown
+            imagePosition = .imageLeading
+            imageHugsTitle = true
+            setAccessibilityLabel(toolTip ?? title)
+        } else if let symbolName {
+            image = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip ?? title)
+            symbolConfiguration = .init(pointSize: symbolPointSize, weight: weight)
+            imagePosition = .imageLeading
+            imageHugsTitle = true
+        } else {
+            imagePosition = .noImage
+        }
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(
+            width: base.width + horizontalPadding * 2,
+            height: max(22, base.height + verticalPadding * 2)
+        )
+    }
+
+    override var isEnabled: Bool {
+        didSet { applyAppearance() }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        applyAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        applyAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        let bg = (isHovered && isEnabled) ? PhasmColors.pillHover : PhasmColors.pillFill
+        layer?.backgroundColor = bg.resolvedCGColor(in: self)
+        layer?.borderColor = PhasmColors.pillBorder.resolvedCGColor(in: self)
+        contentTintColor = isEnabled ? PhasmColors.textPrimary : PhasmColors.textTertiary
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        attributedTitle = NSAttributedString(
+            string: title,
+            attributes: [
+                .font: font ?? NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: isEnabled ? PhasmColors.textPrimary : PhasmColors.textTertiary,
+                .paragraphStyle: paragraph,
+            ]
+        )
+    }
+}
+
+@MainActor
+final class PhasmHudPanelContainerView: NSVisualEffectView {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        material = .hudWindow
+        state = .active
+        blendingMode = .behindWindow
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.l
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: self)
+    }
+}
+
+@MainActor
+class PhasmTitlebarDragView: NSView {
+    var onSingleClick: (() -> Void)?
+    var backgroundColor: NSColor? {
+        didSet {
+            if backgroundColor != nil {
+                wantsLayer = true
+            }
+            applyBackgroundColor()
+        }
+    }
+
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyBackgroundColor()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.performZoom(nil)
+            return
+        }
+        onSingleClick?()
+        window?.performDrag(with: event)
+    }
+
+    private func applyBackgroundColor() {
+        if let backgroundColor {
+            layer?.backgroundColor = backgroundColor.resolvedCGColor(in: self)
+        } else {
+            layer?.backgroundColor = nil
+        }
+    }
+}
+
+@MainActor
+final class PhasmWorkspaceStatusPillView: NSView {
+    private let stack = NSStackView()
+    private let workspaceLabel = NSTextField(labelWithString: "")
+    private let branchIcon = NSImageView()
+    private let branchLabel = NSTextField(labelWithString: "")
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.s
+        layer?.borderWidth = 1
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentHuggingPriority(.required, for: .vertical)
+
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+
+        workspaceLabel.font = font
+        workspaceLabel.textColor = PhasmColors.textSecondary
+        workspaceLabel.lineBreakMode = .byTruncatingTail
+        workspaceLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        branchIcon.image = PhasmIcons.lucide("git-branch", size: 10, fallbackSymbol: "arrow.triangle.branch")
+        branchIcon.imageScaling = .scaleProportionallyDown
+        branchIcon.contentTintColor = PhasmColors.textSecondary
+        branchIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        branchLabel.font = font
+        branchLabel.textColor = PhasmColors.textSecondary
+        branchLabel.lineBreakMode = .byTruncatingTail
+        branchLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 3
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(workspaceLabel)
+        stack.addArrangedSubview(branchIcon)
+        stack.addArrangedSubview(branchLabel)
+        stack.setCustomSpacing(6, after: workspaceLabel)
+
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            branchIcon.widthAnchor.constraint(equalToConstant: 10),
+            branchIcon.heightAnchor.constraint(equalToConstant: 10),
+
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -4),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func update(workspaceName: String?, branchName: String?) {
+        workspaceLabel.stringValue = workspaceName ?? ""
+
+        if let branchName, !branchName.isEmpty {
+            branchLabel.stringValue = branchName
+            branchIcon.isHidden = false
+            branchLabel.isHidden = false
+        } else {
+            branchLabel.stringValue = ""
+            branchIcon.isHidden = true
+            branchLabel.isHidden = true
+        }
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: self)
+        layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: self)
+        branchIcon.contentTintColor = PhasmColors.textSecondary
+    }
+}

@@ -1,0 +1,25 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+
+# Vendor binaries & external checkouts
+Vendor/GhosttyKit.xcframework
+Vendor/ghostty/
+
+# Editors & Local Tooling
+.idea/
+.agents/
+icon/
+
+# macOS
+.DS_Store
+*.swp
+*~
+
+# Packaging
+dist/
+Packaging/*.iconset
+.slimspec/changes/

@@ -1,0 +1,1847 @@
+import AppKit
+import PhasmCore
+
+@main
+@MainActor
+final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
+    private var windowController: MainWindowController?
+    private var pendingOpenURLs: [URL] = []
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = PhasmAppDelegate()
+        app.setActivationPolicy(.regular)
+        app.delegate = delegate
+        app.run()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = makeMainMenu()
+        let controller = MainWindowController()
+        windowController = controller
+        controller.showWindow(nil)
+        let launchURLs = pendingOpenURLs + parseCLIURLs()
+        pendingOpenURLs.removeAll()
+        if !launchURLs.isEmpty {
+            controller.openDroppedURLs(launchURLs)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        if let windowController {
+            windowController.openDroppedURLs(urls)
+            NSApp.activate(ignoringOtherApps: true)
+            windowController.window?.makeKeyAndOrderFront(nil)
+        } else {
+            pendingOpenURLs.append(contentsOf: urls)
+        }
+    }
+
+    func application(_ sender: NSApplication, openFile filename: String) -> Bool {
+        let url = URL(fileURLWithPath: filename).standardizedFileURL
+        application(sender, open: [url])
+        return true
+    }
+
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        let urls = filenames.map { URL(fileURLWithPath: $0).standardizedFileURL }
+        application(sender, open: urls)
+        sender.reply(toOpenOrPrint: .success)
+    }
+
+    private func parseCLIURLs() -> [URL] {
+        let fileManager = FileManager.default
+        let currentDirectoryURL = URL(fileURLWithPath: fileManager.currentDirectoryPath, isDirectory: true)
+        return CommandLine.arguments.dropFirst().compactMap { argument in
+            guard !argument.isEmpty, !argument.hasPrefix("-") else { return nil }
+            let expanded = (argument as NSString).expandingTildeInPath
+            let candidateURL = expanded.hasPrefix("/")
+                ? URL(fileURLWithPath: expanded)
+                : URL(fileURLWithPath: expanded, relativeTo: currentDirectoryURL)
+            let standardized = candidateURL.standardizedFileURL
+            guard fileManager.fileExists(atPath: standardized.path) else { return nil }
+            return standardized
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let windowController else { return .terminateNow }
+        return windowController.confirmTermination() ? .terminateNow : .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        windowController?.saveStateImmediately()
+    }
+
+    @objc private func newFile(_ sender: Any?) {
+        windowController?.promptNewFile()
+    }
+
+    @objc private func openProject(_ sender: Any?) {
+        windowController?.promptOpenProject()
+    }
+
+    @objc private func quickOpen(_ sender: Any?) {
+        windowController?.showQuickOpen()
+    }
+
+    @objc private func showRecentAndAgentFiles(_ sender: Any?) {
+        windowController?.showRecentAndAgentFiles()
+    }
+
+    @objc private func findInFiles(_ sender: Any?) {
+        windowController?.showFindInFiles()
+    }
+
+    @objc private func saveActiveFile(_ sender: Any?) {
+        windowController?.saveActiveFile()
+    }
+
+    @objc private func closeActiveTab(_ sender: Any?) {
+        windowController?.closeActiveTab()
+    }
+
+    @objc private func commitChanges(_ sender: Any?) {
+        windowController?.commitFromShortcut()
+    }
+
+    @objc private func nextDiffChange(_ sender: Any?) {
+        windowController?.nextDiffChange()
+    }
+
+    @objc private func previousDiffChange(_ sender: Any?) {
+        windowController?.previousDiffChange()
+    }
+
+    @objc private func newTerminalTab(_ sender: Any?) {
+        windowController?.newTerminalTabFromShortcut()
+    }
+
+    @objc private func splitTerminalVertically(_ sender: Any?) {
+        windowController?.splitTerminalFromShortcut(axis: .vertical)
+    }
+
+    @objc private func splitTerminalHorizontally(_ sender: Any?) {
+        windowController?.splitTerminalFromShortcut(axis: .horizontal)
+    }
+
+    @objc private func openProjectTree(_ sender: Any?) {
+        windowController?.openProjectTreeInActiveWorkspace()
+    }
+
+    @objc private func toggleTerminalsSidebar(_ sender: Any?) {
+        windowController?.toggleSidebar(section: .terminals)
+    }
+
+    @objc private func toggleGitSidebar(_ sender: Any?) {
+        windowController?.toggleSidebar(section: .git)
+    }
+
+    @objc private func toggleSidebar(_ sender: Any?) {
+        windowController?.toggleSidebar(section: nil)
+    }
+
+    @objc private func splitMainPaneRight(_ sender: Any?) {
+        windowController?.splitActiveMainGroup(axis: .vertical)
+    }
+
+    @objc private func splitMainPaneDown(_ sender: Any?) {
+        windowController?.splitActiveMainGroup(axis: .horizontal)
+    }
+
+    private func makeMainMenu() -> NSMenu {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit Phasm", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let fileMenuItem = NSMenuItem()
+        let fileMenu = NSMenu(title: "File")
+        fileMenu.addItem(withTitle: "New File...", action: #selector(newFile(_:)), keyEquivalent: "n")
+        fileMenu.addItem(withTitle: "Open...", action: #selector(openProject(_:)), keyEquivalent: "o")
+        let quickOpenItem = fileMenu.addItem(withTitle: "Quick Open...", action: #selector(quickOpen(_:)), keyEquivalent: "o")
+        quickOpenItem.keyEquivalentModifierMask = [.command, .shift]
+        let recentFilesItem = fileMenu.addItem(withTitle: "Recent & Agent Files...", action: #selector(showRecentAndAgentFiles(_:)), keyEquivalent: "e")
+        recentFilesItem.keyEquivalentModifierMask = [.command]
+        fileMenu.addItem(.separator())
+        fileMenu.addItem(withTitle: "Save", action: #selector(saveActiveFile(_:)), keyEquivalent: "s")
+        fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeActiveTab(_:)), keyEquivalent: "w")
+        fileMenuItem.submenu = fileMenu
+        mainMenu.addItem(fileMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let findItem = editMenu.addItem(
+            withTitle: "Find...",
+            action: #selector(NSResponder.performTextFinderAction(_:)),
+            keyEquivalent: "f"
+        )
+        findItem.tag = NSTextFinder.Action.showFindInterface.rawValue
+        let replaceItem = editMenu.addItem(
+            withTitle: "Find and Replace...",
+            action: #selector(NSResponder.performTextFinderAction(_:)),
+            keyEquivalent: "f"
+        )
+        replaceItem.keyEquivalentModifierMask = [.command, .option]
+        replaceItem.tag = NSTextFinder.Action.showReplaceInterface.rawValue
+        let findNextItem = editMenu.addItem(
+            withTitle: "Find Next",
+            action: #selector(NSResponder.performTextFinderAction(_:)),
+            keyEquivalent: "g"
+        )
+        findNextItem.tag = NSTextFinder.Action.nextMatch.rawValue
+        let findPrevItem = editMenu.addItem(
+            withTitle: "Find Previous",
+            action: #selector(NSResponder.performTextFinderAction(_:)),
+            keyEquivalent: "g"
+        )
+        findPrevItem.keyEquivalentModifierMask = [.command, .shift]
+        findPrevItem.tag = NSTextFinder.Action.previousMatch.rawValue
+        let findInFilesItem = editMenu.addItem(
+            withTitle: "Find in Files...",
+            action: #selector(findInFiles(_:)),
+            keyEquivalent: "f"
+        )
+        findInFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let viewMenuItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
+        viewMenu.addItem(withTitle: "Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
+        let f12Key = String(UnicodeScalar(NSF12FunctionKey)!)
+        let optTerminalsItem = viewMenu.addItem(withTitle: "Toggle Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: f12Key)
+        optTerminalsItem.keyEquivalentModifierMask = [.option]
+        viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
+        viewMenu.addItem(.separator())
+        viewMenu.addItem(withTitle: "Split Pane Right", action: #selector(splitMainPaneRight(_:)), keyEquivalent: "\\")
+        let splitDownItem = viewMenu.addItem(withTitle: "Split Pane Down", action: #selector(splitMainPaneDown(_:)), keyEquivalent: "\\")
+        splitDownItem.keyEquivalentModifierMask = [.command, .shift]
+        let toggleSidebarItem = viewMenu.addItem(withTitle: "Toggle Workspace Sidebar", action: #selector(toggleSidebar(_:)), keyEquivalent: f12Key)
+        toggleSidebarItem.keyEquivalentModifierMask = [.command, .shift]
+        viewMenuItem.submenu = viewMenu
+        mainMenu.addItem(viewMenuItem)
+
+        let gitMenuItem = NSMenuItem()
+        let gitMenu = NSMenu(title: "Git")
+        gitMenu.addItem(withTitle: "Commit", action: #selector(commitChanges(_:)), keyEquivalent: "k")
+        gitMenu.addItem(.separator())
+        let f7Key = String(UnicodeScalar(NSF7FunctionKey)!)
+        let nextChangeItem = gitMenu.addItem(
+            withTitle: "Next Change",
+            action: #selector(nextDiffChange(_:)),
+            keyEquivalent: f7Key
+        )
+        nextChangeItem.keyEquivalentModifierMask = []
+        let prevChangeItem = gitMenu.addItem(
+            withTitle: "Previous Change",
+            action: #selector(previousDiffChange(_:)),
+            keyEquivalent: f7Key
+        )
+        prevChangeItem.keyEquivalentModifierMask = [.shift]
+        gitMenuItem.submenu = gitMenu
+        mainMenu.addItem(gitMenuItem)
+
+        let terminalMenuItem = NSMenuItem()
+        let terminalMenu = NSMenu(title: "Terminal")
+        terminalMenu.addItem(withTitle: "New Terminal Tab", action: #selector(newTerminalTab(_:)), keyEquivalent: "t")
+        terminalMenu.addItem(withTitle: "Split Vertically", action: #selector(splitTerminalVertically(_:)), keyEquivalent: "d")
+        let splitHorizItem = terminalMenu.addItem(
+            withTitle: "Split Horizontally",
+            action: #selector(splitTerminalHorizontally(_:)),
+            keyEquivalent: "d"
+        )
+        splitHorizItem.keyEquivalentModifierMask = [.command, .shift]
+        terminalMenuItem.submenu = terminalMenu
+        mainMenu.addItem(terminalMenuItem)
+
+        return mainMenu
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(nextDiffChange(_:))
+            || menuItem.action == #selector(previousDiffChange(_:)) {
+            return windowController?.canNavigateDiffChanges ?? false
+        }
+        return true
+    }
+}
+
+@MainActor
+final class MainWindowController: NSWindowController, NSWindowDelegate {
+    private let projectStore: PhasmProjectStore
+    private var currentProject: PhasmProject
+    private var appState: AppWorkspaceState
+    private var sectionHeightRatios: [SidebarSection: Double]
+    private var globalConfig: PhasmConfig
+    private let gitService = GitService()
+    private var pendingSaveWorkItem: DispatchWorkItem?
+    private var hasFinishedInit = false
+    private var hasConfirmedTermination = false
+
+    private var fileWatchers: [UUID: FileWatcher] = [:]
+    private var gitStatuses: [UUID: GitRepositoryStatus] = [:]
+    private var gitBranches: [UUID: [String]] = [:]
+    private var configs: [UUID: PhasmConfig] = [:]
+    private var diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)] = [:]
+
+    private var rootController: RootContainerViewController?
+    private let toolRail = ToolRailView()
+    private let splitViewController = PhasmSplitViewController()
+    private let leftController = LeftSidebarViewController()
+    private let mainAreaController = MainAreaViewController()
+    private let quickOpenController = QuickOpenPanelController()
+    private let findInFilesController = FindInFilesPanelController()
+
+    private lazy var leftItem: NSSplitViewItem = {
+        let item = NSSplitViewItem(viewController: leftController)
+        item.canCollapse = true
+        item.minimumThickness = 220
+        item.maximumThickness = 540
+        item.holdingPriority = NSLayoutConstraint.Priority(260)
+        return item
+    }()
+
+    private lazy var mainItem: NSSplitViewItem = {
+        let item = NSSplitViewItem(viewController: mainAreaController)
+        item.canCollapse = false
+        item.minimumThickness = 280
+        item.holdingPriority = NSLayoutConstraint.Priority(240)
+        return item
+    }()
+
+    init(projectStore: PhasmProjectStore = PhasmProjectStore()) {
+        let initialConfig = PhasmConfigLoader.load()
+        self.globalConfig = initialConfig
+        self.projectStore = projectStore
+
+        let restoredProject: PhasmProject
+        let restoredState: AppWorkspaceState
+        let restoredRatios: [SidebarSection: Double]
+
+        if let existing = projectStore.loadLastProject() ?? projectStore.listProjects().first {
+            let restored = existing.restoreAppState()
+            restoredProject = existing
+            restoredState = restored.appState
+            restoredRatios = restored.sectionHeightRatios
+        } else {
+            let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+            let folderName = defaultDirectory.lastPathComponent
+            let projectName = folderName.isEmpty ? "Phasm" : folderName
+            let initialWorkspace = WorkspaceContext(rootURL: defaultDirectory)
+            let initialState = AppWorkspaceState(
+                workspaces: [initialWorkspace],
+                activeWorkspaceID: initialWorkspace.id,
+                isSidebarVisible: true,
+                focusedSection: .workspaces,
+                sidebarWidth: initialConfig.leftSidebarWidth
+            )
+            let defaultRatios: [SidebarSection: Double] = [
+                .workspaces: 0.27,
+                .terminals: 0.27,
+                .git: 0.46,
+            ]
+            let created = PhasmProject.snapshot(
+                name: projectName,
+                appState: initialState,
+                sectionHeightRatios: defaultRatios
+            )
+            try? projectStore.saveProject(created)
+            try? projectStore.setLastProjectID(created.id)
+            restoredProject = created
+            restoredState = initialState
+            restoredRatios = defaultRatios
+        }
+
+        self.currentProject = restoredProject
+        self.appState = restoredState
+        self.sectionHeightRatios = restoredRatios
+        for workspace in restoredState.workspaces {
+            self.configs[workspace.id] = PhasmConfigLoader.load(projectRoot: workspace.rootURL)
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1360, height: 840),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Phasm"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.backgroundColor = PhasmColors.mainBackground
+
+        super.init(window: window)
+        window.delegate = self
+
+        setupLayout()
+        leftController.applySectionHeightRatios(sectionHeightRatios)
+        window.setContentSize(NSSize(width: 1360, height: 840))
+        window.center()
+
+        applyTheme(activeConfig.theme)
+        let targetWidth = max(PhasmDesign.defaultSidebarWidth, CGFloat(appState.sidebarWidth))
+        leftItem.maximumThickness = max(540, targetWidth)
+        startWatchersAndRefreshWorkspaces()
+        hasFinishedInit = true
+        syncUI()
+        try? projectStore.setLastProjectID(currentProject.id)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        confirmTermination()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        saveStateImmediately()
+    }
+
+    func confirmTermination() -> Bool {
+        if hasConfirmedTermination {
+            return true
+        }
+
+        let dirtyTabs = dirtyFileTabs()
+        let alert = NSAlert()
+        alert.messageText = "Quit Phasm?"
+
+        if dirtyTabs.isEmpty {
+            alert.informativeText = "Are you sure you want to quit Phasm?"
+            alert.addButton(withTitle: "Quit")
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            alert.hideAppIcon()
+
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                return false
+            }
+        } else {
+            let fileWord = dirtyTabs.count == 1 ? "file" : "files"
+            alert.informativeText = "You have \(dirtyTabs.count) unsaved \(fileWord). Do you want to save your changes before quitting?"
+            alert.addButton(withTitle: "Save & Quit")
+            alert.addButton(withTitle: "Don't Save")
+            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+            alert.hideAppIcon()
+
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                guard saveDirtyTabs(dirtyTabs) else {
+                    return false
+                }
+            case .alertSecondButtonReturn:
+                break
+            default:
+                return false
+            }
+        }
+
+        hasConfirmedTermination = true
+        saveStateImmediately()
+        return true
+    }
+
+    func saveStateImmediately() {
+        saveCurrentProjectNow(force: true)
+    }
+
+    private func dirtyFileTabs() -> [(workspaceID: UUID, tabID: UUID, fileURL: URL)] {
+        var result: [(workspaceID: UUID, tabID: UUID, fileURL: URL)] = []
+        var seenTabIDs = Set<UUID>()
+        for workspace in appState.workspaces {
+            for group in workspace.mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    if case .file = tab.kind, tab.isDirty, let fileURL = tab.fileURL, seenTabIDs.insert(tab.id).inserted {
+                        result.append((workspace.id, tab.id, fileURL))
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private func saveDirtyTabs(_ dirtyTabs: [(workspaceID: UUID, tabID: UUID, fileURL: URL)]) -> Bool {
+        for item in dirtyTabs {
+            guard let wsIndex = appState.workspaces.firstIndex(where: { $0.id == item.workspaceID }),
+                  let content = mainAreaController.currentText(for: item.tabID)
+            else { continue }
+
+            do {
+                try writeTabContent(content, to: item.fileURL, tabID: item.tabID, workspaceIndex: wsIndex)
+            } catch {
+                syncUI()
+                showErrorAlert(error)
+                return false
+            }
+        }
+        syncUI()
+        return true
+    }
+
+    private func writeTabContent(_ content: String, to fileURL: URL, tabID: UUID, workspaceIndex: Int) throws {
+        appState.workspaces[workspaceIndex].agentTracker.recordEditorSave(for: fileURL)
+        appState.workspaces[workspaceIndex].agentTracker.clearAgentTouch(for: fileURL)
+        try content.write(to: fileURL, atomically: true, encoding: .utf8)
+        appState.workspaces[workspaceIndex].markTabDirty(id: tabID, isDirty: false)
+    }
+
+    private var activeConfig: PhasmConfig {
+        guard let wsID = appState.activeWorkspaceID else { return globalConfig }
+        return configs[wsID] ?? globalConfig
+    }
+
+    func promptOpenProject() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openDroppedURLs([url])
+    }
+
+    func promptNewFile() {
+        if appState.activeWorkspace == nil {
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            _ = openOrSelectWorkspace(home, openDefaultTreeIfEmpty: false)
+        }
+        guard let workspace = appState.activeWorkspace else { return }
+
+        guard let rawPath = PhasmNamePrompt.run(
+            title: "New File",
+            subtitle: workspace.name,
+            placeholder: "filename.swift",
+            confirmTitle: "Create",
+            relativeTo: window
+        ) else { return }
+
+        let relativePath = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !relativePath.isEmpty else { return }
+
+        let targetURL = workspace.rootURL.appendingPathComponent(relativePath).standardizedFileURL
+        let parentDir = targetURL.deletingLastPathComponent()
+        do {
+            appState.updateActiveWorkspace { context in
+                context.agentTracker.recordEditorSave(for: targetURL)
+            }
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: targetURL.path) {
+                try Data().write(to: targetURL)
+            }
+            appState.updateActiveWorkspace { context in
+                context.openFile(targetURL)
+            }
+            syncUI()
+            if let tab = appState.activeWorkspace?.activeTab {
+                mainAreaController.focusEditor(for: tab.id)
+            }
+            mainAreaController.refreshProjectTrees(in: workspace)
+            refreshGitState(for: workspace.id)
+        } catch {
+            showErrorAlert(error)
+        }
+    }
+
+    func openDroppedURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+
+        var directories: [URL] = []
+        var filesToOpen: [URL] = []
+
+        for rawURL in urls {
+            let url = rawURL.standardizedFileURL
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? url.hasDirectoryPath
+            if isDirectory {
+                directories.append(url)
+            } else {
+                filesToOpen.append(url)
+            }
+        }
+
+        for dirURL in directories {
+            _ = openOrSelectWorkspace(dirURL, openDefaultTreeIfEmpty: true)
+        }
+
+        if !filesToOpen.isEmpty {
+            if appState.activeWorkspace == nil, let parent = filesToOpen.first?.deletingLastPathComponent() {
+                _ = openOrSelectWorkspace(parent, openDefaultTreeIfEmpty: false)
+            }
+            appState.updateActiveWorkspace { context in
+                for fileURL in filesToOpen {
+                    context.openFile(fileURL)
+                }
+            }
+        }
+
+        syncUI()
+    }
+
+    func showQuickOpen() {
+        guard let workspace = appState.activeWorkspace else { return }
+        let entries = ProjectFileIndex.collectFiles(
+            in: workspace.rootURL,
+            ignoredNames: Set(activeConfig.ignoredDirectories)
+        )
+        quickOpenController.show(
+            mode: .projectFiles,
+            relativeTo: window,
+            rootURL: workspace.rootURL,
+            entries: entries,
+            recentAndAgentFiles: workspace.recentAndAgentFiles(),
+            agentTouchedURLs: workspace.agentTracker.agentTouchedURLs
+        )
+    }
+
+    func showRecentAndAgentFiles() {
+        guard let workspace = appState.activeWorkspace else { return }
+        quickOpenController.show(
+            mode: .recentAndAgent,
+            relativeTo: window,
+            rootURL: workspace.rootURL,
+            entries: [],
+            recentAndAgentFiles: workspace.recentAndAgentFiles(),
+            agentTouchedURLs: workspace.agentTracker.agentTouchedURLs
+        )
+    }
+
+    func showFindInFiles() {
+        guard let workspace = appState.activeWorkspace else { return }
+        findInFilesController.show(
+            relativeTo: window,
+            rootURL: workspace.rootURL,
+            ignoredDirectories: activeConfig.ignoredDirectories
+        )
+    }
+
+    func saveActiveFile() {
+        guard let workspace = appState.activeWorkspace else { return }
+        mainAreaController.saveActiveDocument(in: workspace)
+    }
+
+    func closeActiveTab() {
+        guard let workspace = appState.activeWorkspace else { return }
+        if mainAreaController.isTerminalFirstResponder,
+           let pair = mainAreaController.activeTerminalTabAndLeaf(in: workspace) {
+            closeTerminalLeaf(tabID: pair.tabID, leafID: pair.leafID)
+            return
+        }
+        guard let activeGroup = workspace.activeGroup,
+              let activeTab = activeGroup.activeTab
+        else { return }
+        closeTab(groupID: activeGroup.id, tabID: activeTab.id)
+    }
+
+    func commitFromShortcut() {
+        guard let workspace = appState.activeWorkspace else { return }
+        if mainAreaController.isTerminalFirstResponder {
+            mainAreaController.clearActiveTerminal(in: workspace)
+            return
+        }
+        if !appState.isSidebarVisible || !appState.visibleSections.contains(.git) {
+            appState.isSidebarVisible = true
+            appState.visibleSections.insert(.git)
+            appState.focusedSection = .git
+            syncUI()
+            leftController.focusCommitInput()
+            return
+        }
+        leftController.submitCommitFromShortcut()
+    }
+
+    var canNavigateDiffChanges: Bool {
+        guard let workspace = appState.activeWorkspace else { return false }
+        return !mainAreaController.isTerminalFirstResponder && mainAreaController.isShowingDiff(in: workspace)
+    }
+
+    func nextDiffChange() {
+        guard let workspace = appState.activeWorkspace, canNavigateDiffChanges else { return }
+        mainAreaController.selectNextDiffHunk(in: workspace)
+        syncUI()
+    }
+
+    func previousDiffChange() {
+        guard let workspace = appState.activeWorkspace, canNavigateDiffChanges else { return }
+        mainAreaController.selectPreviousDiffHunk(in: workspace)
+        syncUI()
+    }
+
+    func newTerminalTabFromShortcut() {
+        addTerminalSession()
+    }
+
+    func splitTerminalFromShortcut(axis: TerminalSplitAxis) {
+        splitActiveTerminal(axis: axis)
+    }
+
+    func openProjectTreeInActiveWorkspace() {
+        if appState.activeWorkspace == nil {
+            _ = openOrSelectWorkspace(FileManager.default.homeDirectoryForCurrentUser, openDefaultTreeIfEmpty: false)
+        }
+        appState.updateActiveWorkspace { context in
+            _ = context.openProjectTree()
+        }
+        syncUI()
+    }
+
+    func toggleSidebar(section: SidebarSection?) {
+        appState.toggleSidebar(section: section)
+        syncUI()
+        if appState.isSidebarVisible && appState.visibleSections.contains(.git) && (section == .git || section == nil) {
+            refreshActiveGitState()
+        }
+    }
+
+    func splitActiveMainGroup(axis: TerminalSplitAxis) {
+        guard let workspace = appState.activeWorkspace else { return }
+        appState.updateActiveWorkspace { context in
+            _ = context.splitGroup(id: workspace.activeGroupID, axis: axis)
+        }
+        syncUI()
+    }
+
+    private func openOrSelectWorkspace(_ url: URL, openDefaultTreeIfEmpty: Bool) -> WorkspaceContext {
+        let normalized = url.standardizedFileURL
+        let context = appState.addOrSelectWorkspace(rootURL: normalized)
+        let wsConfig = PhasmConfigLoader.load(projectRoot: context.rootURL)
+        configs[context.id] = wsConfig
+
+        if context.id == appState.activeWorkspaceID {
+            applyTheme(wsConfig.theme)
+        }
+
+        if openDefaultTreeIfEmpty {
+            let hasAnyTabs = context.mainPaneRoot.allTabGroups.contains { !$0.tabs.isEmpty }
+            if !hasAnyTabs {
+                appState.updateWorkspace(id: context.id) { ws in
+                    _ = ws.openProjectTree()
+                }
+            }
+        }
+
+        startWatcherIfNeeded(for: context.id, rootURL: context.rootURL)
+        refreshGitState(for: context.id)
+        return appState.workspaces.first(where: { $0.id == context.id }) ?? context
+    }
+
+    private func closeWorkspace(id workspaceID: UUID) {
+        if let watcher = fileWatchers.removeValue(forKey: workspaceID) {
+            watcher.stop()
+        }
+        if let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) {
+            for group in workspace.mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    diffCache.removeValue(forKey: tab.id)
+                }
+            }
+        }
+        gitStatuses.removeValue(forKey: workspaceID)
+        gitBranches.removeValue(forKey: workspaceID)
+        configs.removeValue(forKey: workspaceID)
+        appState.removeWorkspace(id: workspaceID)
+        applyTheme(activeConfig.theme)
+        syncUI()
+    }
+
+    private func selectWorkspace(id workspaceID: UUID) {
+        appState.selectWorkspace(id: workspaceID)
+        applyTheme(activeConfig.theme)
+        syncUI()
+        refreshGitState(for: workspaceID)
+    }
+
+    private func applyTheme(_ theme: PhasmTheme) {
+        switch theme {
+        case .system:
+            NSApp.appearance = nil
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        }
+    }
+
+    private func applyConfiguredSidebarWidth() {
+        let splitView = splitViewController.splitView
+        splitView.layoutSubtreeIfNeeded()
+        guard splitView.bounds.width > 400 else { return }
+        if appState.isSidebarVisible {
+            let targetWidth = max(PhasmDesign.defaultSidebarWidth, CGFloat(appState.sidebarWidth))
+            leftItem.maximumThickness = max(540, targetWidth)
+            splitView.setPosition(targetWidth, ofDividerAt: 0)
+        }
+    }
+
+    private func startWatchersAndRefreshWorkspaces() {
+        for workspace in appState.workspaces {
+            guard FileManager.default.fileExists(atPath: workspace.rootURL.path) else { continue }
+            startWatcherIfNeeded(for: workspace.id, rootURL: workspace.rootURL)
+            refreshGitState(for: workspace.id)
+            refreshOpenDiffTabs(in: workspace)
+        }
+    }
+
+    private func scheduleProjectSave() {
+        guard hasFinishedInit else { return }
+        pendingSaveWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.saveCurrentProjectNow(force: false)
+        }
+        pendingSaveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
+    }
+
+    private func saveCurrentProjectNow(force: Bool) {
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+
+        let snapshot = PhasmProject.snapshot(
+            id: currentProject.id,
+            name: currentProject.name,
+            appState: appState,
+            sectionHeightRatios: sectionHeightRatios,
+            updatedAt: Date()
+        )
+
+        if !force && snapshot.hasSameLayout(as: currentProject) {
+            return
+        }
+
+        currentProject = snapshot
+        try? projectStore.saveProject(snapshot)
+        try? projectStore.setLastProjectID(snapshot.id)
+    }
+
+    private func switchToProject(id: UUID) {
+        guard id != currentProject.id else { return }
+        saveCurrentProjectNow(force: true)
+        guard let target = projectStore.loadProject(id: id) else { return }
+        applyLoadedProject(target)
+    }
+
+    private func applyLoadedProject(_ project: PhasmProject) {
+        for watcher in fileWatchers.values {
+            watcher.stop()
+        }
+        fileWatchers.removeAll()
+        gitStatuses.removeAll()
+        gitBranches.removeAll()
+        configs.removeAll()
+        diffCache.removeAll()
+
+        mainAreaController.tearDownAll()
+
+        let restored = project.restoreAppState()
+        currentProject = project
+        appState = restored.appState
+        sectionHeightRatios = restored.sectionHeightRatios
+        for workspace in appState.workspaces {
+            configs[workspace.id] = PhasmConfigLoader.load(projectRoot: workspace.rootURL)
+        }
+
+        try? projectStore.setLastProjectID(project.id)
+        applyTheme(activeConfig.theme)
+        leftController.applySectionHeightRatios(sectionHeightRatios)
+        applyConfiguredSidebarWidth()
+        startWatchersAndRefreshWorkspaces()
+        syncUI()
+    }
+
+    private func newProjectPrompt() {
+        let alert = NSAlert()
+        alert.messageText = "New Project"
+        alert.informativeText = "Enter a name for the new project:"
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+
+        let existingCount = projectStore.listProjects().count
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = "Project \(existingCount + 1)"
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        alert.hideAppIcon()
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projectName = trimmed.isEmpty ? "Project \(existingCount + 1)" : trimmed
+
+        saveCurrentProjectNow(force: true)
+
+        let newState = AppWorkspaceState(
+            workspaces: [],
+            activeWorkspaceID: nil,
+            isSidebarVisible: true,
+            visibleSections: Set(SidebarSection.allCases),
+            focusedSection: .workspaces,
+            sidebarWidth: appState.sidebarWidth
+        )
+        let newProject = PhasmProject.snapshot(
+            name: projectName,
+            appState: newState,
+            sectionHeightRatios: sectionHeightRatios
+        )
+        try? projectStore.saveProject(newProject)
+        applyLoadedProject(newProject)
+    }
+
+    private func renameCurrentProjectPrompt() {
+        let alert = NSAlert()
+        alert.messageText = "Rename Project"
+        alert.informativeText = "Enter a new name for \"\(currentProject.name)\":"
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+
+        let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        input.stringValue = currentProject.name
+        alert.accessoryView = input
+        alert.window.initialFirstResponder = input
+        alert.hideAppIcon()
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != currentProject.name else { return }
+
+        currentProject.name = trimmed
+        saveCurrentProjectNow(force: true)
+        syncUI()
+    }
+
+    private func deleteCurrentProject() {
+        let allProjects = projectStore.listProjects()
+        guard allProjects.count > 1 else { return }
+
+        let deletedID = currentProject.id
+        try? projectStore.deleteProject(id: deletedID)
+
+        let remaining = projectStore.listProjects()
+        guard let nextProject = remaining.first else { return }
+        applyLoadedProject(nextProject)
+    }
+
+    private func startWatcherIfNeeded(for workspaceID: UUID, rootURL: URL) {
+        guard fileWatchers[workspaceID] == nil else { return }
+        let watcher = FileWatcher(rootURL: rootURL, debounceInterval: 0.15) { [weak self] changedURLs in
+            Task { @MainActor [weak self] in
+                self?.handleWatchedChanges(changedURLs, in: workspaceID)
+            }
+        }
+        watcher.start()
+        fileWatchers[workspaceID] = watcher
+    }
+
+    private func handleWatchedChanges(_ urls: [URL], in workspaceID: UUID) {
+        var reloadPairs: [(tabID: UUID, content: String)] = []
+        appState.updateWorkspace(id: workspaceID) { context in
+            for url in urls {
+                let action = context.applyExternalFileChange(at: url)
+                if case .autoReload(let tabID) = action,
+                   let content = self.readFileText(at: url) {
+                    reloadPairs.append((tabID, content))
+                }
+            }
+        }
+        for pair in reloadPairs {
+            mainAreaController.reloadBuffer(for: pair.tabID, content: pair.content)
+        }
+        if let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) {
+            mainAreaController.refreshProjectTrees(in: workspace)
+            refreshOpenDiffTabs(in: workspace)
+        }
+        syncUI()
+        refreshGitState(for: workspaceID)
+    }
+
+    private func setupLayout() {
+        splitViewController.addSplitViewItem(leftItem)
+        splitViewController.addSplitViewItem(mainItem)
+
+        wireCallbacks()
+
+        let root = RootContainerViewController(
+            toolRail: toolRail,
+            splitViewController: splitViewController
+        )
+        root.onDropURLs = { [weak self] urls in
+            self?.openDroppedURLs(urls)
+        }
+        root.onFirstAppear = { [weak self] in
+            self?.applyConfiguredSidebarWidth()
+        }
+        rootController = root
+        window?.contentViewController = root
+    }
+
+    private func wireCallbacks() {
+        toolRail.onToggleSidebar = { [weak self] in
+            self?.toggleSidebar(section: nil)
+        }
+        toolRail.onNewTerminal = { [weak self] in
+            self?.addTerminalSession()
+        }
+        toolRail.onLaunchAgent = { [weak self] preset in
+            self?.launchAgent(preset)
+        }
+        toolRail.onNewFile = { [weak self] in
+            self?.promptNewFile()
+        }
+        toolRail.onOpenWorkspaceFolder = { [weak self] in
+            self?.promptOpenProject()
+        }
+        toolRail.onProject = { [weak self] in
+            self?.openProjectTreeInActiveWorkspace()
+        }
+        toolRail.onWorkspaces = { [weak self] in
+            self?.toggleSidebar(section: .workspaces)
+        }
+        toolRail.onTerminals = { [weak self] in
+            self?.toggleSidebar(section: .terminals)
+        }
+        toolRail.onGit = { [weak self] in
+            self?.toggleSidebar(section: .git)
+        }
+        toolRail.onSearch = { [weak self] in
+            self?.showFindInFiles()
+        }
+
+        splitViewController.onSidebarWidthChanged = { [weak self] width in
+            guard let self, self.hasFinishedInit, self.appState.isSidebarVisible else { return }
+            guard abs(self.appState.sidebarWidth - width) >= 1 else { return }
+            self.appState.sidebarWidth = width
+            self.scheduleProjectSave()
+        }
+
+        leftController.onFocusSection = { [weak self] section in
+            guard let self, self.appState.focusedSection != section else { return }
+            self.appState.focusedSection = section
+            self.syncUI()
+        }
+        leftController.onSelectProject = { [weak self] projectID in
+            self?.switchToProject(id: projectID)
+        }
+        leftController.onNewProject = { [weak self] in
+            self?.newProjectPrompt()
+        }
+        leftController.onRenameProject = { [weak self] in
+            self?.renameCurrentProjectPrompt()
+        }
+        leftController.onDeleteProject = { [weak self] in
+            self?.deleteCurrentProject()
+        }
+        leftController.onOpenWorkspaceFolder = { [weak self] in
+            self?.promptOpenProject()
+        }
+        leftController.onSectionRatiosChanged = { [weak self] ratios in
+            guard let self else { return }
+            self.sectionHeightRatios = ratios
+            self.scheduleProjectSave()
+        }
+        leftController.onSelectWorkspace = { [weak self] workspaceID in
+            self?.selectWorkspace(id: workspaceID)
+        }
+        leftController.onCloseWorkspace = { [weak self] workspaceID in
+            self?.closeWorkspace(id: workspaceID)
+        }
+        leftController.onFocusTerminalWork = { [weak self] workspaceID, tabID in
+            self?.focusTerminalWork(workspaceID: workspaceID, tabID: tabID)
+        }
+        leftController.onCloseTerminalWork = { [weak self] workspaceID, tabID in
+            self?.closeTerminalWork(workspaceID: workspaceID, tabID: tabID)
+        }
+        leftController.onOpenDiff = { [weak self] url, staged in
+            guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            var createdTab: MainTabItem?
+            self.appState.updateActiveWorkspace { context in
+                createdTab = context.openDiff(url, staged: staged)
+            }
+            self.syncUI()
+            if let createdTab {
+                self.loadDiff(for: createdTab, in: wsID)
+            }
+        }
+        leftController.onStagePath = { [weak self] path in
+            self?.runGitMutation { repoURL, service in
+                try await service.stage(in: repoURL, path: path)
+            }
+        }
+        leftController.onUnstagePath = { [weak self] path in
+            self?.runGitMutation { repoURL, service in
+                try await service.unstage(in: repoURL, path: path)
+            }
+        }
+        leftController.onCommit = { [weak self] message in
+            self?.performCommit(message: message)
+        }
+        leftController.onSwitchBranch = { [weak self] branch in
+            self?.runGitMutation { repoURL, service in
+                try await service.switchBranch(in: repoURL, name: branch)
+            }
+        }
+
+        mainAreaController.onActivateGroup = { [weak self] groupID in
+            guard let self else { return }
+            guard self.appState.activeWorkspace?.activeGroupID != groupID else { return }
+            self.appState.updateActiveWorkspace { $0.activeGroupID = groupID }
+            self.syncUI()
+        }
+        mainAreaController.onSelectTab = { [weak self] groupID, tabID in
+            guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            self.appState.updateActiveWorkspace { context in
+                _ = context.selectTab(id: tabID, inGroup: groupID)
+            }
+            self.clearTerminalBell(tabID: tabID, syncAfter: false)
+            self.syncUI()
+            if let tab = self.appState.activeWorkspace?.mainPaneRoot.tab(withID: tabID) {
+                switch tab.kind {
+                case .diff:
+                    self.loadDiff(for: tab, in: wsID)
+                case .terminal:
+                    self.mainAreaController.focusActiveTerminal(in: self.appState.activeWorkspace!)
+                case .file, .projectTree:
+                    break
+                }
+            }
+        }
+        mainAreaController.onCloseTab = { [weak self] groupID, tabID in
+            self?.closeTab(groupID: groupID, tabID: tabID)
+        }
+        mainAreaController.onSplitGroup = { [weak self] groupID, axis in
+            self?.appState.updateActiveWorkspace { context in
+                _ = context.splitGroup(id: groupID, axis: axis)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onNewFile = { [weak self] in
+            self?.promptNewFile()
+        }
+        mainAreaController.onNewTerminal = { [weak self] in
+            self?.addTerminalSession()
+        }
+        mainAreaController.onLaunchAgent = { [weak self] preset in
+            self?.launchAgent(preset)
+        }
+        mainAreaController.onOpenWorkspaceFolder = { [weak self] in
+            self?.promptOpenProject()
+        }
+        mainAreaController.onQuickOpen = { [weak self] in
+            self?.showQuickOpen()
+        }
+        mainAreaController.onOpenFile = { [weak self] url in
+            self?.appState.updateActiveWorkspace { context in
+                context.openFile(url)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onOpenInTerminal = { [weak self] directoryURL in
+            self?.addTerminalSession(workingDirectory: directoryURL)
+        }
+        mainAreaController.onWillMutateFileTreePaths = { [weak self] urls in
+            self?.recordUserFileMutations(urls)
+        }
+        mainAreaController.onDidRenameFileTreeItem = { [weak self] oldURL, newURL in
+            self?.handleFileTreeRenamedItem(from: oldURL, to: newURL)
+        }
+        mainAreaController.onDidDeleteFileTreeItems = { [weak self] urls in
+            self?.handleFileTreeDeletedItems(at: urls)
+        }
+        mainAreaController.onMarkDirty = { [weak self] tabID, isDirty in
+            self?.updateTabAcrossWorkspaces(tabID: tabID) { context in
+                context.markTabDirty(id: tabID, isDirty: isDirty)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onSaveTab = { [weak self] tabID, content in
+            self?.saveTab(id: tabID, content: content)
+        }
+        mainAreaController.onReloadExternalChange = { [weak self] tabID in
+            self?.reloadExternalChange(tabID: tabID)
+        }
+        mainAreaController.onKeepLocalChanges = { [weak self] tabID in
+            self?.updateTabAcrossWorkspaces(tabID: tabID) { context in
+                context.clearExternalUpdate(id: tabID)
+            }
+            self?.syncUI()
+        }
+        mainAreaController.onStageHunk = { [weak self] diff, hunkIndex in
+            self?.applyHunk(diff: diff, hunkIndex: hunkIndex, cached: true, reverse: false)
+        }
+        mainAreaController.onUnstageHunk = { [weak self] diff, hunkIndex in
+            self?.applyHunk(diff: diff, hunkIndex: hunkIndex, cached: true, reverse: true)
+        }
+        mainAreaController.onRevertHunk = { [weak self] diff, hunkIndex in
+            self?.applyHunk(diff: diff, hunkIndex: hunkIndex, cached: false, reverse: true)
+        }
+        mainAreaController.onOpenFileAtLine = { [weak self] url, line in
+            self?.appState.updateActiveWorkspace { context in
+                context.openFile(url, line: line, column: 1)
+            }
+            self?.syncUI()
+        }
+
+        mainAreaController.onTerminalTitleChanged = { [weak self] tabID, title in
+            self?.updateTerminalTitle(tabID: tabID, title: title)
+        }
+        mainAreaController.onTerminalDirectoryChanged = { [weak self] tabID, url in
+            self?.updateTerminalDirectory(tabID: tabID, url: url)
+        }
+        mainAreaController.onTerminalBell = { [weak self] tabID in
+            self?.markTerminalBell(tabID: tabID)
+        }
+        mainAreaController.onTerminalCommandFinished = { [weak self] tabID, exitCode, durationNanos in
+            self?.updateTerminalCommandFinished(tabID: tabID, exitCode: exitCode, durationNanos: durationNanos)
+        }
+        mainAreaController.onTerminalProgressChanged = { [weak self] tabID, activity in
+            self?.updateTerminalActivity(tabID: tabID, activity: activity)
+        }
+        mainAreaController.onTerminalLeafFocused = { [weak self] tabID, _ in
+            self?.clearTerminalBell(tabID: tabID)
+        }
+        mainAreaController.onTerminalCloseLeaf = { [weak self] tabID, leafID in
+            self?.closeTerminalLeaf(tabID: tabID, leafID: leafID)
+        }
+        mainAreaController.onTerminalOpenFileLink = { [weak self] url, line, column in
+            self?.appState.updateActiveWorkspace { context in
+                context.openFile(url, line: line, column: column)
+            }
+            self?.syncUI()
+        }
+
+        quickOpenController.onSelectFile = { [weak self] url in
+            self?.appState.updateActiveWorkspace { context in
+                context.openFile(url)
+            }
+            self?.syncUI()
+        }
+
+        findInFilesController.onSelectMatch = { [weak self] match in
+            self?.appState.updateActiveWorkspace { context in
+                context.openFile(match.url, line: match.line, column: match.column)
+            }
+            self?.syncUI()
+        }
+    }
+
+    private func closeTab(groupID: UUID, tabID: UUID) {
+        diffCache.removeValue(forKey: tabID)
+        appState.updateActiveWorkspace { context in
+            _ = context.closeTab(id: tabID, inGroup: groupID)
+        }
+        syncUI()
+    }
+
+    private func closeTerminalWork(workspaceID: UUID, tabID: UUID) {
+        diffCache.removeValue(forKey: tabID)
+        appState.updateWorkspace(id: workspaceID) { context in
+            for group in context.mainPaneRoot.allTabGroups where group.tabs.contains(where: { $0.id == tabID }) {
+                _ = context.closeTab(id: tabID, inGroup: group.id)
+                break
+            }
+        }
+        syncUI()
+    }
+
+    private func saveTab(id tabID: UUID, content: String) {
+        guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }),
+              let tab = appState.workspaces[wsIndex].mainPaneRoot.tab(withID: tabID),
+              let fileURL = tab.fileURL
+        else { return }
+
+        let wsID = appState.workspaces[wsIndex].id
+        do {
+            try writeTabContent(content, to: fileURL, tabID: tabID, workspaceIndex: wsIndex)
+            syncUI()
+            refreshGitState(for: wsID)
+            refreshOpenDiffTabs(in: appState.workspaces[wsIndex])
+        } catch {
+            showErrorAlert(error)
+        }
+    }
+
+    private func reloadExternalChange(tabID: UUID) {
+        guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }),
+              let tab = appState.workspaces[wsIndex].mainPaneRoot.tab(withID: tabID),
+              let fileURL = tab.fileURL,
+              let content = readFileText(at: fileURL)
+        else { return }
+
+        appState.workspaces[wsIndex].markTabDirty(id: tabID, isDirty: false)
+        mainAreaController.reloadBuffer(for: tabID, content: content)
+        syncUI()
+    }
+
+    private func applyHunk(diff: GitFileDiff, hunkIndex: Int, cached: Bool, reverse: Bool) {
+        guard let patch = diff.buildPatch(for: hunkIndex) else { return }
+        runGitMutation { repoURL, service in
+            try await service.applyPatch(in: repoURL, patch: patch, cached: cached, reverse: reverse)
+        }
+    }
+
+    private func performCommit(message: String) {
+        guard let workspace = appState.activeWorkspace else { return }
+        let wsID = workspace.id
+        let rootURL = workspace.rootURL
+        let service = gitService
+        Task { [weak self] in
+            do {
+                try await service.commit(in: rootURL, message: message)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.leftController.clearCommitMessage()
+                    self.refreshGitState(for: wsID)
+                    if let ws = self.appState.workspaces.first(where: { $0.id == wsID }) {
+                        self.refreshOpenDiffTabs(in: ws)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self?.showErrorAlert(error)
+                }
+            }
+        }
+    }
+
+    private func runGitMutation(_ operation: @escaping @Sendable (URL, GitService) async throws -> Void) {
+        guard let workspace = appState.activeWorkspace else { return }
+        let wsID = workspace.id
+        let rootURL = workspace.rootURL
+        let service = gitService
+        Task { [weak self] in
+            do {
+                try await operation(rootURL, service)
+                await MainActor.run {
+                    guard let self else { return }
+                    if let ws = self.appState.workspaces.first(where: { $0.id == wsID }) {
+                        self.mainAreaController.refreshProjectTrees(in: ws)
+                        self.refreshOpenDiffTabs(in: ws)
+                        self.reloadCleanOpenFiles(in: ws)
+                    }
+                    self.refreshGitState(for: wsID)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.showErrorAlert(error)
+                }
+            }
+        }
+    }
+
+    private func refreshActiveGitState() {
+        guard let wsID = appState.activeWorkspaceID else { return }
+        refreshGitState(for: wsID)
+    }
+
+    private func refreshGitState(for workspaceID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) else { return }
+        let rootURL = workspace.rootURL
+        let service = gitService
+
+        Task { [weak self] in
+            do {
+                async let statusTask = service.status(in: rootURL)
+                async let branchesTask = service.branches(in: rootURL)
+                let (status, branches) = try await (statusTask, branchesTask)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.gitStatuses[workspaceID] = status
+                    self.gitBranches[workspaceID] = branches
+                    self.syncUI()
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.gitStatuses.removeValue(forKey: workspaceID)
+                    self.gitBranches.removeValue(forKey: workspaceID)
+                    self.syncUI()
+                }
+            }
+        }
+    }
+
+    private func refreshOpenDiffTabs(in workspace: WorkspaceContext) {
+        for group in workspace.mainPaneRoot.allTabGroups {
+            for tab in group.tabs {
+                if case .diff = tab.kind {
+                    loadDiff(for: tab, in: workspace.id)
+                }
+            }
+        }
+    }
+
+    private func reloadCleanOpenFiles(in workspace: WorkspaceContext) {
+        for group in workspace.mainPaneRoot.allTabGroups {
+            for tab in group.tabs where !tab.isDirty {
+                if case .file = tab.kind, let fileURL = tab.fileURL, let text = readFileText(at: fileURL) {
+                    mainAreaController.reloadBuffer(for: tab.id, content: text)
+                }
+            }
+        }
+    }
+
+    private func loadDiff(for tab: MainTabItem, in workspaceID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.id == workspaceID }),
+              case .diff(let staged) = tab.kind,
+              let fileURL = tab.fileURL,
+              let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL)
+        else { return }
+
+        let isUntracked = !staged && (gitStatuses[workspaceID]?.entries.first { $0.path == relPath }?.isUntracked ?? false)
+        let service = gitService
+        let tabID = tab.id
+        let rootURL = workspace.rootURL
+
+        Task { [weak self] in
+            do {
+                let rawDiff: String
+                if isUntracked {
+                    rawDiff = try await service.untrackedDiff(in: rootURL, path: relPath)
+                } else {
+                    rawDiff = try await service.diff(in: rootURL, path: relPath, staged: staged)
+                }
+                let parsed = GitDiffParser.parseSingle(rawDiff)
+                await MainActor.run {
+                    self?.diffCache[tabID] = (parsed, isUntracked)
+                    self?.syncUI()
+                }
+            } catch {
+                await MainActor.run {
+                    self?.diffCache[tabID] = (nil, isUntracked)
+                    self?.syncUI()
+                }
+            }
+        }
+    }
+
+    private func relativePath(for fileURL: URL, rootURL: URL) -> String? {
+        let rootPath = rootURL.resolvingSymlinksInPath().path
+        let filePath = fileURL.resolvingSymlinksInPath().path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard filePath.hasPrefix(prefix) else { return nil }
+        return String(filePath.dropFirst(prefix.count))
+    }
+
+    private func readFileText(at url: URL) -> String? {
+        try? String(contentsOf: url, encoding: .utf8)
+    }
+
+    private func recordUserFileMutations(_ urls: [URL]) {
+        appState.updateActiveWorkspace { context in
+            for url in urls {
+                context.agentTracker.recordEditorSave(for: url)
+            }
+        }
+    }
+
+    private func handleFileTreeRenamedItem(from oldURL: URL, to newURL: URL) {
+        guard let wsID = appState.activeWorkspaceID else { return }
+        appState.updateActiveWorkspace { context in
+            context.agentTracker.recordEditorSave(for: newURL)
+            _ = context.handleRenamedItem(from: oldURL, to: newURL)
+        }
+        syncUI()
+        if let workspace = appState.workspaces.first(where: { $0.id == wsID }) {
+            mainAreaController.refreshProjectTrees(in: workspace)
+            refreshOpenDiffTabs(in: workspace)
+        }
+        refreshGitState(for: wsID)
+    }
+
+    private func handleFileTreeDeletedItems(at urls: [URL]) {
+        guard let wsID = appState.activeWorkspaceID else { return }
+        var closedTabIDs: [UUID] = []
+        appState.updateActiveWorkspace { context in
+            closedTabIDs = context.handleDeletedItems(at: urls)
+        }
+        for tabID in closedTabIDs {
+            diffCache.removeValue(forKey: tabID)
+        }
+        syncUI()
+        if let workspace = appState.workspaces.first(where: { $0.id == wsID }) {
+            mainAreaController.refreshProjectTrees(in: workspace)
+            refreshOpenDiffTabs(in: workspace)
+        }
+        refreshGitState(for: wsID)
+    }
+
+    private func addTerminalSession(workingDirectory: URL? = nil) {
+        if appState.activeWorkspace == nil {
+            _ = openOrSelectWorkspace(FileManager.default.homeDirectoryForCurrentUser, openDefaultTreeIfEmpty: false)
+        }
+        guard let workspace = appState.activeWorkspace else { return }
+        let terminalCount = workspace.mainPaneRoot.allTabGroups
+            .flatMap(\.tabs)
+            .filter { if case .terminal = $0.kind { return true }; return false }
+            .count
+        let session = TerminalSession(
+            title: "zsh \(terminalCount + 1)",
+            workingDirectory: workingDirectory ?? workspace.rootURL,
+            foregroundProcess: "zsh",
+            activity: .idle
+        )
+        var createdTabID: UUID?
+        appState.updateActiveWorkspace { context in
+            let tab = context.openTerminal(session)
+            createdTabID = tab.id
+        }
+        syncUI()
+        if let createdTabID {
+            mainAreaController.requestTerminalFocus(tabID: createdTabID, leafID: session.id)
+        }
+    }
+
+    private func launchAgent(_ preset: AgentPreset) {
+        if appState.activeWorkspace == nil {
+            _ = openOrSelectWorkspace(FileManager.default.homeDirectoryForCurrentUser, openDefaultTreeIfEmpty: false)
+        }
+        guard let workspace = appState.activeWorkspace else { return }
+        let session = TerminalSession(
+            title: preset.name,
+            workingDirectory: workspace.rootURL,
+            foregroundProcess: preset.name,
+            activity: .running,
+            initialCommand: preset.command
+        )
+        var createdTabID: UUID?
+        appState.updateActiveWorkspace { context in
+            let tab = context.openTerminal(session)
+            createdTabID = tab.id
+        }
+        syncUI()
+        if let createdTabID {
+            mainAreaController.requestTerminalFocus(tabID: createdTabID, leafID: session.id)
+        }
+    }
+
+    private func focusTerminalWork(workspaceID: UUID, tabID: UUID) {
+        appState.focusTerminal(tabID: tabID, in: workspaceID)
+        applyTheme(activeConfig.theme)
+        clearTerminalBell(tabID: tabID, syncAfter: false)
+        syncUI()
+        if let workspace = appState.activeWorkspace {
+            mainAreaController.focusActiveTerminal(in: workspace)
+        }
+    }
+
+    private func splitActiveTerminal(axis: TerminalSplitAxis) {
+        guard let workspace = appState.activeWorkspace,
+              let pair = mainAreaController.activeTerminalTabAndLeaf(in: workspace)
+        else {
+            addTerminalSession()
+            return
+        }
+
+        let cwd = mainAreaController.workingDirectory(forTab: pair.tabID, leafID: pair.leafID) ?? workspace.rootURL
+        var newLeafID: UUID?
+        appState.updateActiveWorkspace { context in
+            newLeafID = context.splitTerminalLeaf(
+                tabID: pair.tabID,
+                targetLeafID: pair.leafID,
+                axis: axis
+            )
+        }
+        guard let newLeafID else { return }
+        mainAreaController.setInitialWorkingDirectory(cwd, forTab: pair.tabID, leafID: newLeafID)
+        syncUI()
+        mainAreaController.requestTerminalFocus(tabID: pair.tabID, leafID: newLeafID)
+    }
+
+    private func closeTerminalLeaf(tabID: UUID, leafID: UUID) {
+        guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) else {
+            return
+        }
+        let outcome = appState.workspaces[wsIndex].closeTerminalLeaf(tabID: tabID, leafID: leafID)
+        switch outcome {
+        case .closedLeaf(_, let nextFocusLeafID):
+            syncUI()
+            if appState.workspaces[wsIndex].id == appState.activeWorkspaceID {
+                mainAreaController.requestTerminalFocus(tabID: tabID, leafID: nextFocusLeafID)
+            }
+        case .closedTab(_, _):
+            diffCache.removeValue(forKey: tabID)
+            syncUI()
+            if appState.workspaces[wsIndex].id == appState.activeWorkspaceID,
+               let ws = appState.activeWorkspace {
+                mainAreaController.focusActiveTerminal(in: ws)
+            }
+        case .notFound:
+            return
+        }
+    }
+
+    private func updateTabAcrossWorkspaces(tabID: UUID, _ operation: (inout WorkspaceContext) -> Void) {
+        guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) else {
+            return
+        }
+        operation(&appState.workspaces[wsIndex])
+    }
+
+    private func updateTerminalTitle(tabID: UUID, title: String) {
+        var didChange = false
+        updateTabAcrossWorkspaces(tabID: tabID) { context in
+            didChange = context.updateTerminalSession(tabID: tabID) { session in
+                if session.title != title {
+                    session.title = title
+                }
+            }
+        }
+        if didChange {
+            syncUI()
+        }
+    }
+
+    private func updateTerminalDirectory(tabID: UUID, url: URL) {
+        let normalized = url.standardizedFileURL
+        var didChange = false
+        updateTabAcrossWorkspaces(tabID: tabID) { context in
+            didChange = context.updateTerminalSession(tabID: tabID) { session in
+                if session.workingDirectory != normalized {
+                    session.workingDirectory = normalized
+                }
+            }
+        }
+        if didChange {
+            syncUI()
+        }
+    }
+
+    private func markTerminalBell(tabID: UUID) {
+        var didChange = false
+        updateTabAcrossWorkspaces(tabID: tabID) { context in
+            didChange = context.updateTerminalSession(tabID: tabID) { session in
+                if session.activity != .bell {
+                    session.activity = .bell
+                }
+            }
+        }
+        if didChange {
+            syncUI()
+        }
+    }
+
+    private func clearTerminalBell(tabID: UUID, syncAfter: Bool = true) {
+        var didChange = false
+        updateTabAcrossWorkspaces(tabID: tabID) { context in
+            didChange = context.updateTerminalSession(tabID: tabID) { session in
+                if session.activity == .bell {
+                    session.activity = .idle
+                }
+            }
+        }
+        if didChange && syncAfter {
+            syncUI()
+        }
+    }
+
+    private func updateTerminalActivity(tabID: UUID, activity: TerminalActivityState) {
+        updateTabAcrossWorkspaces(tabID: tabID) { context in
+            _ = context.updateTerminalSession(tabID: tabID) { session in
+                if session.activity != .bell {
+                    session.activity = activity
+                }
+            }
+        }
+        syncUI()
+    }
+
+    private func updateTerminalCommandFinished(tabID: UUID, exitCode: Int?, durationNanos: UInt64) {
+        updateTabAcrossWorkspaces(tabID: tabID) { context in
+            _ = context.updateTerminalSession(tabID: tabID) { session in
+                session.lastExitCode = exitCode
+                session.lastCommandDurationNanos = durationNanos
+                if session.activity != .bell {
+                    session.activity = .idle
+                }
+            }
+        }
+        syncUI()
+    }
+
+    private func syncUI() {
+        let activeWorkspace = appState.activeWorkspace
+        window?.title = activeWorkspace.map { "Phasm — \($0.name)" } ?? "Phasm"
+
+        leftItem.isCollapsed = !appState.isSidebarVisible
+
+        let isProjectTreeActive: Bool = {
+            guard let activeTab = activeWorkspace?.activeTab, case .projectTree = activeTab.kind else {
+                return false
+            }
+            return true
+        }()
+        toolRail.update(
+            isSidebarVisible: appState.isSidebarVisible,
+            visibleSections: appState.visibleSections,
+            focusedSection: appState.focusedSection,
+            isProjectTreeActive: isProjectTreeActive,
+            agents: activeConfig.agents
+        )
+
+        let activeGitStatus = activeWorkspace.flatMap { gitStatuses[$0.id] }
+        let activeBranches = activeWorkspace.flatMap { gitBranches[$0.id] } ?? []
+        leftController.update(
+            appState: appState,
+            projects: projectStore.listProjects(),
+            activeProjectID: currentProject.id,
+            activeProjectName: currentProject.name,
+            gitStatus: activeGitStatus,
+            branches: activeBranches
+        )
+
+        mainAreaController.update(
+            appState: appState,
+            configs: configs,
+            agents: activeConfig.agents,
+            gitStatuses: gitStatuses,
+            diffCache: diffCache,
+            fileContentProvider: { [weak self] _, tab in
+                guard let url = tab.fileURL else { return nil }
+                return self?.readFileText(at: url)
+            }
+        )
+
+        scheduleProjectSave()
+    }
+
+    private func showErrorAlert(_ error: Error) {
+        let alert = NSAlert(error: error)
+        alert.hideAppIcon()
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
+    }
+}
+
+@MainActor
+private final class PhasmSplitViewController: NSSplitViewController {
+    var onSidebarWidthChanged: ((Double) -> Void)?
+
+    override func loadView() {
+        let customSplit = PhasmSplitView()
+        customSplit.isVertical = true
+        customSplit.dividerStyle = .thin
+        self.splitView = customSplit
+        super.loadView()
+    }
+
+    override func splitViewDidResizeSubviews(_ notification: Notification) {
+        super.splitViewDidResizeSubviews(notification)
+        guard splitViewItems.count >= 1, !splitViewItems[0].isCollapsed else { return }
+        let width = splitViewItems[0].viewController.view.bounds.width
+        if width >= 200 {
+            onSidebarWidthChanged?(Double(width))
+        }
+    }
+}
+
+@MainActor
+private final class RootContainerViewController: NSViewController {
+    var onDropURLs: (([URL]) -> Void)?
+    var onFirstAppear: (() -> Void)?
+
+    private let toolRail: ToolRailView
+    private let splitViewController: NSSplitViewController
+    private var hasAppeared = false
+
+    init(toolRail: ToolRailView, splitViewController: NSSplitViewController) {
+        self.toolRail = toolRail
+        self.splitViewController = splitViewController
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func loadView() {
+        let dropView = DropTargetView(frame: NSRect(x: 0, y: 0, width: 1360, height: 840))
+        dropView.onDropURLs = { [weak self] urls in
+            self?.onDropURLs?(urls)
+        }
+        view = dropView
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        addChild(splitViewController)
+
+        let splitView = splitViewController.view
+        toolRail.translatesAutoresizingMaskIntoConstraints = false
+        splitView.translatesAutoresizingMaskIntoConstraints = false
+
+        view.addSubview(toolRail)
+        view.addSubview(splitView)
+
+        NSLayoutConstraint.activate([
+            toolRail.topAnchor.constraint(equalTo: view.topAnchor),
+            toolRail.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            toolRail.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            splitView.topAnchor.constraint(equalTo: view.topAnchor),
+            splitView.leadingAnchor.constraint(equalTo: toolRail.trailingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            splitView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        guard !hasAppeared else { return }
+        hasAppeared = true
+        DispatchQueue.main.async { [weak self] in
+            self?.onFirstAppear?()
+        }
+    }
+}
+
+@MainActor
+private final class DropTargetView: NSView {
+    var onDropURLs: (([URL]) -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        extractFileURLs(from: sender).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = extractFileURLs(from: sender)
+        guard !urls.isEmpty else { return false }
+        onDropURLs?(urls)
+        return true
+    }
+
+    private func extractFileURLs(from info: NSDraggingInfo) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        return (info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL]) ?? []
+    }
+}

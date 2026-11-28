@@ -1,0 +1,693 @@
+import AppKit
+import GhosttyTerminal
+import PhasmCore
+
+@MainActor
+final class TerminalControllerPool {
+    static let shared = TerminalControllerPool()
+
+    let controller: TerminalController
+
+    private init() {
+        let configURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/ghostty/config")
+        if FileManager.default.fileExists(atPath: configURL.path) {
+            self.controller = TerminalController(configFilePath: configURL.path, theme: TerminalTheme())
+        } else {
+            let ayuDarkConfig = TerminalConfiguration(startingFrom: .default) { builder in
+                builder.withBackground("#0b0e14")
+                builder.withForeground("#bfbdb6")
+                builder.withSelectionBackground("#1b3a5b")
+                builder.withSelectionForeground("#bfbdb6")
+                builder.withCursorColor("#bfbdb6")
+                builder.withCursorText("#0b0e14")
+                let palette = [
+                    "#1e232b", "#ea6c73", "#7fd962", "#f9af4f",
+                    "#53bdfa", "#cda1fa", "#90e1c6", "#c7c7c7",
+                    "#686868", "#f07178", "#aad94c", "#ffb454",
+                    "#59c2ff", "#d2a6ff", "#95e6cb", "#ffffff",
+                ]
+                for (index, color) in palette.enumerated() {
+                    builder.withPalette(index, color: color)
+                }
+            }
+            self.controller = TerminalController(configuration: ayuDarkConfig, theme: TerminalTheme())
+        }
+    }
+}
+
+@MainActor
+final class TerminalTabContentView: NSView {
+    var onTitleChanged: ((UUID, String) -> Void)?
+    var onDirectoryChanged: ((UUID, URL) -> Void)?
+    var onBell: ((UUID) -> Void)?
+    var onCommandFinished: ((UUID, Int?, UInt64) -> Void)?
+    var onProgressChanged: ((UUID, TerminalActivityState) -> Void)?
+    var onLeafFocused: ((UUID, UUID) -> Void)?
+    var onCloseLeaf: ((UUID, UUID) -> Void)?
+    var onOpenFileLink: ((URL, Int?, Int?) -> Void)?
+
+    let tabID: UUID
+
+    private let controller: TerminalController
+    private var leafHosts: [UUID: TerminalLeafHost] = [:]
+    private var renderedSplitRoot: TerminalSplitNode?
+    private var activeLeafIDValue: UUID?
+    private var pendingWorkingDirectories: [UUID: URL] = [:]
+    private var pendingFocusLeafID: UUID?
+    private var repositoryRoot: URL?
+    private var isActiveSurface = false
+
+    init(
+        tabID: UUID,
+        controller: TerminalController = TerminalControllerPool.shared.controller
+    ) {
+        self.tabID = tabID
+        self.controller = controller
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    var activeLeafID: UUID? {
+        if let activeLeafIDValue, leafHosts[activeLeafIDValue] != nil {
+            return activeLeafIDValue
+        }
+        return renderedSplitRoot?.leafSessionIDs.first
+    }
+
+    var isTerminalFirstResponder: Bool {
+        guard let responder = window?.firstResponder as? NSView else {
+            return false
+        }
+        return responder.isDescendant(of: self)
+    }
+
+    func workingDirectory(forLeaf leafID: UUID) -> URL? {
+        leafHosts[leafID]?.workingDirectory
+    }
+
+    func setInitialWorkingDirectory(_ url: URL, forLeaf leafID: UUID) {
+        pendingWorkingDirectories[leafID] = url.standardizedFileURL
+    }
+
+    func requestFocus(leafID: UUID) {
+        pendingFocusLeafID = leafID
+        if let host = leafHosts[leafID] {
+            pendingFocusLeafID = nil
+            DispatchQueue.main.async {
+                _ = host.terminalView.acquireProgrammaticFocus()
+            }
+        }
+    }
+
+    func focusActiveLeaf() {
+        guard let leafID = activeLeafID else { return }
+        requestFocus(leafID: leafID)
+    }
+
+    func clearActiveTerminal() {
+        if let responder = window?.firstResponder as? PhasmTerminalSurfaceView {
+            _ = responder.performBindingAction("clear_screen")
+            return
+        }
+        guard let leafID = activeLeafID else { return }
+        _ = leafHosts[leafID]?.terminalView.performBindingAction("clear_screen")
+    }
+
+    func setSurfaceActive(_ active: Bool) {
+        isActiveSurface = active
+        for host in leafHosts.values {
+            host.terminalView.setSurfaceVisible(active)
+        }
+    }
+
+    func update(session: TerminalSession, repositoryRoot: URL?, isActive: Bool) {
+        self.repositoryRoot = repositoryRoot?.standardizedFileURL
+        self.isActiveSurface = isActive
+
+        let leaves = session.splitRoot.leafSessionIDs
+        let validLeafIDs = Set(leaves)
+        let isMultiPane = leaves.count > 1
+
+        for (leafID, host) in leafHosts where !validLeafIDs.contains(leafID) {
+            host.terminalView.delegate = nil
+            host.containerView.removeFromSuperview()
+            leafHosts.removeValue(forKey: leafID)
+            pendingWorkingDirectories.removeValue(forKey: leafID)
+        }
+
+        for leafID in leaves {
+            let launchCommand: String? = (leafID == session.id) ? session.initialCommand : nil
+            let host = ensureLeafHost(
+                leafID: leafID,
+                defaultDirectory: session.workingDirectory,
+                initialCommand: launchCommand,
+                context: isMultiPane ? .split : .window
+            )
+            host.repositoryRoot = self.repositoryRoot
+        }
+
+        if activeLeafIDValue.map({ !leaves.contains($0) }) ?? true {
+            activeLeafIDValue = leaves.first
+        }
+
+        if renderedSplitRoot != session.splitRoot {
+            rebuildSplitHierarchy(for: session.splitRoot)
+        }
+
+        let focusedLeaf = activeLeafID
+        for leafID in leaves {
+            guard let host = leafHosts[leafID] else { continue }
+            host.containerView.updateFocusBorder(
+                enabled: isMultiPane,
+                focused: isMultiPane && leafID == focusedLeaf
+            )
+            host.terminalView.setSurfaceVisible(isActive)
+        }
+
+        if let focusID = pendingFocusLeafID, let host = leafHosts[focusID] {
+            pendingFocusLeafID = nil
+            DispatchQueue.main.async {
+                _ = host.terminalView.acquireProgrammaticFocus()
+            }
+        }
+    }
+
+    func tearDown() {
+        for host in leafHosts.values {
+            host.terminalView.delegate = nil
+        }
+        leafHosts.removeAll()
+        subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    private func ensureLeafHost(
+        leafID: UUID,
+        defaultDirectory: URL,
+        initialCommand: String?,
+        context: TerminalSurfaceContext
+    ) -> TerminalLeafHost {
+        if let existing = leafHosts[leafID] {
+            return existing
+        }
+
+        let initialDirectory = pendingWorkingDirectories.removeValue(forKey: leafID) ?? defaultDirectory
+        let resolvedCommand = initialCommand.flatMap { Self.loginShellCommand(for: $0) }
+        let host = TerminalLeafHost(
+            leafID: leafID,
+            tabID: tabID,
+            controller: controller,
+            workingDirectory: initialDirectory,
+            command: resolvedCommand,
+            context: context
+        )
+        host.onTitleChanged = { [weak self] host, title in
+            self?.handleTitleChanged(from: host, title: title)
+        }
+        host.onDirectoryChanged = { [weak self] host, url in
+            self?.handleDirectoryChanged(from: host, url: url)
+        }
+        host.onBell = { [weak self] host in
+            self?.handleBell(from: host)
+        }
+        host.onCommandFinished = { [weak self] host, exitCode, durationNanos in
+            self?.onCommandFinished?(host.tabID, exitCode, durationNanos)
+        }
+        host.onProgressChanged = { [weak self] host, activity in
+            self?.onProgressChanged?(host.tabID, activity)
+        }
+        host.onFocusChanged = { [weak self] host, focused in
+            self?.handleFocusChanged(from: host, focused: focused)
+        }
+        host.onCloseRequested = { [weak self] host in
+            self?.onCloseLeaf?(host.tabID, host.leafID)
+        }
+        host.onOpenFileLink = { [weak self] url, line, column in
+            self?.onOpenFileLink?(url, line, column)
+        }
+        host.repositoryRoot = repositoryRoot
+
+        leafHosts[leafID] = host
+        return host
+    }
+
+    private func rebuildSplitHierarchy(for splitRoot: TerminalSplitNode) {
+        let existingResponderLeafID: UUID? = {
+            guard let responder = window?.firstResponder as? PhasmTerminalSurfaceView else { return nil }
+            return leafHosts.values.first { $0.terminalView === responder }?.leafID
+        }()
+
+        subviews.forEach { $0.removeFromSuperview() }
+
+        let rootView = buildSplitView(from: splitRoot)
+        rootView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rootView)
+        NSLayoutConstraint.activate([
+            rootView.topAnchor.constraint(equalTo: topAnchor),
+            rootView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rootView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rootView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        renderedSplitRoot = splitRoot
+
+        if pendingFocusLeafID == nil,
+           let restoreID = existingResponderLeafID,
+           let host = leafHosts[restoreID] {
+            DispatchQueue.main.async {
+                _ = host.terminalView.acquireProgrammaticFocus()
+            }
+        }
+    }
+
+    private func buildSplitView(from node: TerminalSplitNode) -> NSView {
+        switch node {
+        case .leaf(let sessionID):
+            return leafHosts[sessionID]?.containerView ?? NSView()
+
+        case .split(let axis, let ratio, let first, let second):
+            let splitView = TerminalSplitView(axis: axis, initialRatio: ratio)
+            splitView.addArrangedSubview(buildSplitView(from: first))
+            splitView.addArrangedSubview(buildSplitView(from: second))
+            return splitView
+        }
+    }
+
+    private func handleTitleChanged(from host: TerminalLeafHost, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        host.title = trimmed
+        let currentActive = activeLeafID
+        if currentActive == nil || currentActive == host.leafID {
+            onTitleChanged?(host.tabID, trimmed)
+        }
+    }
+
+    private func handleDirectoryChanged(from host: TerminalLeafHost, url: URL) {
+        host.workingDirectory = url
+        let currentActive = activeLeafID
+        if currentActive == nil || currentActive == host.leafID {
+            onDirectoryChanged?(host.tabID, url)
+        }
+    }
+
+    private func handleBell(from host: TerminalLeafHost) {
+        let isFocusedLeaf = (window?.firstResponder === host.terminalView) && isActiveSurface
+        if !isFocusedLeaf {
+            onBell?(host.tabID)
+        }
+    }
+
+    private func handleFocusChanged(from host: TerminalLeafHost, focused: Bool) {
+        guard focused else { return }
+        activeLeafIDValue = host.leafID
+        let leaves = renderedSplitRoot?.leafSessionIDs ?? []
+        let isMultiPane = leaves.count > 1
+        for leafID in leaves {
+            leafHosts[leafID]?.containerView.updateFocusBorder(
+                enabled: isMultiPane,
+                focused: isMultiPane && leafID == host.leafID
+            )
+        }
+        onLeafFocused?(host.tabID, host.leafID)
+        if let title = host.title {
+            onTitleChanged?(host.tabID, title)
+        }
+        onDirectoryChanged?(host.tabID, host.workingDirectory)
+    }
+
+    private static func loginShellCommand(for rawCommand: String) -> String? {
+        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let script = "\(trimmed); exec zsh -il"
+        let escaped = script.replacingOccurrences(of: "'", with: "'\\''")
+        return "/bin/zsh -ilc '\(escaped)'"
+    }
+}
+
+@MainActor
+private final class TerminalLeafHost:
+    TerminalSurfaceTitleDelegate,
+    TerminalSurfacePwdDelegate,
+    TerminalSurfaceBellDelegate,
+    TerminalSurfaceFocusDelegate,
+    TerminalSurfaceCloseDelegate,
+    TerminalSurfaceOpenURLDelegate,
+    TerminalSurfaceCommandFinishedDelegate,
+    TerminalSurfaceProgressReportDelegate,
+    TerminalSurfaceLifecycleDelegate,
+    TerminalSurfaceGridResizeDelegate
+{
+    let leafID: UUID
+    let tabID: UUID
+    var workingDirectory: URL
+    var repositoryRoot: URL?
+    var title: String?
+    let containerView: TerminalPaneContainerView
+    let terminalView: PhasmTerminalSurfaceView
+
+    var onTitleChanged: ((TerminalLeafHost, String) -> Void)?
+    var onDirectoryChanged: ((TerminalLeafHost, URL) -> Void)?
+    var onBell: ((TerminalLeafHost) -> Void)?
+    var onCommandFinished: ((TerminalLeafHost, Int?, UInt64) -> Void)?
+    var onProgressChanged: ((TerminalLeafHost, TerminalActivityState) -> Void)?
+    var onFocusChanged: ((TerminalLeafHost, Bool) -> Void)?
+    var onCloseRequested: ((TerminalLeafHost) -> Void)?
+    var onOpenFileLink: ((URL, Int?, Int?) -> Void)?
+
+    private var handledOpenURLInClick = false
+
+    init(
+        leafID: UUID,
+        tabID: UUID,
+        controller: TerminalController,
+        workingDirectory: URL,
+        command: String?,
+        context: TerminalSurfaceContext
+    ) {
+        self.leafID = leafID
+        self.tabID = tabID
+        self.workingDirectory = workingDirectory.standardizedFileURL
+
+        let terminalView = PhasmTerminalSurfaceView(frame: .zero)
+        terminalView.translatesAutoresizingMaskIntoConstraints = false
+        terminalView.controller = controller
+        terminalView.configuration = TerminalSurfaceOptions(
+            workingDirectory: workingDirectory.standardizedFileURL.path,
+            command: command,
+            waitAfterCommand: command == nil ? nil : false,
+            context: context
+        )
+        self.terminalView = terminalView
+        self.containerView = TerminalPaneContainerView(terminalView: terminalView, controller: controller)
+        terminalView.onPrepareCmdClick = { [weak self] in
+            self?.handledOpenURLInClick = false
+        }
+        terminalView.consumeHandledOpenURL = { [weak self] in
+            guard let self else { return false }
+            let handled = self.handledOpenURLInClick
+            self.handledOpenURLInClick = false
+            return handled
+        }
+        terminalView.onDetectedFileLink = { [weak self] link in
+            guard let self, let resolved = self.resolveExistingLink(link) else { return }
+            self.onOpenFileLink?(resolved, link.line, link.column)
+        }
+        terminalView.delegate = self
+    }
+
+    func terminalDidChangeTitle(_ title: String) {
+        onTitleChanged?(self, title)
+    }
+
+    func terminalDidChangeWorkingDirectory(_ path: String) {
+        let resolved: URL
+        if path.hasPrefix("file://"), let parsed = URL(string: path), parsed.isFileURL {
+            resolved = parsed.standardizedFileURL
+        } else {
+            resolved = URL(fileURLWithPath: path).standardizedFileURL
+        }
+        onDirectoryChanged?(self, resolved)
+    }
+
+    func terminalDidRingBell() {
+        onBell?(self)
+    }
+
+    func terminalDidFinishCommand(exitCode: Int?, durationNanos: UInt64) {
+        onCommandFinished?(self, exitCode, durationNanos)
+    }
+
+    func terminalDidReportProgress(state: TerminalProgressState, percent: Int?) {
+        switch state {
+        case .set, .indeterminate:
+            onProgressChanged?(self, .running)
+        case .remove, .error, .pause:
+            onProgressChanged?(self, .idle)
+        }
+    }
+
+    func terminalDidChangeFocus(_ focused: Bool) {
+        onFocusChanged?(self, focused)
+    }
+
+    func terminalDidClose(processAlive _: Bool) {
+        onCloseRequested?(self)
+    }
+
+    func terminalDidAttachSurface(_ surface: TerminalSurface) {
+        terminalView.attachedSurface = surface
+    }
+
+    func terminalDidDetachSurface() {
+        terminalView.attachedSurface = nil
+    }
+
+    func terminalDidResize(_ size: TerminalGridMetrics) {
+        terminalView.gridMetrics = size
+    }
+
+    func terminalDidRequestOpenURL(_ url: String, kind _: TerminalOpenURLKind) {
+        handledOpenURLInClick = true
+
+        if let parsed = TerminalLinkDetector.parseFileURL(url) {
+            let fileURL = URL(fileURLWithPath: parsed.path).standardizedFileURL
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                onOpenFileLink?(fileURL, parsed.line, parsed.column)
+                return
+            }
+        }
+
+        if let link = TerminalLinkDetector.detectLinks(in: url).first,
+           let resolved = resolveExistingLink(link) {
+            onOpenFileLink?(resolved, link.line, link.column)
+            return
+        }
+
+        if let webURL = URL(string: url),
+           let scheme = webURL.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            NSWorkspace.shared.open(webURL)
+            return
+        }
+
+        let bareLink = TerminalFileLink(path: url, range: url.startIndex..<url.endIndex)
+        if let resolved = resolveExistingLink(bareLink) {
+            onOpenFileLink?(resolved, nil, nil)
+        }
+    }
+
+    private func resolveExistingLink(_ link: TerminalFileLink) -> URL? {
+        let candidates = link.resolvedCandidates(
+            workingDirectory: workingDirectory,
+            repositoryRoot: repositoryRoot
+        )
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+}
+
+@MainActor
+final class PhasmTerminalSurfaceView: AppTerminalView {
+    var attachedSurface: TerminalSurface?
+    var gridMetrics: TerminalGridMetrics?
+    var onPrepareCmdClick: (() -> Void)?
+    var consumeHandledOpenURL: (() -> Bool)?
+    var onDetectedFileLink: ((TerminalFileLink) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        guard mods == .command else {
+            super.mouseDown(with: event)
+            return
+        }
+
+        onPrepareCmdClick?()
+        super.mouseDown(with: event)
+
+        if consumeHandledOpenURL?() == true {
+            return
+        }
+
+        detectAndOpenPlainTextLink(with: event)
+    }
+
+    private func detectAndOpenPlainTextLink(with event: NSEvent) {
+        guard let surface = attachedSurface, !surface.isMouseCaptured else { return }
+        guard bounds.width > 1, bounds.height > 1 else { return }
+
+        let viewPoint = convert(event.locationInWindow, from: nil)
+        let x = Double(viewPoint.x)
+        let y = Double(bounds.height - viewPoint.y)
+
+        let column: Int
+        if let metrics = gridMetrics, metrics.columns > 0 {
+            let rawColumn = Int((CGFloat(x) / bounds.width) * CGFloat(metrics.columns))
+            column = max(0, min(Int(metrics.columns) - 1, rawColumn))
+        } else {
+            column = 0
+        }
+
+        let farX = x > Double(bounds.width) / 2.0 ? 1.0 : Double(bounds.width - 1)
+        let farY = y > Double(bounds.height) / 2.0 ? 1.0 : Double(bounds.height - 1)
+
+        sendLeftClick(on: surface, x: farX, y: farY)
+
+        for _ in 0..<3 {
+            sendLeftClick(on: surface, x: x, y: y)
+        }
+
+        let selectedText = surface.readSelection()
+
+        sendLeftClick(on: surface, x: farX, y: farY)
+        surface.sendMousePos(x: x, y: y, modifiers: TerminalInputModifiers(from: event.modifierFlags))
+
+        guard var line = selectedText, !line.isEmpty else { return }
+        while line.last?.isNewline == true {
+            line.removeLast()
+        }
+        guard !line.isEmpty else { return }
+
+        if let link = TerminalLinkDetector.detectLink(in: line, aroundColumn: column) {
+            onDetectedFileLink?(link)
+        }
+    }
+
+    private func sendLeftClick(on surface: TerminalSurface, x: Double, y: Double) {
+        surface.sendMousePos(x: x, y: y, modifiers: [])
+        _ = surface.sendMouseButton(state: .init(rawValue: 1), button: .init(rawValue: 1), modifiers: [])
+        _ = surface.sendMouseButton(state: .init(rawValue: 0), button: .init(rawValue: 1), modifiers: [])
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown {
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let lowerKey = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if mods == .command && (lowerKey == "q" || event.keyCode == 12) {
+                NSApp.terminate(nil)
+                return true
+            }
+        }
+        if shouldYieldToMainMenu(event) {
+            return false
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    private func shouldYieldToMainMenu(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let rawKey = event.charactersIgnoringModifiers ?? ""
+        let lowerKey = rawKey.lowercased()
+        let f12Key = String(UnicodeScalar(NSF12FunctionKey)!)
+
+        if mods == .option && rawKey == f12Key {
+            return true
+        }
+
+        guard mods.contains(.command), !mods.contains(.control), !mods.contains(.option) else {
+            return false
+        }
+
+        if mods == .command {
+            let keys: Set<String> = ["t", "d", "w", "k", "o", "e", "s", "n", "\\", "1", "2", "9", "q", "h", "m", "c", "v", "x", "a", "z"]
+            let keyCodes: Set<UInt16> = [17, 2, 13, 40, 31, 14, 1, 45, 42, 18, 19, 25, 12, 4, 46, 8, 9, 7, 0, 6]
+            return keys.contains(lowerKey) || keyCodes.contains(event.keyCode)
+        }
+        if mods == [.command, .shift] {
+            let keys: Set<String> = ["d", "o", "e", "f", "\\", "z"]
+            let keyCodes: Set<UInt16> = [2, 31, 14, 3, 42, 6]
+            return keys.contains(lowerKey) || keyCodes.contains(event.keyCode) || rawKey == f12Key
+        }
+        return false
+    }
+}
+
+@MainActor
+private final class TerminalPaneContainerView: NSView {
+    private let controller: TerminalController
+    private var focusEnabled = false
+    private var isFocused = false
+
+    init(terminalView: NSView, controller: TerminalController) {
+        self.controller = controller
+        super.init(frame: .zero)
+        wantsLayer = true
+        applyAppearance()
+
+        addSubview(terminalView)
+        NSLayoutConstraint.activate([
+            terminalView.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            terminalView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1),
+            terminalView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -1),
+            terminalView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func updateFocusBorder(enabled: Bool, focused: Bool) {
+        focusEnabled = enabled
+        isFocused = focused
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = Self.nsColor(from: controller.backgroundColor).resolvedCGColor(in: self)
+        guard focusEnabled else {
+            layer?.borderWidth = 0
+            layer?.borderColor = nil
+            return
+        }
+        layer?.borderWidth = 1
+        let border = isFocused ? PhasmColors.focusBorder : PhasmColors.hairline
+        layer?.borderColor = border.resolvedCGColor(in: self)
+    }
+
+    private static func nsColor(from color: TerminalColor) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat(color.red) / 255.0,
+            green: CGFloat(color.green) / 255.0,
+            blue: CGFloat(color.blue) / 255.0,
+            alpha: 1
+        )
+    }
+}
+
+@MainActor
+private final class TerminalSplitView: PhasmSplitView {
+    private let initialRatio: CGFloat
+    private var didApplyInitialRatio = false
+
+    init(axis: TerminalSplitAxis, initialRatio: Double) {
+        self.initialRatio = CGFloat(min(max(initialRatio, 0.1), 0.9))
+        super.init(frame: .zero)
+        isVertical = (axis == .vertical)
+        dividerStyle = .thin
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        guard !didApplyInitialRatio, arrangedSubviews.count == 2 else { return }
+        let total = isVertical ? bounds.width : bounds.height
+        guard total > 40 else { return }
+        didApplyInitialRatio = true
+        setPosition(total * initialRatio, ofDividerAt: 0)
+    }
+}
