@@ -78,9 +78,17 @@ struct AgentControlTests {
         #expect(state.needsAttention)
 
         state.applyAgentEvent(ControlAgentEvent(event: .taskEnd))
+        #expect(state.status == .needsInput)
+        #expect(state.attentionReason == "Approve bash command")
+        #expect(state.subagents.allSatisfy { $0.status == .done })
+
+        state.applyAgentEvent(ControlAgentEvent(event: .taskStart))
+        #expect(state.status == .working)
+        #expect(state.attentionReason == nil)
+
+        state.applyAgentEvent(ControlAgentEvent(event: .taskEnd))
         #expect(state.status == .done)
         #expect(state.attentionReason == nil)
-        #expect(state.subagents.allSatisfy { $0.status == .done })
 
         state.applyAgentEvent(ControlAgentEvent(
             event: .error,
@@ -150,7 +158,8 @@ struct AgentControlTests {
                 agentID: "a1",
                 parentAgentID: "p1",
                 tool: "Grep",
-                reason: nil
+                reason: nil,
+                cwd: "/tmp/project"
             )),
             .open(path: "/tmp/file.swift", line: 42, column: 7, sessionID: sessionID),
             .diff(path: "/tmp/file.swift", sessionID: sessionID),
@@ -171,6 +180,7 @@ struct AgentControlTests {
                 #expect(lhs.agentID == rhs.agentID)
                 #expect(lhs.parentAgentID == rhs.parentAgentID)
                 #expect(lhs.tool == rhs.tool)
+                #expect(lhs.cwd == rhs.cwd)
             default:
                 #expect(request == decoded)
             }
@@ -398,6 +408,455 @@ struct AgentControlTests {
         #expect(remainingHooks?["UserPromptSubmit"] == nil)
     }
 
+    @Test("AgyHookMapper maps Antigravity hook payloads and stdout responses")
+    func agyHookMapping() {
+        let sessionID = UUID()
+
+        let preInvocationData = Data(#"{"hookEventName":"PreInvocation","lastUserInput":"Implement agy hooks"}"#.utf8)
+        let preInvocationEvent = AgyHookMapper.mapHookPayload(preInvocationData, sessionID: sessionID)
+        #expect(preInvocationEvent?.event == .taskStart)
+        #expect(preInvocationEvent?.title == "Implement agy hooks")
+        #expect(preInvocationEvent?.sessionID == sessionID)
+        #expect(AgyHookMapper.stdoutResponse(for: preInvocationData) == "{}")
+
+        let askQuestionPreData = Data(#"{"hookEventName":"PreToolUse","toolCall":{"id":"tc-1","name":"ask_question","args":{"questions":[{"question":"Proceed with deploy?"},{"question":"Second question?"}]}}}"#.utf8)
+        let askQuestionPreEvent = AgyHookMapper.mapHookPayload(askQuestionPreData, sessionID: sessionID)
+        #expect(askQuestionPreEvent?.event == .needsInput)
+        #expect(askQuestionPreEvent?.reason == "Proceed with deploy?")
+        #expect(askQuestionPreEvent?.tool == "ask_question")
+        #expect(askQuestionPreEvent?.sessionID == sessionID)
+        #expect(AgyHookMapper.stdoutResponse(for: askQuestionPreData) == #"{"decision":"allow"}"#)
+
+        let askQuestionPostData = Data(#"{"hookEventName":"PostToolUse","toolCall":{"id":"tc-1","name":"ask_question"}}"#.utf8)
+        let askQuestionPostEvent = AgyHookMapper.mapHookPayload(askQuestionPostData, sessionID: sessionID)
+        #expect(askQuestionPostEvent?.event == .taskStart)
+        #expect(askQuestionPostEvent?.tool == "ask_question")
+        #expect(askQuestionPostEvent?.sessionID == sessionID)
+        #expect(AgyHookMapper.stdoutResponse(for: askQuestionPostData) == "{}")
+
+        let subagentPreData = Data(#"{"hookEventName":"PreToolUse","toolCall":{"id":"tc-sub-1","name":"invoke_subagent","args":{"Role":"slimspec-implementer"}}}"#.utf8)
+        let subagentPreEvent = AgyHookMapper.mapHookPayload(subagentPreData, sessionID: sessionID)
+        #expect(subagentPreEvent?.event == .subagentStart)
+        #expect(subagentPreEvent?.title == "slimspec-implementer")
+        #expect(subagentPreEvent?.agentID == "tc-sub-1")
+        #expect(subagentPreEvent?.tool == "invoke_subagent")
+        #expect(AgyHookMapper.stdoutResponse(for: subagentPreData) == #"{"decision":"allow"}"#)
+
+        let otherPreToolData = Data(#"{"hookEventName":"PreToolUse","toolCall":{"id":"tc-2","name":"run_command"}}"#.utf8)
+        #expect(AgyHookMapper.mapHookPayload(otherPreToolData, sessionID: sessionID) == nil)
+        #expect(AgyHookMapper.stdoutResponse(for: otherPreToolData) == #"{"decision":"allow"}"#)
+
+        let stopErrorData = Data(#"{"hookEventName":"Stop","terminationReason":"ERROR","error":"Model request failed","fullyIdle":true}"#.utf8)
+        let stopErrorEvent = AgyHookMapper.mapHookPayload(stopErrorData, sessionID: sessionID)
+        #expect(stopErrorEvent?.event == .error)
+        #expect(stopErrorEvent?.reason == "Model request failed")
+        #expect(AgyHookMapper.stdoutResponse(for: stopErrorData) == "{}")
+
+        let stopErrorFallbackData = Data(#"{"hookEventName":"Stop","terminationReason":"ERROR","fullyIdle":true}"#.utf8)
+        let stopErrorFallbackEvent = AgyHookMapper.mapHookPayload(stopErrorFallbackData, sessionID: sessionID)
+        #expect(stopErrorFallbackEvent?.event == .error)
+        #expect(stopErrorFallbackEvent?.reason == "ERROR")
+
+        let stopIdleData = Data(#"{"hookEventName":"Stop","terminationReason":"STOP","fullyIdle":true}"#.utf8)
+        let stopIdleEvent = AgyHookMapper.mapHookPayload(stopIdleData, sessionID: sessionID)
+        #expect(stopIdleEvent?.event == .taskEnd)
+
+        let stopDefaultIdleData = Data(#"{"hookEventName":"Stop"}"#.utf8)
+        let stopDefaultIdleEvent = AgyHookMapper.mapHookPayload(stopDefaultIdleData, sessionID: sessionID)
+        #expect(stopDefaultIdleEvent?.event == .taskEnd)
+
+        let stopNotIdleData = Data(#"{"hookEventName":"Stop","terminationReason":"STOP","fullyIdle":false}"#.utf8)
+        #expect(AgyHookMapper.mapHookPayload(stopNotIdleData, sessionID: sessionID) == nil)
+
+        let stopTerminalStepData = Data(#"{"hookEventName":"Stop","terminationReason":"TERMINAL_STEP_TYPE","fullyIdle":true}"#.utf8)
+        #expect(AgyHookMapper.mapHookPayload(stopTerminalStepData, sessionID: sessionID) == nil)
+
+        let malformed = Data("not json".utf8)
+        #expect(AgyHookMapper.mapHookPayload(malformed, sessionID: sessionID) == nil)
+        #expect(AgyHookMapper.stdoutResponse(for: malformed) == "{}")
+        #expect(AgyHookMapper.stdoutResponse(for: Data()) == "{}")
+    }
+
+    @Test("AgyHooksConfig and AgyHooksInstaller install and uninstall phasm entry idempotently")
+    func agyHooksInstallAndUninstall() throws {
+        let sessionID = UUID()
+        let explicitCmd = AgyHooksConfig.hookCommand(
+            phasmExecutablePath: "/Applications/Phasm.app/Contents/MacOS/phasm",
+            sessionID: sessionID,
+            socketPath: "/tmp/phasm control.sock"
+        )
+        #expect(explicitCmd == "/Applications/Phasm.app/Contents/MacOS/phasm hook agy --session \(sessionID.uuidString) --socket '/tmp/phasm control.sock'")
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-agy-hooks-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let hooksURL = dir.appendingPathComponent("hooks.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(!AgyHooksInstaller.isInstalled(hooksURL: hooksURL))
+
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let existingJSON = """
+        {
+          "other-tool": {
+            "Stop": [
+              {
+                "hooks": [
+                  { "type": "command", "command": "/usr/local/bin/other-hook" }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try Data(existingJSON.utf8).write(to: hooksURL)
+        #expect(!AgyHooksInstaller.isInstalled(hooksURL: hooksURL))
+
+        try AgyHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: "/Applications/Phasm.app/Contents/MacOS/phasm")
+        // Install twice to verify idempotency
+        try AgyHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: "/Applications/Phasm.app/Contents/MacOS/phasm")
+        #expect(AgyHooksInstaller.isInstalled(hooksURL: hooksURL))
+
+        let rawData = try Data(contentsOf: hooksURL)
+        let rawText = String(data: rawData, encoding: .utf8)
+        #expect(rawText?.contains(#"\/"#) == false)
+        #expect(rawText?.contains("/Applications/Phasm.app/Contents/MacOS/phasm hook agy") == true)
+
+        let installedRoot = try JSONSerialization.jsonObject(with: rawData) as? [String: Any]
+        #expect(installedRoot?["other-tool"] != nil)
+        let phasmEntry = installedRoot?["phasm"] as? [String: Any]
+        #expect(phasmEntry != nil)
+
+        for event in AgyHooksConfig.flatEvents {
+            let handlers = phasmEntry?[event] as? [[String: Any]]
+            #expect(handlers?.count == 1)
+            #expect(handlers?.first?["hooks"] == nil)
+            #expect(handlers?.first?["matcher"] == nil)
+            #expect(handlers?.first?["type"] as? String == "command")
+            #expect(handlers?.first?["command"] as? String == "/Applications/Phasm.app/Contents/MacOS/phasm hook agy")
+            #expect(handlers?.first?["timeout"] as? Int == 5)
+        }
+
+        for event in AgyHooksConfig.groupedEvents {
+            let groups = phasmEntry?[event] as? [[String: Any]]
+            #expect(groups?.count == 1)
+            #expect(groups?.first?["matcher"] as? String == "ask_question|invoke_subagent")
+            let innerHooks = groups?.first?["hooks"] as? [[String: Any]]
+            #expect(innerHooks?.count == 1)
+            #expect(innerHooks?.first?["type"] as? String == "command")
+            #expect(innerHooks?.first?["command"] as? String == "/Applications/Phasm.app/Contents/MacOS/phasm hook agy")
+            #expect(innerHooks?.first?["timeout"] as? Int == 5)
+        }
+
+        // Wrapped PreInvocation/Stop entries must fail isInstalled validation
+        let wrappedFlatHooksURL = dir.appendingPathComponent("wrapped-hooks.json")
+        let wrappedFlatJSON = """
+        {
+          "phasm": {
+            "PreInvocation": [
+              {
+                "hooks": [
+                  { "type": "command", "command": "/Applications/Phasm.app/Contents/MacOS/phasm hook agy", "timeout": 5 }
+                ]
+              }
+            ],
+            "PreToolUse": [
+              {
+                "matcher": "ask_question|invoke_subagent",
+                "hooks": [
+                  { "type": "command", "command": "/Applications/Phasm.app/Contents/MacOS/phasm hook agy", "timeout": 5 }
+                ]
+              }
+            ],
+            "PostToolUse": [
+              {
+                "matcher": "ask_question|invoke_subagent",
+                "hooks": [
+                  { "type": "command", "command": "/Applications/Phasm.app/Contents/MacOS/phasm hook agy", "timeout": 5 }
+                ]
+              }
+            ],
+            "Stop": [
+              {
+                "hooks": [
+                  { "type": "command", "command": "/Applications/Phasm.app/Contents/MacOS/phasm hook agy", "timeout": 5 }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try Data(wrappedFlatJSON.utf8).write(to: wrappedFlatHooksURL)
+        #expect(!AgyHooksInstaller.isInstalled(hooksURL: wrappedFlatHooksURL))
+
+        try AgyHooksInstaller.uninstall(hooksURL: hooksURL)
+        #expect(!AgyHooksInstaller.isInstalled(hooksURL: hooksURL))
+        let uninstalledRoot = try JSONSerialization.jsonObject(with: Data(contentsOf: hooksURL)) as? [String: Any]
+        #expect(uninstalledRoot?["phasm"] == nil)
+        #expect(uninstalledRoot?["other-tool"] != nil)
+    }
+
+    @Test("CodexHookMapper maps Codex CLI hook payloads")
+    func codexHookMapping() {
+        let sessionID = UUID()
+
+        let promptData = Data(#"{"hook_event_name":"UserPromptSubmit","prompt":"Fix codex hooks","cwd":"/tmp/codex-repo"}"#.utf8)
+        let promptEvent = CodexHookMapper.mapHookPayload(promptData, sessionID: sessionID)
+        #expect(promptEvent?.event == .taskStart)
+        #expect(promptEvent?.title == "Fix codex hooks")
+        #expect(promptEvent?.sessionID == sessionID)
+        #expect(promptEvent?.cwd == "/tmp/codex-repo")
+
+        let subStartData = Data(#"{"hook_event_name":"SubagentStart","subagent_id":"sub-42","subagent_type":"reviewer","parent_agent_id":"root-1"}"#.utf8)
+        let subStartEvent = CodexHookMapper.mapHookPayload(subStartData, sessionID: sessionID)
+        #expect(subStartEvent?.event == .subagentStart)
+        #expect(subStartEvent?.agentID == "sub-42")
+        #expect(subStartEvent?.title == "reviewer")
+        #expect(subStartEvent?.parentAgentID == "root-1")
+        #expect(subStartEvent?.sessionID == sessionID)
+
+        let subStopData = Data(#"{"hook_event_name":"SubagentStop","tool_use_id":"tu-7","description":"Run tests"}"#.utf8)
+        let subStopEvent = CodexHookMapper.mapHookPayload(subStopData, sessionID: sessionID)
+        #expect(subStopEvent?.event == .subagentEnd)
+        #expect(subStopEvent?.agentID == "tu-7")
+        #expect(subStopEvent?.title == "Run tests")
+
+        let permData = Data(#"{"hook_event_name":"PermissionRequest","tool_name":"shell","reason":"Approve git push"}"#.utf8)
+        let permEvent = CodexHookMapper.mapHookPayload(permData, sessionID: sessionID)
+        #expect(permEvent?.event == .needsInput)
+        #expect(permEvent?.tool == "shell")
+        #expect(permEvent?.reason == "Approve git push")
+
+        let permToolFallbackData = Data(#"{"hook_event_name":"PermissionRequest","tool_name":"exec_command"}"#.utf8)
+        let permToolFallbackEvent = CodexHookMapper.mapHookPayload(permToolFallbackData, sessionID: sessionID)
+        #expect(permToolFallbackEvent?.event == .needsInput)
+        #expect(permToolFallbackEvent?.reason == "exec_command")
+
+        let notifData = Data(#"{"hook_event_name":"Notification","message":"Waiting for confirmation"}"#.utf8)
+        let notifEvent = CodexHookMapper.mapHookPayload(notifData, sessionID: sessionID)
+        #expect(notifEvent?.event == .needsInput)
+        #expect(notifEvent?.reason == "Waiting for confirmation")
+
+        let preUserInputData = Data(#"{"hook_event_name":"PreToolUse","tool_name":"request_user_input","cwd":"/tmp/codex-repo","tool_input":{"questions":[{"header":"Auth","question":"Which auth flow?"}]}}"#.utf8)
+        let preUserInputEvent = CodexHookMapper.mapHookPayload(preUserInputData, sessionID: sessionID)
+        #expect(preUserInputEvent?.event == .needsInput)
+        #expect(preUserInputEvent?.tool == "request_user_input")
+        #expect(preUserInputEvent?.cwd == "/tmp/codex-repo")
+        #expect(preUserInputEvent?.reason == "Which auth flow?")
+        #expect(preUserInputEvent?.sessionID == sessionID)
+
+        let preUserInputHeaderData = Data(#"{"hook_event_name":"PreToolUse","tool_name":"request_user_input","tool_input":{"questions":[{"header":"Scope"}]}}"#.utf8)
+        let preUserInputHeaderEvent = CodexHookMapper.mapHookPayload(preUserInputHeaderData, sessionID: sessionID)
+        #expect(preUserInputHeaderEvent?.event == .needsInput)
+        #expect(preUserInputHeaderEvent?.reason == "Scope")
+
+        let preUserInputFlatData = Data(#"{"hook_event_name":"PreToolUse","tool_name":"request_user_input","tool_input":{"question":"Continue migration?"}}"#.utf8)
+        let preUserInputFlatEvent = CodexHookMapper.mapHookPayload(preUserInputFlatData, sessionID: sessionID)
+        #expect(preUserInputFlatEvent?.event == .needsInput)
+        #expect(preUserInputFlatEvent?.reason == "Continue migration?")
+
+        let preUserInputFallbackData = Data(#"{"hook_event_name":"PreToolUse","tool_name":"request_user_input"}"#.utf8)
+        let preUserInputFallbackEvent = CodexHookMapper.mapHookPayload(preUserInputFallbackData, sessionID: sessionID)
+        #expect(preUserInputFallbackEvent?.event == .needsInput)
+        #expect(preUserInputFallbackEvent?.reason == "Waiting for user input")
+
+        let preOtherToolData = Data(#"{"hook_event_name":"PreToolUse","tool_name":"shell"}"#.utf8)
+        #expect(CodexHookMapper.mapHookPayload(preOtherToolData, sessionID: sessionID) == nil)
+
+        let postUserInputData = Data(#"{"hook_event_name":"PostToolUse","tool_name":"request_user_input","cwd":"/tmp/codex-repo"}"#.utf8)
+        let postUserInputEvent = CodexHookMapper.mapHookPayload(postUserInputData, sessionID: sessionID)
+        #expect(postUserInputEvent?.event == .taskStart)
+        #expect(postUserInputEvent?.tool == "request_user_input")
+        #expect(postUserInputEvent?.cwd == "/tmp/codex-repo")
+        #expect(postUserInputEvent?.sessionID == sessionID)
+
+        let postOtherToolData = Data(#"{"hook_event_name":"PostToolUse","tool_name":"shell"}"#.utf8)
+        #expect(CodexHookMapper.mapHookPayload(postOtherToolData, sessionID: sessionID) == nil)
+
+        let stopData = Data(#"{"hook_event_name":"Stop","cwd":"/tmp/codex-repo"}"#.utf8)
+        let stopEvent = CodexHookMapper.mapHookPayload(stopData, sessionID: sessionID)
+        #expect(stopEvent?.event == .taskEnd)
+        #expect(stopEvent?.cwd == "/tmp/codex-repo")
+
+        let unknownData = Data(#"{"hook_event_name":"PreToolUse"}"#.utf8)
+        #expect(CodexHookMapper.mapHookPayload(unknownData, sessionID: sessionID) == nil)
+        #expect(CodexHookMapper.mapHookPayload(Data("not json".utf8), sessionID: sessionID) == nil)
+        #expect(CodexHookMapper.mapHookPayload(Data(), sessionID: sessionID) == nil)
+    }
+
+    @Test("AppWorkspaceState matches Codex terminal by cwd when sessionID is absent")
+    func applyAgentEventMatchingCWD() {
+        let repoA = URL(fileURLWithPath: "/tmp/codex-ws-a")
+        let repoB = URL(fileURLWithPath: "/tmp/codex-ws-b")
+        var wsA = WorkspaceContext(rootURL: repoA)
+        var wsB = WorkspaceContext(rootURL: repoB)
+
+        let zshSession = TerminalSession(
+            title: "zsh 1",
+            workingDirectory: repoA,
+            foregroundProcess: "zsh"
+        )
+        let codexSession = TerminalSession(
+            title: "Codex",
+            workingDirectory: repoA,
+            foregroundProcess: "Codex",
+            initialCommand: "codex"
+        )
+        let otherSession = TerminalSession(
+            title: "Codex",
+            workingDirectory: repoB,
+            foregroundProcess: "Codex",
+            initialCommand: "codex"
+        )
+
+        let zshTab = wsA.openTerminal(zshSession)
+        let codexTab = wsA.openTerminal(codexSession)
+        _ = wsA.selectTab(id: zshTab.id)
+        _ = wsB.openTerminal(otherSession)
+
+        var appState = AppWorkspaceState(workspaces: [wsA, wsB], activeWorkspaceID: wsA.id)
+
+        let startEvent = ControlAgentEvent(
+            sessionID: nil,
+            event: .taskStart,
+            title: "Fix tests",
+            cwd: repoA.appendingPathComponent("Sources").path
+        )
+        let transition = appState.applyAgentEvent(
+            startEvent,
+            matchingCWD: repoA.appendingPathComponent("Sources").path,
+            preferredAgentHint: "codex"
+        )
+
+        #expect(transition?.workspaceID == wsA.id)
+        #expect(transition?.tabID == codexTab.id)
+        #expect(transition?.previousStatus == .idle)
+        #expect(transition?.newStatus == .working)
+
+        let works = appState.allTerminalWorks()
+        #expect(works.first { $0.tabID == codexTab.id }?.session.agentState.status == .working)
+        #expect(works.first { $0.tabID == zshTab.id }?.session.agentState.status == .idle)
+
+        let unmatched = appState.applyAgentEvent(
+            ControlAgentEvent(event: .taskEnd, cwd: "/tmp/unrelated-repo"),
+            matchingCWD: "/tmp/unrelated-repo",
+            preferredAgentHint: "codex"
+        )
+        #expect(unmatched == nil)
+    }
+
+    @Test("CodexHooksConfig and CodexHooksInstaller merge and uninstall idempotently")
+    func codexHooksInstallAndUninstall() throws {
+        let sessionID = UUID()
+        let explicitCmd = CodexHooksConfig.hookCommand(
+            phasmExecutablePath: "/Applications/Phasm.app/Contents/MacOS/phasm",
+            sessionID: sessionID,
+            socketPath: "/tmp/phasm control.sock"
+        )
+        #expect(explicitCmd == "/Applications/Phasm.app/Contents/MacOS/phasm hook codex --session \(sessionID.uuidString) --socket '/tmp/phasm control.sock'")
+
+        let customHomeURL = CodexHooksInstaller.hooksURL(environment: ["CODEX_HOME": "/tmp/custom-codex"])
+        #expect(customHomeURL.path == "/tmp/custom-codex/hooks.json")
+
+        let defaultHomeURL = CodexHooksInstaller.hooksURL(environment: [:])
+        #expect(defaultHomeURL.path == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/hooks.json").path)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-codex-hooks-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let hooksURL = dir.appendingPathComponent("hooks.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        #expect(!CodexHooksInstaller.isInstalled(hooksURL: hooksURL))
+
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let existingJSON = """
+        {
+          "version": 1,
+          "hooks": {
+            "PreToolUse": [
+              {
+                "matcher": "Bash",
+                "hooks": [
+                  { "type": "command", "command": "/usr/local/bin/user-pretool-hook" }
+                ]
+              }
+            ],
+            "Stop": [
+              {
+                "matcher": "",
+                "hooks": [
+                  { "type": "command", "command": "/usr/local/bin/user-codex-hook" }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try Data(existingJSON.utf8).write(to: hooksURL)
+        #expect(!CodexHooksInstaller.isInstalled(hooksURL: hooksURL))
+
+        try CodexHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: "/Applications/Phasm.app/Contents/MacOS/phasm")
+        // Install twice to verify idempotency
+        try CodexHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: "/Applications/Phasm.app/Contents/MacOS/phasm")
+        #expect(CodexHooksInstaller.isInstalled(hooksURL: hooksURL))
+
+        let rawData = try Data(contentsOf: hooksURL)
+        let rawText = String(data: rawData, encoding: .utf8)
+        #expect(rawText?.contains(#"\/"#) == false)
+        #expect(rawText?.contains("/Applications/Phasm.app/Contents/MacOS/phasm hook codex") == true)
+
+        let installedRoot = try JSONSerialization.jsonObject(with: rawData) as? [String: Any]
+        #expect(installedRoot?["version"] as? Int == 1)
+        let hooks = installedRoot?["hooks"] as? [String: Any]
+        let stopEntries = hooks?["Stop"] as? [[String: Any]]
+        #expect(stopEntries?.count == 2)
+        #expect(stopEntries?.last?["matcher"] as? String == "")
+        let stopInner = stopEntries?.last?["hooks"] as? [[String: Any]]
+        #expect(stopInner?.first?["type"] as? String == "command")
+        #expect(stopInner?.first?["command"] as? String == "/Applications/Phasm.app/Contents/MacOS/phasm hook codex")
+        #expect(stopInner?.first?["timeout"] as? Int == 5)
+
+        let preToolEntries = hooks?["PreToolUse"] as? [[String: Any]]
+        #expect(preToolEntries?.count == 2)
+        #expect(preToolEntries?.first?["matcher"] as? String == "Bash")
+        #expect(preToolEntries?.last?["matcher"] as? String == "request_user_input")
+        let preToolInner = preToolEntries?.last?["hooks"] as? [[String: Any]]
+        #expect(preToolInner?.first?["type"] as? String == "command")
+        #expect(preToolInner?.first?["command"] as? String == "/Applications/Phasm.app/Contents/MacOS/phasm hook codex")
+        #expect(preToolInner?.first?["timeout"] as? Int == 5)
+
+        let postToolEntries = hooks?["PostToolUse"] as? [[String: Any]]
+        #expect(postToolEntries?.count == 1)
+        #expect(postToolEntries?.first?["matcher"] as? String == "request_user_input")
+
+        let notificationEntries = hooks?["Notification"] as? [[String: Any]]
+        #expect(notificationEntries?.count == 1)
+        #expect(notificationEntries?.first?["matcher"] as? String == "")
+
+        for event in CodexHooksConfig.supportedEvents where event != "Stop" && event != "PreToolUse" {
+            let entries = hooks?[event] as? [[String: Any]]
+            #expect(entries?.count == 1)
+            #expect(entries?.first?["matcher"] as? String == CodexHooksConfig.matcher(for: event))
+            let inner = entries?.first?["hooks"] as? [[String: Any]]
+            #expect(inner?.first?["type"] as? String == "command")
+            #expect(inner?.first?["command"] as? String == "/Applications/Phasm.app/Contents/MacOS/phasm hook codex")
+            #expect(inner?.first?["timeout"] as? Int == 5)
+        }
+
+        try CodexHooksInstaller.uninstall(hooksURL: hooksURL)
+        #expect(!CodexHooksInstaller.isInstalled(hooksURL: hooksURL))
+        let uninstalledRoot = try JSONSerialization.jsonObject(with: Data(contentsOf: hooksURL)) as? [String: Any]
+        #expect(uninstalledRoot?["version"] as? Int == 1)
+        let remainingHooks = uninstalledRoot?["hooks"] as? [String: Any]
+        let remainingStop = remainingHooks?["Stop"] as? [[String: Any]]
+        #expect(remainingStop?.count == 1)
+        let remainingPreTool = remainingHooks?["PreToolUse"] as? [[String: Any]]
+        #expect(remainingPreTool?.count == 1)
+        #expect(remainingPreTool?.first?["matcher"] as? String == "Bash")
+        #expect(remainingHooks?["PostToolUse"] == nil)
+        #expect(remainingHooks?["Notification"] == nil)
+        #expect(remainingHooks?["UserPromptSubmit"] == nil)
+    }
+
     @Test("PhasmCLIParser parses all subcommands and path locations")
     func cliParserTests() throws {
         let sessionID = UUID()
@@ -458,6 +917,68 @@ struct AgentControlTests {
             currentDirectory: "/repo"
         )
         #expect(installCmd == .installHooksClaude(uninstall: true))
+
+        let hookAgyCmd = try PhasmCLIParser.parse(
+            arguments: ["hook", "agy"],
+            environment: [
+                "PHASM_SESSION_ID": sessionID.uuidString,
+                "PHASM_SOCKET": "/tmp/env.sock",
+            ],
+            currentDirectory: "/repo"
+        )
+        #expect(hookAgyCmd == .hookAgy(sessionID: sessionID, socketPath: "/tmp/env.sock"))
+
+        let hookAgyExplicitCmd = try PhasmCLIParser.parse(
+            arguments: ["hook", "agy", "--session", explicitSessionID.uuidString, "--socket", "/tmp/agy.sock"],
+            environment: env,
+            currentDirectory: "/repo"
+        )
+        #expect(hookAgyExplicitCmd == .hookAgy(sessionID: explicitSessionID, socketPath: "/tmp/agy.sock"))
+
+        let installAgyCmd = try PhasmCLIParser.parse(
+            arguments: ["install-hooks", "agy"],
+            environment: env,
+            currentDirectory: "/repo"
+        )
+        #expect(installAgyCmd == .installHooksAgy(uninstall: false))
+
+        let uninstallAgyCmd = try PhasmCLIParser.parse(
+            arguments: ["install-hooks", "agy", "--uninstall"],
+            environment: env,
+            currentDirectory: "/repo"
+        )
+        #expect(uninstallAgyCmd == .installHooksAgy(uninstall: true))
+
+        let hookCodexCmd = try PhasmCLIParser.parse(
+            arguments: ["hook", "codex"],
+            environment: [
+                "PHASM_SESSION_ID": sessionID.uuidString,
+                "PHASM_SOCKET": "/tmp/env.sock",
+            ],
+            currentDirectory: "/repo"
+        )
+        #expect(hookCodexCmd == .hookCodex(sessionID: sessionID, socketPath: "/tmp/env.sock"))
+
+        let hookCodexExplicitCmd = try PhasmCLIParser.parse(
+            arguments: ["hook", "codex", "--session", explicitSessionID.uuidString, "--socket", "/tmp/codex.sock"],
+            environment: env,
+            currentDirectory: "/repo"
+        )
+        #expect(hookCodexExplicitCmd == .hookCodex(sessionID: explicitSessionID, socketPath: "/tmp/codex.sock"))
+
+        let installCodexCmd = try PhasmCLIParser.parse(
+            arguments: ["install-hooks", "codex"],
+            environment: env,
+            currentDirectory: "/repo"
+        )
+        #expect(installCodexCmd == .installHooksCodex(uninstall: false))
+
+        let uninstallCodexCmd = try PhasmCLIParser.parse(
+            arguments: ["install-hooks", "codex", "--uninstall"],
+            environment: env,
+            currentDirectory: "/repo"
+        )
+        #expect(uninstallCodexCmd == .installHooksCodex(uninstall: true))
 
         let eventCmd = try PhasmCLIParser.parse(
             arguments: ["event", "needs_input", "--reason", "Approve edit"],

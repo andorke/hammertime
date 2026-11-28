@@ -2,7 +2,33 @@ import CoreServices
 import Foundation
 
 public final class FileWatcher: @unchecked Sendable {
-    public static let defaultIgnoredComponents: Set<String> = [".git", ".build"]
+    public static let defaultIgnoredComponents: Set<String> = [".git", ".build", ".Trash", "node_modules"]
+
+    public static func shouldWatchRoot(
+        _ rootURL: URL,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let rawRoots = [
+            "/",
+            "/Users",
+            homeDirectory.standardizedFileURL.path,
+            "/Volumes",
+            "/System",
+            "/Library",
+            "/Applications",
+            "/private",
+            "/var",
+            "/tmp",
+        ]
+        var blockedPaths = Set<String>()
+        for path in rawRoots {
+            let standardized = URL(fileURLWithPath: path).standardizedFileURL
+            blockedPaths.insert(standardized.path)
+            blockedPaths.insert(standardized.resolvingSymlinksInPath().path)
+        }
+        return !blockedPaths.contains(resolvedRoot)
+    }
 
     private final class CallbackBox: @unchecked Sendable {
         let queue: DispatchQueue
@@ -40,7 +66,17 @@ public final class FileWatcher: @unchecked Sendable {
 
     public static func shouldIgnore(path: String) -> Bool {
         let url = URL(fileURLWithPath: path).standardizedFileURL
-        return url.pathComponents.contains { defaultIgnoredComponents.contains($0) }
+        let components = url.pathComponents
+        if components.contains(where: { defaultIgnoredComponents.contains($0) }) {
+            return true
+        }
+        for index in components.indices.dropLast() {
+            if components[index] == "Library"
+                && (components[index + 1] == "Caches" || components[index + 1] == "Logs") {
+                return true
+            }
+        }
+        return false
     }
 
     public static func filterRelevantURLs(from paths: [String]) -> [URL] {

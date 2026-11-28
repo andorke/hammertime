@@ -3,7 +3,11 @@ import Foundation
 public enum PhasmCLICommand: Sendable, Equatable {
     case event(ControlAgentEvent)
     case hookClaude(sessionID: UUID?, socketPath: String?)
+    case hookAgy(sessionID: UUID?, socketPath: String?)
+    case hookCodex(sessionID: UUID?, socketPath: String?)
     case installHooksClaude(uninstall: Bool)
+    case installHooksAgy(uninstall: Bool)
+    case installHooksCodex(uninstall: Bool)
     case open(path: String, line: Int?, column: Int?, sessionID: UUID?)
     case diff(path: String, sessionID: UUID?)
     case notify(sessionID: UUID?, title: String, body: String?)
@@ -100,8 +104,8 @@ public enum PhasmCLIParser {
             )
 
         case "hook":
-            guard rest.first == "claude" else {
-                throw PhasmCLIParseError.invalidArguments("Usage: phasm hook claude [--session <uuid>] [--socket <path>]")
+            guard let target = rest.first, target == "claude" || target == "agy" || target == "codex" else {
+                throw PhasmCLIParseError.invalidArguments("Usage: phasm hook <claude|agy|codex> [--session <uuid>] [--socket <path>]")
             }
             var sessionID = envSessionID
             var socketPath = envSocketPath
@@ -127,11 +131,18 @@ public enum PhasmCLIParser {
                 }
                 index += 2
             }
-            return .hookClaude(sessionID: sessionID, socketPath: socketPath)
+            switch target {
+            case "agy":
+                return .hookAgy(sessionID: sessionID, socketPath: socketPath)
+            case "codex":
+                return .hookCodex(sessionID: sessionID, socketPath: socketPath)
+            default:
+                return .hookClaude(sessionID: sessionID, socketPath: socketPath)
+            }
 
         case "install-hooks":
-            guard rest.first == "claude" else {
-                throw PhasmCLIParseError.invalidArguments("Usage: phasm install-hooks claude [--uninstall]")
+            guard let target = rest.first, target == "claude" || target == "agy" || target == "codex" else {
+                throw PhasmCLIParseError.invalidArguments("Usage: phasm install-hooks <claude|agy|codex> [--uninstall]")
             }
             let flags = rest.dropFirst()
             var uninstall = false
@@ -142,7 +153,14 @@ public enum PhasmCLIParser {
                     throw PhasmCLIParseError.invalidArguments("Unknown option: \(flag)")
                 }
             }
-            return .installHooksClaude(uninstall: uninstall)
+            switch target {
+            case "agy":
+                return .installHooksAgy(uninstall: uninstall)
+            case "codex":
+                return .installHooksCodex(uninstall: uninstall)
+            default:
+                return .installHooksClaude(uninstall: uninstall)
+            }
 
         case "open":
             guard let rawTarget = rest.first, !rawTarget.isEmpty else {

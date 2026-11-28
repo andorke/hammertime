@@ -181,6 +181,8 @@ final class LeftSidebarViewController: NSViewController {
         self.workspaces = appState.workspaces
         self.activeWorkspaceID = appState.activeWorkspaceID
         self.activeWorkspaceRootURL = appState.activeWorkspace?.rootURL
+        let previousTerminalRows = terminalRows
+        let previousShowAgentStatus = self.showAgentStatus
         self.terminalWorks = appState.allTerminalWorks()
         self.showAgentStatus = showAgentStatus
         rebuildTerminalRows()
@@ -200,7 +202,9 @@ final class LeftSidebarViewController: NSViewController {
             workspacesTableView.deselectAll(nil)
         }
 
-        terminalsTableView.reloadData()
+        if terminalRows != previousTerminalRows || self.showAgentStatus != previousShowAgentStatus {
+            terminalsTableView.reloadData()
+        }
         terminalsEmptyLabel.isHidden = !terminalWorks.isEmpty
         if let activeTabID = appState.activeWorkspace?.activeTab?.id,
            let row = terminalRows.firstIndex(where: {
@@ -209,8 +213,10 @@ final class LeftSidebarViewController: NSViewController {
                }
                return false
            }) {
-            terminalsTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        } else {
+            if terminalsTableView.selectedRow != row {
+                terminalsTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+        } else if terminalsTableView.selectedRow != -1 {
             terminalsTableView.deselectAll(nil)
         }
         isReloadingTables = false
@@ -1187,7 +1193,7 @@ extension LeftSidebarViewController: NSSplitViewDelegate {
     }
 }
 
-private enum TerminalSidebarRow {
+private enum TerminalSidebarRow: Equatable {
     case terminal(TerminalWorkItem, isExpanded: Bool)
     case subagent(parentTabID: UUID, workspaceID: UUID, subagent: AgentSubagentState)
 }

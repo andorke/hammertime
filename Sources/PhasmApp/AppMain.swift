@@ -141,6 +141,14 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.toggleClaudeCodeHooks(menuItem: sender as? NSMenuItem)
     }
 
+    @objc private func toggleAntigravityHooks(_ sender: Any?) {
+        windowController?.toggleAntigravityHooks(menuItem: sender as? NSMenuItem)
+    }
+
+    @objc private func toggleCodexHooks(_ sender: Any?) {
+        windowController?.toggleCodexHooks(menuItem: sender as? NSMenuItem)
+    }
+
     @objc private func openProjectTree(_ sender: Any?) {
         windowController?.openProjectTreeInActiveWorkspace()
     }
@@ -294,6 +302,16 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             action: #selector(toggleClaudeCodeHooks(_:)),
             keyEquivalent: ""
         )
+        terminalMenu.addItem(
+            withTitle: "Install Antigravity Hooks",
+            action: #selector(toggleAntigravityHooks(_:)),
+            keyEquivalent: ""
+        )
+        terminalMenu.addItem(
+            withTitle: "Install Codex Hooks",
+            action: #selector(toggleCodexHooks(_:)),
+            keyEquivalent: ""
+        )
         terminalMenuItem.submenu = terminalMenu
         mainMenu.addItem(terminalMenuItem)
 
@@ -311,6 +329,24 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             claudeHooksSeparatorItem?.isHidden = !enabled
             menuItem.isHidden = !enabled
             menuItem.title = installed ? "Uninstall Claude Code Hooks" : "Install Claude Code Hooks"
+            menuItem.state = .off
+            return enabled
+        }
+        if menuItem.action == #selector(toggleAntigravityHooks(_:)) {
+            let enabled = windowController?.isAgentControlEnabled ?? false
+            let installed = enabled && AgyHooksInstaller.isInstalled()
+            claudeHooksSeparatorItem?.isHidden = !enabled
+            menuItem.isHidden = !enabled
+            menuItem.title = installed ? "Uninstall Antigravity Hooks" : "Install Antigravity Hooks"
+            menuItem.state = .off
+            return enabled
+        }
+        if menuItem.action == #selector(toggleCodexHooks(_:)) {
+            let enabled = windowController?.isAgentControlEnabled ?? false
+            let installed = enabled && CodexHooksInstaller.isInstalled()
+            claudeHooksSeparatorItem?.isHidden = !enabled
+            menuItem.isHidden = !enabled
+            menuItem.title = installed ? "Uninstall Codex Hooks" : "Install Codex Hooks"
             menuItem.state = .off
             return enabled
         }
@@ -551,6 +587,73 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func toggleAntigravityHooks(menuItem: NSMenuItem? = nil) {
+        guard isAgentControlEnabled else { return }
+        do {
+            if AgyHooksInstaller.isInstalled() {
+                try AgyHooksInstaller.uninstall()
+                menuItem?.title = "Install Antigravity Hooks"
+                menuItem?.state = .off
+                showAlert(
+                    title: "Antigravity Hooks Uninstalled",
+                    message: "Removed Phasm hooks from \(AgyHooksInstaller.defaultHooksURL.path)."
+                )
+            } else {
+                guard let phasmPath = resolvePhasmCLIPath() else {
+                    showAlert(
+                        title: "Cannot Install Antigravity Hooks",
+                        message: "Could not locate the phasm CLI binary next to the app executable.",
+                        style: .warning
+                    )
+                    return
+                }
+                try AgyHooksInstaller.install(phasmExecutablePath: phasmPath)
+                menuItem?.title = "Uninstall Antigravity Hooks"
+                menuItem?.state = .off
+                showAlert(
+                    title: "Antigravity Hooks Installed",
+                    message: "Added Phasm hooks to \(AgyHooksInstaller.defaultHooksURL.path)."
+                )
+            }
+        } catch {
+            showErrorAlert(error)
+        }
+    }
+
+    func toggleCodexHooks(menuItem: NSMenuItem? = nil) {
+        guard isAgentControlEnabled else { return }
+        do {
+            let hooksURL = CodexHooksInstaller.defaultHooksURL
+            if CodexHooksInstaller.isInstalled(hooksURL: hooksURL) {
+                try CodexHooksInstaller.uninstall(hooksURL: hooksURL)
+                menuItem?.title = "Install Codex Hooks"
+                menuItem?.state = .off
+                showAlert(
+                    title: "Codex Hooks Uninstalled",
+                    message: "Removed Phasm hooks from \(hooksURL.path)."
+                )
+            } else {
+                guard let phasmPath = resolvePhasmCLIPath() else {
+                    showAlert(
+                        title: "Cannot Install Codex Hooks",
+                        message: "Could not locate the phasm CLI binary next to the app executable.",
+                        style: .warning
+                    )
+                    return
+                }
+                try CodexHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: phasmPath)
+                menuItem?.title = "Uninstall Codex Hooks"
+                menuItem?.state = .off
+                showAlert(
+                    title: "Codex Hooks Installed",
+                    message: "Added Phasm hooks to \(hooksURL.path)."
+                )
+            }
+        } catch {
+            showErrorAlert(error)
+        }
+    }
+
     private func syncAgentControlServices() {
         guard isAgentControlEnabled else {
             controlServer?.stop()
@@ -646,10 +749,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func handleControlRequest(_ request: ControlRequest) -> ControlResponse {
         switch request {
         case .event(let event):
-            guard let sessionID = event.sessionID else {
-                return .failure("missing session_id")
+            let transition: (workspaceID: UUID, tabID: UUID, previousStatus: AgentSessionStatus, newStatus: AgentSessionStatus)?
+            if let sessionID = event.sessionID {
+                transition = appState.applyAgentEvent(event, matchingSessionID: sessionID)
+            } else if let cwd = event.cwd {
+                transition = appState.applyAgentEvent(event, matchingCWD: cwd, preferredAgentHint: "codex")
+            } else {
+                transition = nil
             }
-            guard let transition = appState.applyAgentEvent(event, matchingSessionID: sessionID) else {
+            guard let transition else {
                 return .failure("unknown session_id")
             }
 
@@ -1247,6 +1355,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func startWatcherIfNeeded(for workspaceID: UUID, rootURL: URL) {
+        guard FileWatcher.shouldWatchRoot(rootURL) else { return }
         guard fileWatchers[workspaceID] == nil else { return }
         let watcher = FileWatcher(rootURL: rootURL, debounceInterval: 0.15) { [weak self] changedURLs in
             Task { @MainActor [weak self] in
@@ -1666,6 +1775,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func refreshGitState(for workspaceID: UUID) {
         guard let workspace = appState.workspaces.first(where: { $0.id == workspaceID }) else { return }
         let rootURL = workspace.rootURL
+        if !FileWatcher.shouldWatchRoot(rootURL),
+           !FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(".git").path) {
+            gitStatuses.removeValue(forKey: workspaceID)
+            gitBranches.removeValue(forKey: workspaceID)
+            return
+        }
         let service = gitService
 
         Task { [weak self] in

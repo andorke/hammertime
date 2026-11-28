@@ -410,8 +410,19 @@ struct PhasmCoreTests {
 
     @Test("FileWatcher filters .git and .build paths and debounces live directory events")
     func fileWatcherFilteringAndLiveDebounce() async throws {
+        let fakeHome = URL(fileURLWithPath: "/Users/tester")
+        #expect(!FileWatcher.shouldWatchRoot(URL(fileURLWithPath: "/"), homeDirectory: fakeHome))
+        #expect(!FileWatcher.shouldWatchRoot(URL(fileURLWithPath: "/Users"), homeDirectory: fakeHome))
+        #expect(!FileWatcher.shouldWatchRoot(fakeHome, homeDirectory: fakeHome))
+        #expect(!FileWatcher.shouldWatchRoot(URL(fileURLWithPath: "/tmp"), homeDirectory: fakeHome))
+        #expect(FileWatcher.shouldWatchRoot(URL(fileURLWithPath: "/Users/tester/proj/phasm"), homeDirectory: fakeHome))
+
         #expect(FileWatcher.shouldIgnore(path: "/repo/.git/index"))
         #expect(FileWatcher.shouldIgnore(path: "/repo/.build/debug/Phasm"))
+        #expect(FileWatcher.shouldIgnore(path: "/Users/tester/Library/Caches/Phasm/control.sock"))
+        #expect(FileWatcher.shouldIgnore(path: "/Users/tester/Library/Logs/app.log"))
+        #expect(FileWatcher.shouldIgnore(path: "/Users/tester/.Trash/old.txt"))
+        #expect(FileWatcher.shouldIgnore(path: "/repo/node_modules/pkg/index.js"))
         #expect(!FileWatcher.shouldIgnore(path: "/repo/Sources/App.swift"))
 
         let filtered = FileWatcher.filterRelevantURLs(from: [

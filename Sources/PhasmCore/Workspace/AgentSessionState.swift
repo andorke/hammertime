@@ -121,11 +121,13 @@ public struct AgentSessionState: Codable, Sendable, Equatable {
             updatedAt = event.timestamp
 
         case .taskEnd:
-            status = .done
             for index in subagents.indices where subagents[index].status == .working {
                 subagents[index].status = .done
             }
-            attentionReason = nil
+            if status != .needsInput {
+                status = .done
+                attentionReason = nil
+            }
             updatedAt = event.timestamp
 
         case .idle:

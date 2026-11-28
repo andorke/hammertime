@@ -396,6 +396,18 @@ final class PhasmRoundedSelectionRowView: NSTableRowView {
         )
         addTrackingArea(area)
         hoverTrackingArea = area
+
+        if let window {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let inside = bounds.contains(point)
+            if isHovered != inside {
+                isHovered = inside
+                needsDisplay = true
+            }
+        } else if isHovered {
+            isHovered = false
+            needsDisplay = true
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -517,6 +529,18 @@ final class PhasmHoverButton: NSButton {
         )
         addTrackingArea(area)
         hoverTrackingArea = area
+
+        if let window {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let inside = bounds.contains(point)
+            if isHovered != inside {
+                isHovered = inside
+                applyAppearance()
+            }
+        } else if isHovered {
+            isHovered = false
+            applyAppearance()
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -643,6 +667,18 @@ final class PhasmPillButton: NSButton {
         )
         addTrackingArea(area)
         hoverTrackingArea = area
+
+        if let window {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let inside = bounds.contains(point)
+            if isHovered != inside {
+                isHovered = inside
+                applyAppearance()
+            }
+        } else if isHovered {
+            isHovered = false
+            applyAppearance()
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {

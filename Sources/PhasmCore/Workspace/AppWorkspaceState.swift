@@ -952,6 +952,127 @@ public struct AppWorkspaceState: Sendable {
         return nil
     }
 
+    @discardableResult
+    public mutating func applyAgentEvent(
+        _ event: ControlAgentEvent,
+        matchingCWD cwd: String,
+        preferredAgentHint: String? = nil
+    ) -> (workspaceID: UUID, tabID: UUID, previousStatus: AgentSessionStatus, newStatus: AgentSessionStatus)? {
+        let trimmedCWD = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCWD.isEmpty else { return nil }
+        let normalizedCWD = URL(fileURLWithPath: trimmedCWD).standardizedFileURL.resolvingSymlinksInPath().path
+        let normalizedHint = preferredAgentHint?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        struct Candidate {
+            let wsIndex: Int
+            let workspaceID: UUID
+            let tabID: UUID
+            let previousStatus: AgentSessionStatus
+            let matchesHint: Bool
+            let exactWorkingDirectoryMatch: Bool
+            let isActiveTab: Bool
+            let isActiveWorkspace: Bool
+            let order: Int
+        }
+
+        var candidates: [Candidate] = []
+
+        for (wsIndex, workspace) in workspaces.enumerated() {
+            let rootPath = workspace.rootURL.standardizedFileURL.resolvingSymlinksInPath().path
+            let workspaceMatches = Self.isSameOrSubpath(normalizedCWD, of: rootPath)
+            let isActiveWorkspace = workspace.id == activeWorkspaceID
+            let activeTabID = workspace.activeTab?.id
+
+            for group in workspace.mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    guard case .terminal(let session) = tab.kind else { continue }
+                    let sessionPath = session.workingDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+                    let exactCWD = normalizedCWD == sessionPath
+                    let cwdMatches = exactCWD || Self.isSameOrSubpath(normalizedCWD, of: sessionPath)
+                    guard cwdMatches || workspaceMatches else { continue }
+
+                    let matchesHint: Bool
+                    if let hint = normalizedHint, !hint.isEmpty {
+                        matchesHint = session.title.lowercased().contains(hint)
+                            || (session.initialCommand?.lowercased().contains(hint) ?? false)
+                            || (session.foregroundProcess?.lowercased().contains(hint) ?? false)
+                    } else {
+                        matchesHint = false
+                    }
+
+                    candidates.append(
+                        Candidate(
+                            wsIndex: wsIndex,
+                            workspaceID: workspace.id,
+                            tabID: tab.id,
+                            previousStatus: session.agentState.status,
+                            matchesHint: matchesHint,
+                            exactWorkingDirectoryMatch: exactCWD,
+                            isActiveTab: tab.id == activeTabID,
+                            isActiveWorkspace: isActiveWorkspace,
+                            order: candidates.count
+                        )
+                    )
+                }
+            }
+        }
+
+        guard !candidates.isEmpty else { return nil }
+
+        let hintMatches = candidates.filter(\.matchesHint)
+        let selected: Candidate
+        if !hintMatches.isEmpty {
+            selected = hintMatches.min { lhs, rhs in
+                if lhs.exactWorkingDirectoryMatch != rhs.exactWorkingDirectoryMatch {
+                    return lhs.exactWorkingDirectoryMatch
+                }
+                if (lhs.isActiveWorkspace && lhs.isActiveTab) != (rhs.isActiveWorkspace && rhs.isActiveTab) {
+                    return lhs.isActiveWorkspace && lhs.isActiveTab
+                }
+                if lhs.isActiveTab != rhs.isActiveTab {
+                    return lhs.isActiveTab
+                }
+                if lhs.isActiveWorkspace != rhs.isActiveWorkspace {
+                    return lhs.isActiveWorkspace
+                }
+                return lhs.order < rhs.order
+            }!
+        } else {
+            selected = candidates.min { lhs, rhs in
+                if (lhs.isActiveWorkspace && lhs.isActiveTab) != (rhs.isActiveWorkspace && rhs.isActiveTab) {
+                    return lhs.isActiveWorkspace && lhs.isActiveTab
+                }
+                if lhs.isActiveTab != rhs.isActiveTab {
+                    return lhs.isActiveTab
+                }
+                if lhs.exactWorkingDirectoryMatch != rhs.exactWorkingDirectoryMatch {
+                    return lhs.exactWorkingDirectoryMatch
+                }
+                if lhs.isActiveWorkspace != rhs.isActiveWorkspace {
+                    return lhs.isActiveWorkspace
+                }
+                return lhs.order < rhs.order
+            }!
+        }
+
+        var updatedStatus = selected.previousStatus
+        _ = workspaces[selected.wsIndex].updateTerminalSession(tabID: selected.tabID) { mutableSession in
+            mutableSession.applyAgentEvent(event)
+            updatedStatus = mutableSession.agentState.status
+        }
+        return (selected.workspaceID, selected.tabID, selected.previousStatus, updatedStatus)
+    }
+
+    private static func isSameOrSubpath(_ path: String, of base: String) -> Bool {
+        if path == base {
+            return true
+        }
+        let prefix = base.hasSuffix("/") ? base : base + "/"
+        return path.hasPrefix(prefix)
+    }
+
     public func workspaceID(forSessionID sessionID: UUID) -> UUID? {
         for workspace in workspaces {
             for group in workspace.mainPaneRoot.allTabGroups {

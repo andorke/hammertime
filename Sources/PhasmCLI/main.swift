@@ -8,8 +8,8 @@ private func printUsage() {
 
     Commands:
       event <type> [--session <uuid>] [--title <text>] [--agent-id <id>] [--parent-agent-id <id>] [--tool <name>] [--reason <text>]
-      hook claude [--session <uuid>] [--socket <path>]
-      install-hooks claude [--uninstall]
+      hook <claude|agy|codex> [--session <uuid>] [--socket <path>]
+      install-hooks <claude|agy|codex> [--uninstall]
       open <path[:line[:col]]>
       diff <path>
       notify <title> [body]
@@ -86,6 +86,27 @@ private func run() -> Int32 {
         _ = try? ControlSocketClient.send(.event(event), socketPath: socketPath, timeoutSeconds: 1.0)
         return 0
 
+    case .hookAgy(let sessionID, let explicitSocketPath):
+        let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+        let response = AgyHookMapper.stdoutResponse(for: stdinData)
+        if let socketPath = explicitSocketPath ?? resolvedSocketPath(environment: environment, allowDefaultFallback: false),
+           let event = AgyHookMapper.mapHookPayload(stdinData, sessionID: sessionID) {
+            _ = try? ControlSocketClient.send(.event(event), socketPath: socketPath, timeoutSeconds: 1.0)
+        }
+        print(response)
+        return 0
+
+    case .hookCodex(let sessionID, let explicitSocketPath):
+        guard let socketPath = explicitSocketPath ?? resolvedSocketPath(environment: environment, allowDefaultFallback: true) else {
+            return 0
+        }
+        let stdinData = FileHandle.standardInput.readDataToEndOfFile()
+        guard let event = CodexHookMapper.mapHookPayload(stdinData, sessionID: sessionID) else {
+            return 0
+        }
+        _ = try? ControlSocketClient.send(.event(event), socketPath: socketPath, timeoutSeconds: 1.0)
+        return 0
+
     case .installHooksClaude(let uninstall):
         do {
             if uninstall {
@@ -95,6 +116,39 @@ private func run() -> Int32 {
                 let exePath = resolvedExecutablePath()
                 try ClaudeHooksInstaller.install(phasmExecutablePath: exePath)
                 print("Installed Phasm hooks in \(ClaudeHooksInstaller.defaultSettingsURL.path)")
+            }
+            return 0
+        } catch {
+            fputs("phasm: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+
+    case .installHooksAgy(let uninstall):
+        do {
+            if uninstall {
+                try AgyHooksInstaller.uninstall()
+                print("Removed Phasm hooks from \(AgyHooksInstaller.defaultHooksURL.path)")
+            } else {
+                let exePath = resolvedExecutablePath()
+                try AgyHooksInstaller.install(phasmExecutablePath: exePath)
+                print("Installed Phasm hooks in \(AgyHooksInstaller.defaultHooksURL.path)")
+            }
+            return 0
+        } catch {
+            fputs("phasm: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+
+    case .installHooksCodex(let uninstall):
+        do {
+            let hooksURL = CodexHooksInstaller.hooksURL(environment: environment)
+            if uninstall {
+                try CodexHooksInstaller.uninstall(hooksURL: hooksURL)
+                print("Removed Phasm hooks from \(hooksURL.path)")
+            } else {
+                let exePath = resolvedExecutablePath()
+                try CodexHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: exePath)
+                print("Installed Phasm hooks in \(hooksURL.path)")
             }
             return 0
         } catch {

@@ -19,6 +19,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
     public var parentAgentID: String?
     public var tool: String?
     public var reason: String?
+    public var cwd: String?
     public var timestamp: Date
 
     enum CodingKeys: String, CodingKey {
@@ -29,6 +30,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
         case parentAgentID = "parent_agent_id"
         case tool
         case reason
+        case cwd
         case timestamp
     }
 
@@ -40,6 +42,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
         parentAgentID: String? = nil,
         tool: String? = nil,
         reason: String? = nil,
+        cwd: String? = nil,
         timestamp: Date = Date()
     ) {
         self.sessionID = sessionID
@@ -49,6 +52,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
         self.parentAgentID = parentAgentID
         self.tool = tool
         self.reason = reason
+        self.cwd = cwd
         self.timestamp = timestamp
     }
 
@@ -65,6 +69,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
         self.parentAgentID = try container.decodeIfPresent(String.self, forKey: .parentAgentID)
         self.tool = try container.decodeIfPresent(String.self, forKey: .tool)
         self.reason = try container.decodeIfPresent(String.self, forKey: .reason)
+        self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd)
         self.timestamp = try container.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
     }
 
@@ -77,6 +82,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
         try container.encodeIfPresent(parentAgentID, forKey: .parentAgentID)
         try container.encodeIfPresent(tool, forKey: .tool)
         try container.encodeIfPresent(reason, forKey: .reason)
+        try container.encodeIfPresent(cwd, forKey: .cwd)
     }
 }
 
@@ -95,6 +101,7 @@ public enum ControlRequest: Sendable, Equatable, Codable {
         case parentAgentID = "parent_agent_id"
         case tool
         case reason
+        case cwd
         case path
         case line
         case column
@@ -116,7 +123,8 @@ public enum ControlRequest: Sendable, Equatable, Codable {
                 agentID: try container.decodeIfPresent(String.self, forKey: .agentID),
                 parentAgentID: try container.decodeIfPresent(String.self, forKey: .parentAgentID),
                 tool: try container.decodeIfPresent(String.self, forKey: .tool),
-                reason: try container.decodeIfPresent(String.self, forKey: .reason)
+                reason: try container.decodeIfPresent(String.self, forKey: .reason),
+                cwd: try container.decodeIfPresent(String.self, forKey: .cwd)
             )
             self = .event(event)
 
@@ -156,6 +164,7 @@ public enum ControlRequest: Sendable, Equatable, Codable {
             try container.encodeIfPresent(event.parentAgentID, forKey: .parentAgentID)
             try container.encodeIfPresent(event.tool, forKey: .tool)
             try container.encodeIfPresent(event.reason, forKey: .reason)
+            try container.encodeIfPresent(event.cwd, forKey: .cwd)
 
         case .open(let path, let line, let column, let sessionID):
             try container.encode("open", forKey: .cmd)
