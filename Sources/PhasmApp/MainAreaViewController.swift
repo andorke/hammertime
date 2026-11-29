@@ -352,7 +352,7 @@ final class MainAreaViewController: NSViewController {
         }
     }
 
-    func reloadBuffer(for tabID: UUID, content: String) {
+    func reloadBuffer(for tabID: UUID, content: String?) {
         editorControllers[tabID]?.reloadContent(content)
     }
 
@@ -361,12 +361,17 @@ final class MainAreaViewController: NSViewController {
     }
 
     func currentText(for tabID: UUID) -> String? {
-        editorControllers[tabID]?.currentText()
+        guard let editor = editorControllers[tabID], editor.isEditableTextDocument else { return nil }
+        return editor.currentText()
     }
 
     func saveActiveDocument(in workspace: WorkspaceContext) {
-        guard let activeTab = workspace.activeTab, case .file = activeTab.kind else { return }
-        editorControllers[activeTab.id]?.saveDocument()
+        guard let activeTab = workspace.activeTab,
+              case .file = activeTab.kind,
+              let editor = editorControllers[activeTab.id],
+              editor.isEditableTextDocument
+        else { return }
+        editor.saveDocument()
     }
 
     func focusEditor(for tabID: UUID) {
@@ -388,7 +393,8 @@ final class MainAreaViewController: NSViewController {
     }
 
     func canFormatActiveDocument(in workspace: WorkspaceContext) -> Bool {
-        activeEditorTabID(in: workspace) != nil
+        guard let tabID = activeEditorTabID(in: workspace) else { return false }
+        return editorControllers[tabID]?.isEditableTextDocument == true
     }
 
     func setGitGutterMarkers(_ markers: [Int: GitGutterLineKind], for tabID: UUID) {

@@ -2838,13 +2838,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleWatchedChanges(_ urls: [URL], in workspaceID: UUID) {
-        var reloadPairs: [(tabID: UUID, content: String)] = []
+        var reloadPairs: [(tabID: UUID, content: String?)] = []
         appState.updateWorkspace(id: workspaceID) { context in
             for url in urls {
                 let action = context.applyExternalFileChange(at: url)
-                if case .autoReload(let tabID) = action,
-                   let content = self.readFileText(at: url) {
-                    reloadPairs.append((tabID, content))
+                if case .autoReload(let tabID) = action {
+                    if FileContentClassifier.classifyFile(at: url) == .text {
+                        if let content = self.readFileText(at: url) {
+                            reloadPairs.append((tabID, content))
+                        }
+                    } else {
+                        reloadPairs.append((tabID, nil))
+                    }
                 }
             }
         }
@@ -3391,9 +3396,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func reloadExternalChange(tabID: UUID) {
         guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }),
               let tab = appState.workspaces[wsIndex].mainPaneRoot.tab(withID: tabID),
-              let fileURL = tab.fileURL,
-              let content = readFileText(at: fileURL)
+              let fileURL = tab.fileURL
         else { return }
+
+        let content: String?
+        if FileContentClassifier.classifyFile(at: fileURL) == .text {
+            guard let text = readFileText(at: fileURL) else { return }
+            content = text
+        } else {
+            content = nil
+        }
 
         appState.workspaces[wsIndex].markTabDirty(id: tabID, isDirty: false)
         mainAreaController.reloadBuffer(for: tabID, content: content)
@@ -3731,8 +3743,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func reloadCleanOpenFiles(in workspace: WorkspaceContext) {
         for group in workspace.mainPaneRoot.allTabGroups {
             for tab in group.tabs where !tab.isDirty {
-                if case .file = tab.kind, let fileURL = tab.fileURL, let text = readFileText(at: fileURL) {
-                    mainAreaController.reloadBuffer(for: tab.id, content: text)
+                if case .file = tab.kind, let fileURL = tab.fileURL {
+                    if FileContentClassifier.classifyFile(at: fileURL) == .text {
+                        if let text = readFileText(at: fileURL) {
+                            mainAreaController.reloadBuffer(for: tab.id, content: text)
+                        }
+                    } else {
+                        mainAreaController.reloadBuffer(for: tab.id, content: nil)
+                    }
                 }
             }
         }

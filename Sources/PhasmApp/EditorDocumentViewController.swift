@@ -64,12 +64,20 @@ final class EditorDocumentViewController: NSViewController {
 
     private let editorScrollView: NSScrollView
     private let textView: PhasmTextView
+    private let imagePreviewView = EditorImagePreviewView()
+    private let binaryFallbackView = EditorBinaryFallbackView()
     private let workspacePillView = PhasmWorkspaceStatusPillView()
     private let cursorPillView = EditorCursorPillView()
+    private var workspacePillBottomConstraint: NSLayoutConstraint?
 
     private var fileURL: URL?
+    private var displayKind: FileDisplayKind = .text
     private var manualLanguageOverride: EditorLanguageInfo?
     private var hasLoadedInitialContent = false
+
+    var isEditableTextDocument: Bool {
+        displayKind == .text
+    }
     private var isProgrammaticEdit = false
     private var editorFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
     private var editorFontName: String = "SFMono-Regular"
@@ -127,16 +135,22 @@ final class EditorDocumentViewController: NSViewController {
         setupEditor()
 
         workspacePillView.isHidden = true
+        imagePreviewView.isHidden = true
+        binaryFallbackView.isHidden = true
 
         view.addSubview(pathBar)
         view.addSubview(pathSeparator)
         view.addSubview(bannerView)
         view.addSubview(editorScrollView)
+        view.addSubview(imagePreviewView)
+        view.addSubview(binaryFallbackView)
         view.addSubview(workspacePillView)
         view.addSubview(cursorPillView)
 
         let bannerHeight = bannerView.heightAnchor.constraint(equalToConstant: 0)
         bannerHeightConstraint = bannerHeight
+        let workspacePillBottom = workspacePillView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10)
+        workspacePillBottomConstraint = workspacePillBottom
 
         NSLayoutConstraint.activate([
             pathBar.topAnchor.constraint(equalTo: view.topAnchor),
@@ -158,8 +172,18 @@ final class EditorDocumentViewController: NSViewController {
             editorScrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             editorScrollView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
+            imagePreviewView.topAnchor.constraint(equalTo: bannerView.bottomAnchor),
+            imagePreviewView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            imagePreviewView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            imagePreviewView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            binaryFallbackView.topAnchor.constraint(equalTo: bannerView.bottomAnchor),
+            binaryFallbackView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            binaryFallbackView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            binaryFallbackView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
             workspacePillView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
-            workspacePillView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -10),
+            workspacePillBottom,
             workspacePillView.trailingAnchor.constraint(lessThanOrEqualTo: cursorPillView.leadingAnchor, constant: -8),
 
             cursorPillView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
@@ -186,10 +210,12 @@ final class EditorDocumentViewController: NSViewController {
             updatePathBar()
             copyPathButton.applyAppearance()
             revealInProjectTreeButton.applyAppearance()
+            imagePreviewView.refreshTheme()
+            binaryFallbackView.refreshTheme()
             if !bannerView.isHidden {
                 bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
             }
-            if hasLoadedInitialContent {
+            if hasLoadedInitialContent, isEditableTextDocument {
                 applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: hasExternalUpdate)
                 let isLarge = byteCount > largeFileThresholdBytes
                 syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
@@ -216,48 +242,63 @@ final class EditorDocumentViewController: NSViewController {
         hasExternalUpdate = tab.hasExternalUpdate
 
         if !hasLoadedInitialContent {
-            let loaded = fileContentProvider() ?? ""
             hasLoadedInitialContent = true
-            setTextProgrammatically(loaded)
+            loadDisplayContent(resetImageZoom: true, textProvider: fileContentProvider)
         }
 
-        let currentText = textView.text ?? ""
-        byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: currentText) } ?? currentText.utf8.count
-        let isLarge = byteCount > largeFileThresholdBytes
-        applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: tab.hasExternalUpdate)
-        updatePathBar()
-        syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
+        if isEditableTextDocument {
+            let currentText = textView.text ?? ""
+            byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: currentText) } ?? currentText.utf8.count
+            let isLarge = byteCount > largeFileThresholdBytes
+            applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: tab.hasExternalUpdate)
+            updatePathBar()
+            syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
 
-        if case .file(let line, let column) = tab.kind,
-           let line,
-           (lastAppliedNavigation.line != line || lastAppliedNavigation.column != column) {
-            lastAppliedNavigation = (line, column)
-            scrollTo(line: line, column: column ?? 1)
+            if case .file(let line, let column) = tab.kind,
+               let line,
+               (lastAppliedNavigation.line != line || lastAppliedNavigation.column != column) {
+                lastAppliedNavigation = (line, column)
+                scrollTo(line: line, column: column ?? 1)
+            }
+
+            updateCursorPosition()
+        } else {
+            updatePathBar()
+            setBannerVisible(false)
         }
-
-        updateCursorPosition()
 
         let hasWorkspace = !(workspaceName?.isEmpty ?? true)
         workspacePillView.update(workspaceName: workspaceName, branchName: branchName)
         workspacePillView.isHidden = !showWorkspacePill || !hasWorkspace
     }
 
-    func reloadContent(_ content: String) {
+    func reloadContent(_ content: String?) {
         loadViewIfNeeded()
         hasLoadedInitialContent = true
         hasExternalUpdate = false
         removeSyntaxHighlightingPlugin()
-        setTextProgrammatically(content)
-        byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: content) } ?? content.utf8.count
-        let isLarge = byteCount > largeFileThresholdBytes
-        applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: false)
-        updatePathBar()
-        syncSyntaxHighlighting(isLarge: isLarge, forceReattach: true)
-        updateCursorPosition()
+        let wasImage = (displayKind == .image)
+        loadDisplayContent(resetImageZoom: !wasImage) {
+            content ?? self.fileURL.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+        }
+
+        if isEditableTextDocument {
+            let currentText = textView.text ?? ""
+            byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: currentText) } ?? currentText.utf8.count
+            let isLarge = byteCount > largeFileThresholdBytes
+            applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: false)
+            updatePathBar()
+            syncSyntaxHighlighting(isLarge: isLarge, forceReattach: true)
+            updateCursorPosition()
+        } else {
+            updatePathBar()
+            setBannerVisible(false)
+        }
     }
 
     func replaceTextPreservingCursor(_ newText: String, markDirty: Bool) {
         loadViewIfNeeded()
+        guard isEditableTextDocument else { return }
         let savedCursor = cursorPosition
         let savedOrigin = editorScrollView.contentView.bounds.origin
 
@@ -288,7 +329,7 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     func currentSelectionReference(workspaceRoot: URL?) -> String? {
-        guard let fileURL else { return nil }
+        guard isEditableTextDocument, let fileURL else { return nil }
         let text = textView.text ?? ""
         let selected = textView.selectedRange()
         let safeRange = selected.location == NSNotFound ? NSRange(location: 0, length: 0) : selected
@@ -301,6 +342,15 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     func currentActionContext(workspaceRoot: URL?, socketPath: String?) -> PluginActionContextData {
+        guard isEditableTextDocument else {
+            return PluginActionContextData(
+                workspaceRoot: workspaceRoot,
+                fileURL: fileURL,
+                line: nil,
+                selection: nil,
+                socketPath: socketPath
+            )
+        }
         let text = textView.text ?? ""
         let nsText = text as NSString
         let selected = textView.selectedRange()
@@ -322,13 +372,17 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     func saveDocument() {
-        guard hasLoadedInitialContent else { return }
+        guard isEditableTextDocument, hasLoadedInitialContent else { return }
         onSave?(textView.text ?? "")
     }
 
     func focusEditor() {
         loadViewIfNeeded()
-        view.window?.makeFirstResponder(textView)
+        if isEditableTextDocument {
+            view.window?.makeFirstResponder(textView)
+        } else {
+            view.window?.makeFirstResponder(view)
+        }
     }
 
     func setGitGutterMarkers(_ markers: [Int: GitGutterLineKind]) {
@@ -345,7 +399,7 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     func toggleLineComment() {
-        guard isViewLoaded, textView.isEditable else { return }
+        guard isEditableTextDocument, isViewLoaded, textView.isEditable else { return }
         let text = textView.text ?? ""
         let selection = textView.selectedRange()
         let syntax = EditorEditing.commentSyntax(
@@ -362,7 +416,7 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     func moveLines(_ direction: LineMoveDirection) {
-        guard isViewLoaded, textView.isEditable else { return }
+        guard isEditableTextDocument, isViewLoaded, textView.isEditable else { return }
         let text = textView.text ?? ""
         let selection = textView.selectedRange()
         guard let edit = EditorEditing.moveLines(direction, in: text, selection: selection) else { return }
@@ -471,7 +525,56 @@ final class EditorDocumentViewController: NSViewController {
         revealInProjectTreeButton.isEnabled = hasFile
         revealInProjectTreeButton.isHidden = !hasFile
 
-        languageButton.setTitle(effectiveLanguageInfo().displayName)
+        languageButton.isHidden = !isEditableTextDocument
+        if isEditableTextDocument {
+            languageButton.setTitle(effectiveLanguageInfo().displayName)
+        }
+    }
+
+    private func loadDisplayContent(resetImageZoom: Bool, textProvider: () -> String?) {
+        guard let url = fileURL else {
+            applyDisplayMode(.text)
+            let loaded = textProvider() ?? ""
+            setTextProgrammatically(loaded)
+            byteCount = loaded.utf8.count
+            return
+        }
+
+        switch FileContentClassifier.classifyFile(at: url) {
+        case .image:
+            if let image = NSImage(contentsOf: url) {
+                applyDisplayMode(.image)
+                imagePreviewView.configure(url: url, image: image, resetZoom: resetImageZoom)
+                byteCount = fileByteSize(for: url, fallbackText: "")
+            } else {
+                applyDisplayMode(.binary)
+                binaryFallbackView.configure(url: url)
+                byteCount = fileByteSize(for: url, fallbackText: "")
+            }
+        case .binary:
+            applyDisplayMode(.binary)
+            binaryFallbackView.configure(url: url)
+            byteCount = fileByteSize(for: url, fallbackText: "")
+        case .text:
+            applyDisplayMode(.text)
+            let loaded = textProvider() ?? ""
+            setTextProgrammatically(loaded)
+            byteCount = fileByteSize(for: url, fallbackText: loaded)
+        }
+    }
+
+    private func applyDisplayMode(_ kind: FileDisplayKind) {
+        displayKind = kind
+        editorScrollView.isHidden = (kind != .text)
+        imagePreviewView.isHidden = (kind != .image)
+        binaryFallbackView.isHidden = (kind != .binary)
+        cursorPillView.isHidden = (kind != .text)
+        languageButton.isHidden = (kind != .text)
+        workspacePillBottomConstraint?.constant = (kind == .image) ? -(EditorImagePreviewView.toolbarHeight + 10) : -10
+        if kind != .text {
+            setBannerVisible(false)
+            removeSyntaxHighlightingPlugin()
+        }
     }
 
     private func setupBanner() {
@@ -641,10 +744,12 @@ final class EditorDocumentViewController: NSViewController {
         updatePathBar()
         copyPathButton.applyAppearance()
         revealInProjectTreeButton.applyAppearance()
+        imagePreviewView.refreshTheme()
+        binaryFallbackView.refreshTheme()
         if !bannerView.isHidden {
             bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
         }
-        guard hasLoadedInitialContent else { return }
+        guard hasLoadedInitialContent, isEditableTextDocument else { return }
         let isLarge = byteCount > largeFileThresholdBytes
         syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
         updateMatchingBracketHighlight()
