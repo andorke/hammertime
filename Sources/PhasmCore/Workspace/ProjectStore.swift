@@ -332,6 +332,58 @@ public struct SavedTabItem: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct WindowFrame: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var width: Double
+    public var height: Double
+
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+}
+
+public struct WindowSnapshot: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var projectID: UUID
+    public var frame: WindowFrame?
+
+    public init(
+        id: UUID = UUID(),
+        projectID: UUID,
+        frame: WindowFrame? = nil
+    ) {
+        self.id = id
+        self.projectID = projectID
+        self.frame = frame
+    }
+}
+
+public struct MultiWindowState: Codable, Equatable, Sendable {
+    public static let currentVersion = 2
+
+    public var version: Int
+    public var windows: [WindowSnapshot]
+    public var activeWindowID: UUID?
+
+    public init(
+        version: Int = MultiWindowState.currentVersion,
+        windows: [WindowSnapshot] = [],
+        activeWindowID: UUID? = nil
+    ) {
+        self.version = version
+        self.windows = windows
+        if let activeWindowID, windows.contains(where: { $0.id == activeWindowID }) {
+            self.activeWindowID = activeWindowID
+        } else {
+            self.activeWindowID = windows.first?.id
+        }
+    }
+}
+
 public final class PhasmProjectStore: Sendable {
     private struct SessionPointer: Codable, Equatable {
         var lastProjectID: UUID?
@@ -407,18 +459,32 @@ public final class PhasmProjectStore: Sendable {
         if fm.fileExists(atPath: url.path) {
             try fm.removeItem(at: url)
         }
-        if let pointer = readSessionPointer(), pointer.lastProjectID == id {
+        if let data = try? Data(contentsOf: sessionFileURL),
+           let multiWindow = try? Self.makeDecoder().decode(MultiWindowState.self, from: data) {
+            let remaining = multiWindow.windows.filter { $0.projectID != id }
+            if remaining.count != multiWindow.windows.count {
+                let updated = MultiWindowState(
+                    version: multiWindow.version,
+                    windows: remaining,
+                    activeWindowID: multiWindow.activeWindowID
+                )
+                try saveMultiWindow(updated)
+            }
+        } else if let pointer = readSessionPointer(), pointer.lastProjectID == id {
             try setLastProjectID(nil)
         }
     }
 
     public func loadLastProject() -> PhasmProject? {
-        guard let pointer = readSessionPointer(),
-              let lastID = pointer.lastProjectID
-        else {
-            return nil
+        if let multiWindow = loadMultiWindow() {
+            let activeWindow = multiWindow.windows.first { $0.id == multiWindow.activeWindowID }
+                ?? multiWindow.windows.first
+            guard let projectID = activeWindow?.projectID else {
+                return nil
+            }
+            return loadProject(id: projectID)
         }
-        return loadProject(id: lastID)
+        return nil
     }
 
     public func setLastProjectID(_ id: UUID?) throws {
@@ -426,6 +492,29 @@ public final class PhasmProjectStore: Sendable {
         try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         let data = try Self.makeEncoder().encode(SessionPointer(lastProjectID: id))
         try data.write(to: sessionFileURL, options: .atomic)
+    }
+
+    public func saveMultiWindow(_ state: MultiWindowState) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        let data = try Self.makeEncoder().encode(state)
+        try data.write(to: sessionFileURL, options: .atomic)
+    }
+
+    public func loadMultiWindow() -> MultiWindowState? {
+        guard let data = try? Data(contentsOf: sessionFileURL) else {
+            return nil
+        }
+        let decoder = Self.makeDecoder()
+        if let state = try? decoder.decode(MultiWindowState.self, from: data) {
+            return state
+        }
+        if let pointer = try? decoder.decode(SessionPointer.self, from: data),
+           let lastProjectID = pointer.lastProjectID {
+            let window = WindowSnapshot(projectID: lastProjectID, frame: nil)
+            return MultiWindowState(windows: [window], activeWindowID: window.id)
+        }
+        return nil
     }
 
     private func projectFileURL(for id: UUID) -> URL {

@@ -5,13 +5,19 @@ import PhasmCore
 final class CommandPalettePanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     var onSelectAction: ((PluginAction) -> Void)?
     var onSelectTheme: ((PhasmTheme) -> Void)?
+    var onOpenSettings: (() -> Void)?
+    var onNewWindow: (() -> Void)?
 
     private enum PaletteItem {
+        case openSettings
+        case newWindow
         case action(PluginAction)
         case theme(title: String, subtitle: String, theme: PhasmTheme, isActive: Bool)
 
         var title: String {
             switch self {
+            case .openSettings: return "Open Settings"
+            case .newWindow: return "New Window"
             case .action(let action): return action.name
             case .theme(let title, _, _, _): return title
             }
@@ -19,6 +25,10 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
 
         var subtitle: String {
             switch self {
+            case .openSettings:
+                return "Configure theme, editor, hooks, and CLI agents"
+            case .newWindow:
+                return "Open a new independent Phasm window"
             case .action(let action):
                 return ([action.command] + action.args).joined(separator: " ")
             case .theme(_, let subtitle, _, _):
@@ -28,6 +38,10 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
 
         var badge: String? {
             switch self {
+            case .openSettings:
+                return "⌘,"
+            case .newWindow:
+                return "⇧⌘N"
             case .action(let action):
                 return action.inTerminal ? "Terminal" : nil
             case .theme(_, _, _, let isActive):
@@ -37,6 +51,10 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
 
         func matches(query: String) -> Bool {
             switch self {
+            case .openSettings:
+                return "open settings preferences config theme editor font hooks agents".contains(query)
+            case .newWindow:
+                return "new window open independent".contains(query)
             case .action(let action):
                 return action.name.lowercased().contains(query)
                     || action.id.lowercased().contains(query)
@@ -94,7 +112,8 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         themes: [PhasmColorPalette] = PhasmThemePresets.all,
         activeTheme: PhasmTheme = .system
     ) {
-        var items: [PaletteItem] = actions.map { .action($0) }
+        var items: [PaletteItem] = [.openSettings, .newWindow]
+        items.append(contentsOf: actions.map { .action($0) })
 
         let builtInModes: [(title: String, subtitle: String, theme: PhasmTheme)] = [
             ("Theme: System", "Follow macOS appearance", .system),
@@ -320,6 +339,10 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         let item = displayedItems[row]
         closePanel()
         switch item {
+        case .openSettings:
+            onOpenSettings?()
+        case .newWindow:
+            onNewWindow?()
         case .action(let action):
             onSelectAction?(action)
         case .theme(_, _, let theme, _):
