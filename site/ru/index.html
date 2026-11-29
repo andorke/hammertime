@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Phasm — Нативная macOS IDE для CLI AI-агентов</title>
+  <meta name="description" content="Лёгкая нативная macOS 15+ AppKit IDE для работы с CLI AI-агентами: встроенный терминал Ghostty, редактор с Tree-sitter, мультиворкспейсы и хуки агентов.">
+  <link rel="icon" type="image/svg+xml" href="../assets/app-icon.svg">
+  <link rel="apple-touch-icon" href="../assets/app-icon.png">
+  <link rel="canonical" href="https://yushman.github.io/phasm/ru/">
+  <link rel="alternate" hreflang="en" href="https://yushman.github.io/phasm/">
+  <link rel="alternate" hreflang="ru" href="https://yushman.github.io/phasm/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://yushman.github.io/phasm/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Phasm — Нативная macOS IDE для CLI AI-агентов">
+  <meta property="og:description" content="Чистый AppKit и Swift без Electron: встроенный Ghostty, несколько репозиториев в одном окне и нативные хуки для Claude Code, Codex и Antigravity.">
+  <meta property="og:url" content="https://yushman.github.io/phasm/ru/">
+  <meta property="og:image" content="https://yushman.github.io/phasm/assets/screenshot.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("phasm-theme");
+        if (saved === "light" || saved === "dark") {
+          document.documentElement.setAttribute("data-theme", saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="./">
+        <img src="../assets/app-icon.svg" alt="Phasm" width="28" height="28">
+        <span>Phasm</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Навигация">
+        <a href="#features">Возможности</a>
+        <a href="#navigation">Навигация</a>
+        <a href="#agents">Агенты</a>
+        <a href="#install">Установка</a>
+      </nav>
+
+      <div class="header-actions">
+        <div class="lang-switch" aria-label="Язык">
+          <a href="../" hreflang="en">EN</a>
+          <span class="active" aria-current="page">RU</span>
+        </div>
+
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="Переключить тему" title="Переключить тему">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+
+        <a class="icon-btn" href="https://github.com/yushman/phasm" target="_blank" rel="noopener noreferrer" aria-label="Phasm на GitHub" title="GitHub">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.43-2.69 5.41-5.26 5.69.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
+          </svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-badge">
+          <span class="dot" aria-hidden="true"></span>
+          <span>Нативный macOS 15+ · Apple Silicon · AppKit + Ghostty</span>
+        </div>
+
+        <h1>Нативная macOS IDE, созданная вокруг CLI AI-агентов.</h1>
+        <p class="hero-subtitle">
+          Чистый AppKit и Swift без накладных расходов Electron. Держите несколько репозиториев в одном окне, запускайте Claude Code, Codex и Antigravity во встроенном терминале Ghostty и управляйте файлами, диффами и промптами с клавиатуры.
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span>Скачать v0.3.1</span>
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/yushman/phasm" target="_blank" rel="noopener noreferrer">
+            <span>Открыть на GitHub</span>
+          </a>
+        </div>
+
+        <div class="window-frame">
+          <div class="window-chrome">
+            <div class="traffic-lights" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="window-title">Phasm — Воркспейсы · Редактор · Ghostty</div>
+            <div class="window-spacer" aria-hidden="true"></div>
+          </div>
+          <div class="window-body">
+            <img src="../assets/screenshot.png" alt="Главное окно Phasm с сайдбаром воркспейсов, редактором с Tree-sitter, Git-диффом и встроенным терминалом Ghostty" width="2768" height="1536">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Основа</span>
+          <h2>Быстрая по архитектуре, заточена под реальную работу.</h2>
+          <p>Phasm строится на четырёх ключевых принципах: нативная производительность, мгновенная навигация с клавиатуры, мультиворкспейсы и глубокая интеграция с CLI-агентами.</p>
+        </div>
+
+        <div class="pillars-grid">
+          <article class="pillar-card">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+            </div>
+            <h3>Лёгкая и нативная</h3>
+            <p>Чистый macOS 15+ AppKit и Swift — без Electron, Chromium и WebView. Встроенный GPU-терминал Ghostty, редактор STTextView с подсветкой Tree-sitter, мгновенный запуск и автоматическая LRU-очистка старых неизменённых вкладок.</p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+            </div>
+            <h3>Мгновенная навигация</h3>
+            <p>Всё под рукой: Quick Open (<kbd>⌘⇧O</kbd>), Recent &amp; Agent Files (<kbd>⌘E</kbd>), поиск по файлам через ripgrep (<kbd>⌘⇧F</kbd>), Command Palette (<kbd>⌘⇧P</kbd>), гибкие сплиты (<kbd>⌘\</kbd>, <kbd>⌘⇧\</kbd>) и <kbd>⌘J</kbd> для перехода к следующему терминалу, ждущему ввода.</p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="7" rx="1.5"></rect>
+                <rect x="14" y="3" width="7" height="7" rx="1.5"></rect>
+                <rect x="3" y="14" width="7" height="7" rx="1.5"></rect>
+                <rect x="14" y="14" width="7" height="7" rx="1.5"></rect>
+              </svg>
+            </div>
+            <h3>Несколько воркспейсов</h3>
+            <p>Работайте с несколькими репозиториями в одном окне. У каждого проекта своё дерево файлов, состояние Git, терминалы и переопределения в <code class="inline-code">.phasm.toml</code>, а единый сайдбар показывает статусы всех агентов сразу.</p>
+          </article>
+
+          <article class="pillar-card">
+            <div class="pillar-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="4 17 10 11 4 5"></polyline>
+                <line x1="12" y1="19" x2="20" y2="19"></line>
+              </svg>
+            </div>
+            <h3>Интеграция с CLI AI-агентами</h3>
+            <p>Нативные хуки для <strong>Claude Code</strong>, <strong>Codex</strong> и <strong>Antigravity</strong>, плюс встроенные пресеты для <strong>Gemini CLI</strong>, <strong>OpenCode</strong> и своих CLI-агентов. Живые бейджи статусов, отправка контекста <kbd>⌘⇧L</kbd>, инлайн-комментарии в диффах и метки на файлах, изменённых агентом.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container deep-dive">
+        <div class="feature-split" id="workspaces">
+          <div class="feature-copy">
+            <span class="section-eyebrow">Мультиворкспейс</span>
+            <h3>Несколько воркспейсов и живой сайдбар терминалов</h3>
+            <p>Переключайтесь между репозиториями без россыпи окон. Phasm объединяет файлы, Git и терминалы каждого проекта, позволяя параллельно контролировать сразу несколько агентских сессий.</p>
+            <ul class="feature-list">
+              <li><strong>Изолированное состояние проекта</strong> — своё дерево файлов, ветки и диффы Git, терминалы и локальный <code class="inline-code">.phasm.toml</code>.</li>
+              <li><strong>Единый сайдбар</strong> — живые статусы всех терминалов и задач агентов по всем открытым репозиториям.</li>
+              <li><strong>Переход по вниманию</strong> — нажмите <kbd>⌘J</kbd>, чтобы мгновенно перейти к следующему терминалу, ожидающему подтверждения или ответа.</li>
+            </ul>
+          </div>
+          <div class="feature-media">
+            <div class="media-card compact">
+              <img src="../assets/workspaces-terminal-works.png" alt="Сайдбар Phasm с несколькими воркспейсами и живыми статусами терминалов" width="612" height="601" loading="lazy">
+            </div>
+          </div>
+        </div>
+
+        <div class="feature-wide" id="navigation">
+          <div class="feature-wide-grid">
+            <div class="feature-copy">
+              <span class="section-eyebrow">Навигация и раскладка</span>
+              <h3>Единое пространство вкладок и быстрые хоткеи</h3>
+              <p>Редакторы кода, Git-диффы и терминалы Ghostty живут в одной панели вкладок. Делите экран сплитами, перетаскивайте вкладки между панелями, а автоматическая LRU-очистка не даст вкладкам захламить рабочую область.</p>
+            </div>
+
+            <div class="shortcuts-grid" aria-label="Основные горячие клавиши">
+              <div class="shortcut-item"><span>Quick Open</span><kbd>⌘⇧O</kbd></div>
+              <div class="shortcut-item"><span>Недавние и файлы агентов</span><kbd>⌘E</kbd></div>
+              <div class="shortcut-item"><span>Поиск по файлам (rg)</span><kbd>⌘⇧F</kbd></div>
+              <div class="shortcut-item"><span>Command Palette</span><kbd>⌘⇧P</kbd></div>
+              <div class="shortcut-item"><span>Терминал, ждущий ввод</span><kbd>⌘J</kbd></div>
+              <div class="shortcut-item"><span>Отправить в терминал</span><kbd>⌘⇧L</kbd></div>
+              <div class="shortcut-item"><span>Сплиты панелей</span><span><kbd>⌘\</kbd> <kbd>⌘⇧\</kbd></span></div>
+              <div class="shortcut-item"><span>Панели и сайдбары</span><span><kbd>⌘1</kbd> <kbd>⌘2</kbd> <kbd>⌘9</kbd></span></div>
+            </div>
+          </div>
+
+          <div class="media-card wide">
+            <img src="../assets/unified-tabs.png" alt="Единая панель вкладок Phasm с редакторами, диффами и терминалами" width="2111" height="230" loading="lazy">
+          </div>
+        </div>
+
+        <div class="feature-split reverse" id="agents">
+          <div class="feature-copy">
+            <span class="section-eyebrow">CLI-агенты</span>
+            <h3>Хуки агентов и передача контекста</h3>
+            <p>Phasm подключается напрямую к CLI-агентам через хуки, показывая их состояние в реальном времени и подсвечивая изменённые файлы без сторонних облачных прослоек.</p>
+
+            <div class="status-pills" aria-label="Статусы агентов">
+              <span class="pill pill-working">Working</span>
+              <span class="pill pill-input">Needs Input</span>
+              <span class="pill pill-done">Done</span>
+              <span class="pill pill-error">Error</span>
+              <span class="pill pill-idle">Idle</span>
+            </div>
+
+            <ul class="feature-list">
+              <li><strong>Send to Terminal (<kbd>⌘⇧L</kbd>)</strong> — отправка выделения, диффа, файла или записи Git в терминал в формате <code class="inline-code">@path:L10</code> или <code class="inline-code">@path</code>.</li>
+              <li><strong>Бейджи изменённых файлов</strong> — файлы, отредактированные агентом, сразу заметны в дереве проекта и в <kbd>⌘E</kbd>.</li>
+            </ul>
+
+            <div class="agent-chips" aria-label="Поддерживаемые CLI-агенты">
+              <span class="agent-chip native">Claude Code</span>
+              <span class="agent-chip native">Codex</span>
+              <span class="agent-chip native">Antigravity</span>
+              <span class="agent-chip">Gemini CLI</span>
+              <span class="agent-chip">OpenCode</span>
+            </div>
+          </div>
+
+          <div class="feature-media">
+            <div class="media-card compact">
+              <img src="../assets/agent-hooks.png" alt="Живые бейджи статусов агентов в Phasm" width="525" height="238" loading="lazy">
+            </div>
+          </div>
+        </div>
+
+        <div class="feature-wide" id="git-review">
+          <div class="feature-copy" style="max-width: 720px;">
+            <span class="section-eyebrow">Git и ревью</span>
+            <h3>Git и инлайн-ревью кода для агентов</h3>
+            <p>Просматривайте диффы, индексируйте или откатывайте отдельные ханки, управляйте стэшами, ветками и fetch/pull/push прямо из Git-сайдбара. Кликните по любой строке диффа, чтобы оставить инлайн-комментарий и отправить его напрямую в активный терминал агента с точным путём и номером строки.</p>
+          </div>
+
+          <div class="media-card wide">
+            <img src="../assets/git-inline-review.png" alt="Инлайн-комментарий в Git-диффе с отправкой контекста напрямую в терминал агента" width="2070" height="432" loading="lazy">
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="install">
+      <div class="container">
+        <div class="section-header">
+          <span class="section-eyebrow">Быстрый старт</span>
+          <h2>Установка за минуту, настройка в TOML.</h2>
+          <p>Требуется macOS 15.0+ на Apple Silicon (<code class="inline-code">arm64</code>). Опционально <code class="inline-code">rg</code> (ripgrep) для поиска по файлам.</p>
+        </div>
+
+        <div class="install-steps">
+          <div class="step-card">
+            <div class="step-num">1</div>
+            <h3>Скачайте релиз</h3>
+            <p>Загрузите <code class="inline-code">Phasm-0.3.1-arm64.zip</code> со страницы <a href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">2</div>
+            <h3>Перенесите в Applications</h3>
+            <p>Распакуйте архив и перетащите <code class="inline-code">Phasm.app</code> в <code class="inline-code">/Applications</code>.</p>
+          </div>
+          <div class="step-card">
+            <div class="step-num">3</div>
+            <h3>Снимите карантин</h3>
+            <p>Релизы подписаны ad-hoc. Если Gatekeeper заблокирует первый запуск, выполните команду <code class="inline-code">xattr</code> ниже.</p>
+          </div>
+        </div>
+
+        <div class="code-grid">
+          <div class="code-stack">
+            <div class="code-panel">
+              <div class="code-panel-header">
+                <span>Gatekeeper (ad-hoc подпись)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-xattr" data-label="Копировать" data-copied-label="Скопировано">Копировать</button>
+              </div>
+              <pre><code id="cmd-xattr">xattr -cr /Applications/Phasm.app</code></pre>
+            </div>
+
+            <div class="code-panel">
+              <div class="code-panel-header">
+                <span>Сборка из исходников (Swift 6.0+)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-build" data-label="Копировать" data-copied-label="Скопировано">Копировать</button>
+              </div>
+              <pre><code id="cmd-build">swift test
+./Scripts/build-app.sh --release --no-install</code></pre>
+            </div>
+          </div>
+
+          <div class="code-panel">
+            <div class="code-panel-header">
+              <span>~/.config/phasm/config.toml</span>
+              <button class="copy-btn" type="button" data-copy-target="cfg-toml" data-label="Копировать" data-copied-label="Скопировано">Копировать</button>
+            </div>
+            <pre><code id="cfg-toml"><span class="tok-k">theme</span> = <span class="tok-s">"system"</span> <span class="tok-c"># "system", "dark", or "light"</span>
+<span class="tok-k">editor_font_name</span> = <span class="tok-s">"SFMono-Regular"</span>
+<span class="tok-k">editor_font_size</span> = <span class="tok-n">13</span>
+<span class="tok-k">tab_width</span> = <span class="tok-n">4</span>
+
+<span class="tok-sec">[[agents]]</span>
+<span class="tok-k">name</span> = <span class="tok-s">"Claude Code"</span>
+<span class="tok-k">command</span> = <span class="tok-s">"claude"</span>
+
+<span class="tok-sec">[[agents]]</span>
+<span class="tok-k">name</span> = <span class="tok-s">"Codex"</span>
+<span class="tok-k">command</span> = <span class="tok-s">"codex"</span></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>Phasm · Лицензия MIT · macOS 15+ Apple Silicon</div>
+      <div class="footer-links">
+        <a href="https://github.com/yushman/phasm" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">Релизы</a>
+        <a href="../" hreflang="en">English</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../app.js" defer></script>
+</body>
+</html>
