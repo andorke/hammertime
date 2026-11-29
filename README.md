@@ -89,7 +89,7 @@ Customize global settings in `~/.config/phasm/config.toml` or per-project overri
 
 ## Installation
 
-1. Download `Phasm-0.4.0-arm64.zip` from [GitHub Releases](../../releases).
+1. Download `Phasm-0.4.1-arm64.zip` from [GitHub Releases](../../releases).
 2. Unzip and drag `Phasm.app` into `/Applications`.
 3. Release builds are ad-hoc signed. If macOS Gatekeeper blocks the app on first launch, remove the quarantine attribute:
 
