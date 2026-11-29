@@ -2,7 +2,7 @@ import AppKit
 import PhasmCore
 
 @MainActor
-final class CommandPalettePanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class CommandPalettePanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, PhasmThemeRefreshable {
     var onSelectAction: ((PluginAction) -> Void)?
     var onSelectTheme: ((PhasmTheme) -> Void)?
     var onOpenSettings: (() -> Void)?
@@ -144,11 +144,26 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         self.allItems = items
         searchField.placeholderString = "Type a command or theme name..."
         searchField.stringValue = ""
+        refreshTheme()
         applyFilter()
         positionPanel(relativeTo: parentWindow)
 
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(searchField)
+    }
+
+    func refreshTheme() {
+        headerLabel.textColor = PhasmColors.textSecondary
+        searchField.textColor = PhasmColors.textPrimary
+        emptyLabel.textColor = PhasmColors.textSecondary
+        refreshPhasmThemeHierarchy(in: window?.contentView)
+        if !displayedItems.isEmpty {
+            let selected = tableView.selectedRowIndexes
+            tableView.reloadData()
+            if !selected.isEmpty {
+                tableView.selectRowIndexes(selected, byExtendingSelection: false)
+            }
+        }
     }
 
     func closePanel() {
@@ -279,13 +294,7 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
 
     private func positionPanel(relativeTo parentWindow: NSWindow?) {
         guard let panel = window else { return }
-        if let parentFrame = parentWindow?.frame {
-            let x = parentFrame.midX - (panel.frame.width / 2)
-            let y = parentFrame.maxY - panel.frame.height - 90
-            panel.setFrameOrigin(NSPoint(x: x, y: max(40, y)))
-        } else {
-            panel.center()
-        }
+        PhasmFloatingPanelPositioner.position(panel, relativeTo: parentWindow, topOffset: 90)
     }
 
     private func applyFilter() {
@@ -357,7 +366,7 @@ private final class CommandPalettePanel: NSPanel {
 }
 
 @MainActor
-private final class CommandPaletteCellView: NSTableCellView {
+private final class CommandPaletteCellView: NSTableCellView, PhasmThemeRefreshable {
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let badgeLabel = NSTextField(labelWithString: "")
@@ -375,12 +384,16 @@ private final class CommandPaletteCellView: NSTableCellView {
 
     func configure(title: String, subtitle: String, badge: String?) {
         titleLabel.stringValue = title
-        titleLabel.textColor = PhasmColors.textPrimary
         subtitleLabel.stringValue = subtitle
-        subtitleLabel.textColor = PhasmColors.textSecondary
         badgeLabel.stringValue = badge ?? ""
-        badgeLabel.textColor = PhasmColors.accentBlue
         badgeLabel.isHidden = badge == nil
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        titleLabel.textColor = PhasmColors.textPrimary
+        subtitleLabel.textColor = PhasmColors.textSecondary
+        badgeLabel.textColor = PhasmColors.accentBlue
     }
 
     private func setupUI() {
@@ -395,7 +408,7 @@ private final class CommandPaletteCellView: NSTableCellView {
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         badgeLabel.font = .systemFont(ofSize: 10, weight: .semibold)
-        badgeLabel.textColor = .controlAccentColor
+        badgeLabel.textColor = PhasmColors.accentBlue
         badgeLabel.alignment = .right
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)

@@ -351,4 +351,38 @@ struct PhasmConfigWriterTests {
         let afterEnsure = try String(contentsOf: configURL, encoding: .utf8)
         #expect(afterEnsure == sentinel)
     }
+
+    @Test("PhasmConfigWriter throws instead of overwriting when existing config file cannot be read")
+    func throwsInsteadOfOverwritingUnreadableConfigFile() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("config.toml")
+        let invalidUTF8 = Data([0xFF, 0xFE, 0x80, 0x81])
+        try invalidUTF8.write(to: configURL)
+
+        var settingsThrew = false
+        do {
+            try PhasmConfigWriter.updateGlobalSettings(
+                PhasmConfigWriter.EditableSettings(theme: .dark),
+                at: configURL
+            )
+        } catch {
+            settingsThrew = true
+        }
+        #expect(settingsThrew)
+        #expect(try Data(contentsOf: configURL) == invalidUTF8)
+
+        var agentsThrew = false
+        do {
+            try PhasmConfigWriter.updateGlobalAgents(
+                [AgentPreset(name: "Bot", command: "bot")],
+                at: configURL
+            )
+        } catch {
+            agentsThrew = true
+        }
+        #expect(agentsThrew)
+        #expect(try Data(contentsOf: configURL) == invalidUTF8)
+    }
 }

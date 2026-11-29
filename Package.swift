@@ -29,7 +29,8 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "PhasmCore"
+            name: "PhasmCore",
+            exclude: ["AGENTS.md"]
         ),
         .executableTarget(
             name: "PhasmApp",
@@ -39,13 +40,15 @@ let package = Package(
                 .product(name: "STTextView", package: "STTextView"),
                 .product(name: "STTextView-Plugin-Neon", package: "STTextView-Plugin-Neon"),
             ],
+            exclude: ["AGENTS.md"],
             resources: [
                 .copy("Resources"),
             ]
         ),
         .executableTarget(
             name: "PhasmCLI",
-            dependencies: ["PhasmCore"]
+            dependencies: ["PhasmCore"],
+            exclude: ["AGENTS.md"]
         ),
         .testTarget(
             name: "PhasmCoreTests",

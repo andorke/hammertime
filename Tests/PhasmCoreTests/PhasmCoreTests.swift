@@ -715,6 +715,40 @@ struct PhasmCoreTests {
         #expect(boundaryScore > looseScore)
     }
 
+    @Test("ProjectFileIndex skips symlinked directories instead of indexing them as files")
+    func projectFileIndexSkipsSymlinkedDirectories() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-symlink-index-\(UUID().uuidString)")
+        let externalDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-symlink-target-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempRoot.appendingPathComponent("Sources"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempRoot)
+            try? FileManager.default.removeItem(at: externalDir)
+        }
+
+        try Data("let a = 1".utf8).write(to: tempRoot.appendingPathComponent("Sources/Real.swift"))
+        try Data("let ext = 2".utf8).write(to: externalDir.appendingPathComponent("External.swift"))
+
+        let dirSymlink = tempRoot.appendingPathComponent("LinkedDir")
+        try FileManager.default.createSymbolicLink(at: dirSymlink, withDestinationURL: externalDir)
+
+        let fileSymlink = tempRoot.appendingPathComponent("Sources/LinkedFile.swift")
+        try FileManager.default.createSymbolicLink(
+            at: fileSymlink,
+            withDestinationURL: externalDir.appendingPathComponent("External.swift")
+        )
+
+        let entries = ProjectFileIndex.collectFiles(in: tempRoot)
+        let paths = entries.map(\.relativePath)
+
+        #expect(paths.contains("Sources/Real.swift"))
+        #expect(paths.contains("Sources/LinkedFile.swift"))
+        #expect(!paths.contains("LinkedDir"))
+        #expect(!paths.contains(externalDir.lastPathComponent))
+    }
+
     @Test("WorkspaceState tracks deduplicated recent files and combines recentAndAgentFiles")
     func workspaceStateRecentAndAgentFiles() {
         var workspace = WorkspaceState(rootURL: URL(fileURLWithPath: "/tmp/project"))
@@ -1355,6 +1389,24 @@ struct PhasmCoreTests {
         #expect(workspace.preferredTerminalTabID() == nil)
     }
 
+    @Test("InlineReviewFormatter.lineRange handles NSRange(location: NSNotFound, length: 1) without integer overflow")
+    func inlineReviewFormatterHandlesNSNotFoundRange() {
+        let sample = "first\nsecond\nthird"
+        let notFoundRange = InlineReviewFormatter.lineRange(
+            for: NSRange(location: NSNotFound, length: 1),
+            in: sample
+        )
+        #expect(notFoundRange.lowerBound >= 1)
+        #expect(notFoundRange.upperBound <= 3)
+        #expect(notFoundRange == 1...1)
+
+        let hugeLengthRange = InlineReviewFormatter.lineRange(
+            for: NSRange(location: 6, length: Int.max),
+            in: sample
+        )
+        #expect(hugeLengthRange == 2...3)
+    }
+
     @Test("PhasmConfig parses [[formatters]], normalizes extensions, and applies project overrides")
     func phasmConfigFormattersParsingAndOverrides() throws {
         let defaultConfig = PhasmConfig()
@@ -1805,6 +1857,54 @@ struct PhasmCoreTests {
             syntax: CommentSyntax(prefix: "<!--", suffix: "-->")
         )
         #expect(htmlUncommented.applying(to: htmlCommented.applying(to: html)) == html)
+    }
+
+    @Test("EditorEditing preserves caret position on block uncomment and comments CRLF lines cleanly")
+    func editorEditingBlockUncommentCaretAndCRLF() {
+        // Block comment round-trip preserves exact caret position inside the commented content
+        let html = "  <div>hi</div>"
+        let initialCaret = NSRange(location: 9, length: 0) // right before "hi"
+        let htmlSyntax = CommentSyntax(prefix: "<!--", suffix: "-->")
+
+        let commented = EditorEditing.toggleLineComment(in: html, selection: initialCaret, syntax: htmlSyntax)
+        let commentedText = commented.applying(to: html)
+        #expect(commentedText == "  <!-- <div>hi</div> -->")
+        #expect(commented.selectedRange == NSRange(location: 14, length: 0))
+
+        let uncommented = EditorEditing.toggleLineComment(
+            in: commentedText,
+            selection: commented.selectedRange,
+            syntax: htmlSyntax
+        )
+        #expect(uncommented.applying(to: commentedText) == html)
+        #expect(uncommented.selectedRange == initialCaret)
+
+        // CRLF lines with block comment syntax keep \r\n endings intact and round-trip cleanly
+        let crlfHTML = "  <div>hi</div>\r\n\r\n  <p>ok</p>\r\n"
+        let crlfCommented = EditorEditing.toggleLineComment(
+            in: crlfHTML,
+            selection: NSRange(location: 0, length: (crlfHTML as NSString).length),
+            syntax: htmlSyntax
+        )
+        let crlfCommentedText = crlfCommented.applying(to: crlfHTML)
+        #expect(crlfCommentedText == "  <!-- <div>hi</div> -->\r\n\r\n  <!-- <p>ok</p> -->\r\n")
+
+        let crlfUncommented = EditorEditing.toggleLineComment(
+            in: crlfCommentedText,
+            selection: crlfCommented.selectedRange,
+            syntax: htmlSyntax
+        )
+        #expect(crlfUncommented.applying(to: crlfCommentedText) == crlfHTML)
+
+        // CRLF lines with line comment syntax skip blank \r lines
+        let crlfSwift = "    let a = 1\r\n\r\n        let b = 2\r\n"
+        let crlfSwiftCommented = EditorEditing.toggleLineComment(
+            in: crlfSwift,
+            selection: NSRange(location: 0, length: (crlfSwift as NSString).length),
+            syntax: CommentSyntax(prefix: "//")
+        )
+        let crlfSwiftCommentedText = crlfSwiftCommented.applying(to: crlfSwift)
+        #expect(crlfSwiftCommentedText == "    // let a = 1\r\n\r\n    //     let b = 2\r\n")
     }
 
     @Test("EditorEditing moves single and multi-line selections up and down respecting boundaries")

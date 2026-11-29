@@ -51,10 +51,11 @@ public enum InlineReviewFormatter {
     public static func lineRange(for utf16Range: NSRange, in text: String) -> ClosedRange<Int> {
         let utf16 = text.utf16
         let totalCount = utf16.count
-        guard totalCount > 0 else { return 1...1 }
+        guard totalCount > 0, utf16Range.location != NSNotFound else { return 1...1 }
 
         let startOffset = min(max(0, utf16Range.location), totalCount)
-        let rawEndOffset = min(max(startOffset, utf16Range.location + max(0, utf16Range.length)), totalCount)
+        let safeLength = min(max(0, utf16Range.length), totalCount - startOffset)
+        let rawEndOffset = startOffset + safeLength
 
         let newlineUnit: UInt16 = 0x000A // '\n'
         var startLine = 1

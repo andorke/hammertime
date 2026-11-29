@@ -43,7 +43,7 @@ public enum PhasmConfigWriter: Sendable {
         _ settings: EditableSettings,
         at url: URL = PhasmConfigLoader.defaultGlobalConfigURL
     ) throws {
-        let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let existing = try readExistingConfig(at: url)
         let updated = updatingSettings(settings, in: existing)
         try writeAtomically(updated, to: url)
     }
@@ -52,9 +52,19 @@ public enum PhasmConfigWriter: Sendable {
         _ agents: [AgentPreset],
         at url: URL = PhasmConfigLoader.defaultGlobalConfigURL
     ) throws {
-        let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let existing = try readExistingConfig(at: url)
         let updated = updatingAgents(agents, in: existing)
         try writeAtomically(updated, to: url)
+    }
+
+    private static func readExistingConfig(at url: URL) throws -> String {
+        do {
+            return try String(contentsOf: url, encoding: .utf8)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return ""
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return ""
+        }
     }
 
     @discardableResult

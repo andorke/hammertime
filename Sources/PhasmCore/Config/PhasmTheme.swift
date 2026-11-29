@@ -683,10 +683,26 @@ public enum GhosttyThemeParser {
         return trimmed
     }
 
+    private static func isStrictlyInside(_ candidate: URL, directory: URL) -> Bool {
+        let dirPath = directory.path
+        let prefix = dirPath.hasSuffix("/") ? dirPath : dirPath + "/"
+        return candidate.path.hasPrefix(prefix)
+    }
+
     private static func loadThemeFile(named name: String, in directories: [URL]) -> String? {
+        guard !name.isEmpty, !name.hasPrefix("/") else { return nil }
         for dir in directories {
-            let candidate = dir.standardizedFileURL.appendingPathComponent(name)
-            if let contents = try? String(contentsOf: candidate, encoding: .utf8) {
+            let standardizedDir = dir.standardizedFileURL
+            let candidate = standardizedDir.appendingPathComponent(name).standardizedFileURL
+            guard isStrictlyInside(candidate, directory: standardizedDir) else {
+                continue
+            }
+            let resolvedDir = standardizedDir.resolvingSymlinksInPath()
+            let resolvedCandidate = candidate.resolvingSymlinksInPath()
+            guard isStrictlyInside(resolvedCandidate, directory: resolvedDir) else {
+                continue
+            }
+            if let contents = try? String(contentsOf: resolvedCandidate, encoding: .utf8) {
                 return contents
             }
         }

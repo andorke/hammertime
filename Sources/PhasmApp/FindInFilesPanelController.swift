@@ -2,7 +2,7 @@ import AppKit
 import PhasmCore
 
 @MainActor
-final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, PhasmThemeRefreshable {
     var onSelectMatch: ((ProjectSearchMatch) -> Void)?
 
     private let titleLabel = NSTextField(labelWithString: "Find in Files (Cmd+Shift+F)")
@@ -67,6 +67,7 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
             tableView.reloadData()
         }
 
+        refreshTheme()
         positionPanel(relativeTo: parentWindow)
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(searchField)
@@ -76,6 +77,21 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
         }
 
         scheduleSearch(debounce: false)
+    }
+
+    func refreshTheme() {
+        titleLabel.textColor = PhasmColors.textSecondary
+        countLabel.textColor = PhasmColors.textSecondary
+        searchField.textColor = PhasmColors.textPrimary
+        emptyLabel.textColor = PhasmColors.textSecondary
+        refreshPhasmThemeHierarchy(in: window?.contentView)
+        if !results.isEmpty {
+            let selected = tableView.selectedRowIndexes
+            tableView.reloadData()
+            if !selected.isEmpty {
+                tableView.selectRowIndexes(selected, byExtendingSelection: false)
+            }
+        }
     }
 
     func closePanel() {
@@ -217,13 +233,7 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
 
     private func positionPanel(relativeTo parentWindow: NSWindow?) {
         guard let panel = window else { return }
-        if let parentFrame = parentWindow?.frame {
-            let x = parentFrame.midX - (panel.frame.width / 2)
-            let y = parentFrame.maxY - panel.frame.height - 90
-            panel.setFrameOrigin(NSPoint(x: x, y: max(40, y)))
-        } else {
-            panel.center()
-        }
+        PhasmFloatingPanelPositioner.position(panel, relativeTo: parentWindow, topOffset: 90)
     }
 
     private func scheduleSearch(debounce: Bool) {
@@ -316,7 +326,7 @@ private final class FindInFilesPanel: NSPanel {
 }
 
 @MainActor
-private final class FindInFilesResultCellView: NSView {
+private final class FindInFilesResultCellView: NSView, PhasmThemeRefreshable {
     private let locationLabel = NSTextField(labelWithString: "")
     private let snippetLabel = NSTextField(labelWithString: "")
 
@@ -358,5 +368,11 @@ private final class FindInFilesResultCellView: NSView {
     func configure(match: ProjectSearchMatch) {
         locationLabel.stringValue = "\(match.relativePath):\(match.line)"
         snippetLabel.stringValue = match.lineText.trimmingCharacters(in: .whitespacesAndNewlines)
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        locationLabel.textColor = PhasmColors.textPrimary
+        snippetLabel.textColor = PhasmColors.textSecondary
     }
 }

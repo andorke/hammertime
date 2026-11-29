@@ -184,13 +184,54 @@ public enum CLIFormatterService {
         return env
     }
 
-    private static func defaultLoginShellPath(environment: [String: String]) -> String? {
+    private final class LoginShellPathCache: @unchecked Sendable {
+        struct Key: Hashable {
+            let shellPath: String
+            let home: String?
+            let path: String?
+        }
+
+        private let lock = NSLock()
+        private var storage: [Key: String?] = [:]
+
+        func value(for key: Key) -> (found: Bool, value: String?) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let entry = storage[key] {
+                return (true, entry)
+            }
+            return (false, nil)
+        }
+
+        func setValue(_ value: String?, for key: Key) {
+            lock.lock()
+            storage[key] = value
+            lock.unlock()
+        }
+    }
+
+    private static let loginShellPathCache = LoginShellPathCache()
+
+    static func defaultLoginShellPath(
+        environment: [String: String],
+        timeout: TimeInterval = 2.0
+    ) -> String? {
         let configuredShell = environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 }
         let shellPath: String
         if let configuredShell, FileManager.default.isExecutableFile(atPath: configuredShell) {
             shellPath = configuredShell
         } else {
             shellPath = "/bin/zsh"
+        }
+
+        let cacheKey = LoginShellPathCache.Key(
+            shellPath: shellPath,
+            home: environment["HOME"],
+            path: environment["PATH"]
+        )
+        let cached = loginShellPathCache.value(for: cacheKey)
+        if cached.found {
+            return cached.value
         }
 
         let process = Process()
@@ -217,29 +258,39 @@ public enum CLIFormatterService {
         do {
             try process.run()
         } catch {
+            loginShellPathCache.setValue(nil, for: cacheKey)
             return nil
         }
 
+        let readHandle = stdoutPipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
-            dataBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            dataBox.data = (try? readHandle.readToEnd()) ?? Data()
             readDone.signal()
         }
 
-        if terminated.wait(timeout: .now() + 2.0) == .timedOut {
+        if terminated.wait(timeout: .now() + timeout) == .timedOut {
             if process.isRunning {
                 process.terminate()
             }
+            try? readHandle.close()
             return nil
         }
 
-        _ = readDone.wait(timeout: .now() + 0.5)
+        if readDone.wait(timeout: .now() + 0.5) == .timedOut {
+            try? readHandle.close()
+            return nil
+        }
+
         guard process.terminationStatus == 0 else {
+            loginShellPathCache.setValue(nil, for: cacheKey)
             return nil
         }
 
         let output = String(data: dataBox.data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (output?.isEmpty == false) ? output : nil
+        let resolved = (output?.isEmpty == false) ? output : nil
+        loginShellPathCache.setValue(resolved, for: cacheKey)
+        return resolved
     }
 
     private final class ProcessState: @unchecked Sendable {
@@ -320,8 +371,7 @@ public enum CLIFormatterService {
                 state.setTimeoutWorkItem(timeoutWorkItem)
 
                 process.terminationHandler = { finished in
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        ioGroup.wait()
+                    ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
                         guard state.claimCompletion() else { return }
 
                         let exitCode = finished.terminationStatus
@@ -342,9 +392,14 @@ public enum CLIFormatterService {
                     }
                 }
 
+                ioGroup.enter()
+                ioGroup.enter()
+
                 do {
                     try process.run()
                 } catch {
+                    ioGroup.leave()
+                    ioGroup.leave()
                     if state.claimCompletion() {
                         continuation.resume(throwing: CLIFormatterError.launchFailed(error.localizedDescription))
                     }
@@ -358,13 +413,11 @@ public enum CLIFormatterService {
                     )
                 }
 
-                ioGroup.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     dataBox.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                     ioGroup.leave()
                 }
 
-                ioGroup.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
                     dataBox.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
                     ioGroup.leave()

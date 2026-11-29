@@ -10,3 +10,6 @@ Command-line entrypoint (`phasm`) for emitting agent lifecycle events, running h
 ## Codex Hooks
 - `phasm hook codex [--session <uuid>] [--socket <path>]` resolves `--socket` or `PHASM_SOCKET` (without default socket symlink fallback), exits `0` silently when no socket is set, otherwise reads stdin once, maps the payload via `CodexHookMapper.mapHookPayload(_:sessionID:)`, sends any resulting `ControlAgentEvent` with a `1.0` s timeout ignoring send errors, prints nothing to stdout, and exits `0` (Codex treats exit `0` with empty stdout as allow/continue).
 - `phasm install-hooks codex [--uninstall]` resolves the hooks file via `CodexHooksInstaller.hooksURL(environment:)` (`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`) and calls `CodexHooksInstaller.install(hooksURL:phasmExecutablePath:)` (using the resolved executable path) or `CodexHooksInstaller.uninstall(hooksURL:)`, printing a confirmation message and exiting `0` on success or writing errors to stderr and exiting `1` on failure.
+
+## Socket Resolution
+- `PhasmCLI` resolves sockets for all socket-communicating subcommands (`event`, `hook`, `open`, `diff`, `notify`) through `PhasmCLIParser.resolveSocketPath(for:environment:)`, ensuring `event` and `hook <claude|agy|codex>` never fall back to the default control socket symlink while `open`, `diff`, and `notify` do.

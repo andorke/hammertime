@@ -341,12 +341,13 @@ public struct WorkspaceState: Sendable {
         column: Int? = nil
     ) -> EditorTabItem {
         let normalized = url.standardizedFileURL
+        let targetPath = normalized.resolvingSymlinksInPath().path
         layout.ensureCenterVisible()
         recordRecentFile(normalized)
 
         if let index = editorTabs.firstIndex(where: {
             if case .file = $0.kind {
-                return $0.fileURL == normalized
+                return $0.fileURL.standardizedFileURL.resolvingSymlinksInPath().path == targetPath
             }
             return false
         }) {
@@ -404,10 +405,12 @@ public struct WorkspaceState: Sendable {
         staged: Bool
     ) -> EditorTabItem {
         let normalized = url.standardizedFileURL
+        let targetPath = normalized.resolvingSymlinksInPath().path
         layout.ensureCenterVisible()
 
         if let index = editorTabs.firstIndex(where: {
-            $0.fileURL == normalized && $0.kind == .diff(staged: staged)
+            $0.fileURL.standardizedFileURL.resolvingSymlinksInPath().path == targetPath
+                && $0.kind == .diff(staged: staged)
         }) {
             activeEditorTabID = editorTabs[index].id
             return editorTabs[index]
@@ -460,10 +463,10 @@ public struct WorkspaceState: Sendable {
             return .suppressed
         }
 
-        let normalized = url.standardizedFileURL
+        let targetPath = url.standardizedFileURL.resolvingSymlinksInPath().path
         var firstAction: ExternalReloadAction = .noOpenTab
 
-        for index in editorTabs.indices where editorTabs[index].fileURL == normalized {
+        for index in editorTabs.indices where editorTabs[index].fileURL.standardizedFileURL.resolvingSymlinksInPath().path == targetPath {
             if case .diff = editorTabs[index].kind {
                 continue
             }

@@ -67,6 +67,7 @@ final class ProjectTreeViewController: NSViewController {
     private let workspacePillView = PhasmWorkspaceStatusPillView()
 
     private var currentRootURL: URL?
+    private var cachedResolvedRootPath: String?
     private var rootNodes: [ProjectOutlineNode] = []
     private var isReloadingTree = false
     private var ignoredNames: Set<String> = FileTreeScanner.defaultIgnoredNames
@@ -231,6 +232,9 @@ final class ProjectTreeViewController: NSViewController {
         let rootChanged = currentRootURL != normalizedRoot
         let ignoredChanged = self.ignoredNames != ignoredNames
         currentRootURL = normalizedRoot
+        if rootChanged {
+            cachedResolvedRootPath = normalizedRoot?.resolvingSymlinksInPath().path
+        }
         self.ignoredNames = ignoredNames
 
         pathLabel.stringValue = normalizedRoot?.path ?? ""
@@ -241,15 +245,19 @@ final class ProjectTreeViewController: NSViewController {
         collapseAllButton.isEnabled = hasRoot
         refreshButton.isEnabled = hasRoot
 
-        agentTouchedPaths = Set(agentTouchedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
-        statusByRelativePath = Dictionary(
+        let newAgentTouchedPaths = Set(agentTouchedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
+        let newStatusByRelativePath = Dictionary(
             (gitStatus?.entries ?? []).map { ($0.path, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        let metadataChanged = agentTouchedPaths != newAgentTouchedPaths
+            || statusByRelativePath != newStatusByRelativePath
+        agentTouchedPaths = newAgentTouchedPaths
+        statusByRelativePath = newStatusByRelativePath
 
         if rootChanged || ignoredChanged || forceTreeReload {
             reloadProjectTree(preserveExpansion: !rootChanged)
-        } else {
+        } else if metadataChanged {
             outlineView.reloadData()
         }
 
@@ -268,13 +276,13 @@ final class ProjectTreeViewController: NSViewController {
 
     func revealFile(at url: URL) {
         loadViewIfNeeded()
-        guard let currentRootURL else { return }
+        guard currentRootURL != nil else { return }
         if rootNodes.isEmpty {
             reloadProjectTree(preserveExpansion: false)
         }
 
         let targetResolved = url.standardizedFileURL.resolvingSymlinksInPath().path
-        let rootResolved = currentRootURL.standardizedFileURL.resolvingSymlinksInPath().path
+        guard let rootResolved = resolvedRootPath() else { return }
         let prefix = rootResolved.hasSuffix("/") ? rootResolved : rootResolved + "/"
         guard targetResolved.hasPrefix(prefix) else { return }
 
@@ -319,13 +327,23 @@ final class ProjectTreeViewController: NSViewController {
     }
 
     private func createNewFile(in targetDir: URL) {
-        guard let relativePath = promptForName(
+        guard let rawPath = promptForName(
             title: "New File",
             subtitle: "In \(displayDirectoryName(for: targetDir))",
             placeholder: "filename.swift"
         ) else { return }
 
+        guard let relativePath = validatedRelativeSubpath(rawPath) else {
+            showErrorAlert(invalidPathError("File path cannot be absolute or contain '..'."))
+            return
+        }
+
         let fileURL = targetDir.appendingPathComponent(relativePath).standardizedFileURL
+        guard isStrictlyContainedInRoot(fileURL) else {
+            showErrorAlert(invalidPathError("File path must stay inside the workspace root."))
+            return
+        }
+
         let parentDir = fileURL.deletingLastPathComponent()
         do {
             onWillMutatePaths?([fileURL])
@@ -341,13 +359,23 @@ final class ProjectTreeViewController: NSViewController {
     }
 
     private func createNewFolder(in targetDir: URL) {
-        guard let relativePath = promptForName(
+        guard let rawPath = promptForName(
             title: "New Directory",
             subtitle: "In \(displayDirectoryName(for: targetDir))",
             placeholder: "folder-name"
         ) else { return }
 
+        guard let relativePath = validatedRelativeSubpath(rawPath) else {
+            showErrorAlert(invalidPathError("Directory path cannot be absolute or contain '..'."))
+            return
+        }
+
         let folderURL = targetDir.appendingPathComponent(relativePath).standardizedFileURL
+        guard isStrictlyContainedInRoot(folderURL) else {
+            showErrorAlert(invalidPathError("Directory path must stay inside the workspace root."))
+            return
+        }
+
         do {
             try FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
             reloadProjectTree(
@@ -391,8 +419,62 @@ final class ProjectTreeViewController: NSViewController {
             initialValue: initialValue,
             relativeTo: view.window
         ) else { return nil }
-        let trimmed = rawName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func validatedRelativeSubpath(_ input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/") else { return nil }
+        let cleaned = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleaned.isEmpty else { return nil }
+        let components = cleaned.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else {
+            return nil
+        }
+        return cleaned
+    }
+
+    private func resolvedRootPath() -> String? {
+        if let cachedResolvedRootPath {
+            return cachedResolvedRootPath
+        }
+        guard let currentRootURL else { return nil }
+        let resolved = currentRootURL.resolvingSymlinksInPath().path
+        cachedResolvedRootPath = resolved
+        return resolved
+    }
+
+    private func resolvedPathForContainment(_ url: URL) -> String {
+        let standardized = url.standardizedFileURL
+        let fileManager = FileManager.default
+        var existing = standardized
+        var trailing: [String] = []
+        while !fileManager.fileExists(atPath: existing.path) {
+            let parent = existing.deletingLastPathComponent().standardizedFileURL
+            if parent == existing { break }
+            trailing.append(existing.lastPathComponent)
+            existing = parent
+        }
+        var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+
+    private func isStrictlyContainedInRoot(_ url: URL) -> Bool {
+        guard let rootPath = resolvedRootPath() else { return false }
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        return resolvedPathForContainment(url).hasPrefix(prefix)
+    }
+
+    private func invalidPathError(_ message: String) -> NSError {
+        NSError(
+            domain: NSCocoaErrorDomain,
+            code: NSFileWriteInvalidFileNameError,
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
     }
 
     private func displayDirectoryName(for directory: URL) -> String {
@@ -578,52 +660,83 @@ final class ProjectTreeViewController: NSViewController {
         let fileManager = FileManager.default
         let destResolvedPath = destinationDir.resolvingSymlinksInPath().path
         var movedPairs: [(URL, URL)] = []
+        var movedSources: Set<URL> = []
+        var didMutate = false
+        var firstError: Error?
 
-        do {
-            for sourceURL in sourceURLs {
-                let sourceResolvedPath = sourceURL.resolvingSymlinksInPath().path
-                if sourceResolvedPath == destResolvedPath || destResolvedPath.hasPrefix(sourceResolvedPath + "/") {
-                    continue
-                }
-                if isMove && sourceURL.deletingLastPathComponent().standardizedFileURL == destinationDir.standardizedFileURL {
-                    continue
-                }
+        for sourceURL in sourceURLs {
+            let sourceResolvedPath = sourceURL.resolvingSymlinksInPath().path
+            if sourceResolvedPath == destResolvedPath || destResolvedPath.hasPrefix(sourceResolvedPath + "/") {
+                continue
+            }
+            if isMove && sourceURL.deletingLastPathComponent().standardizedFileURL == destinationDir.standardizedFileURL {
+                continue
+            }
 
-                let targetURL = FileTreeOperations.uniqueDestinationURL(for: sourceURL, in: destinationDir)
+            let targetURL = FileTreeOperations.uniqueDestinationURL(for: sourceURL, in: destinationDir)
+            do {
                 if isMove {
                     onWillMutatePaths?([sourceURL, targetURL])
                     try fileManager.moveItem(at: sourceURL, to: targetURL)
                     movedPairs.append((sourceURL, targetURL))
+                    movedSources.insert(sourceURL.standardizedFileURL)
                 } else {
                     onWillMutatePaths?([targetURL])
                     try fileManager.copyItem(at: sourceURL, to: targetURL)
                 }
+                didMutate = true
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
             }
-            if isMove {
+        }
+
+        if isMove {
+            if firstError == nil {
                 cutURLs.removeAll()
+            } else if !movedSources.isEmpty {
+                cutURLs.removeAll { movedSources.contains($0.standardizedFileURL) }
             }
+        }
+
+        if didMutate {
             reloadProjectTree(preserveExpansion: true, additionalExpandedURLs: ancestorDirectories(of: destinationDir))
             for (oldURL, newURL) in movedPairs {
                 onDidRenameItem?(oldURL, newURL)
             }
-        } catch {
-            showErrorAlert(error)
+        }
+
+        if let firstError {
+            showErrorAlert(firstError)
         }
     }
 
     private func duplicateItems(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let fileManager = FileManager.default
-        do {
-            for sourceURL in urls {
-                let parentDir = sourceURL.deletingLastPathComponent().standardizedFileURL
-                let destinationURL = FileTreeOperations.uniqueDestinationURL(for: sourceURL, in: parentDir)
+        var didMutate = false
+        var firstError: Error?
+
+        for sourceURL in urls {
+            let parentDir = sourceURL.deletingLastPathComponent().standardizedFileURL
+            let destinationURL = FileTreeOperations.uniqueDestinationURL(for: sourceURL, in: parentDir)
+            do {
                 onWillMutatePaths?([destinationURL])
                 try fileManager.copyItem(at: sourceURL, to: destinationURL)
+                didMutate = true
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
             }
+        }
+
+        if didMutate {
             refreshTree()
-        } catch {
-            showErrorAlert(error)
+        }
+        if let firstError {
+            showErrorAlert(firstError)
         }
     }
 
@@ -641,7 +754,16 @@ final class ProjectTreeViewController: NSViewController {
         let newName = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, newName != oldURL.lastPathComponent else { return }
 
+        guard !newName.contains("/"), newName != ".", newName != ".." else {
+            showErrorAlert(invalidPathError("Name cannot contain '/' or be '.' or '..'."))
+            return
+        }
+
         let newURL = parentDir.appendingPathComponent(newName).standardizedFileURL
+        guard isStrictlyContainedInRoot(newURL) else {
+            showErrorAlert(invalidPathError("Renamed item must stay inside the workspace root."))
+            return
+        }
         let fileManager = FileManager.default
         if oldURL.path.lowercased() != newURL.path.lowercased(),
            fileManager.fileExists(atPath: newURL.path) {
@@ -868,9 +990,11 @@ final class ProjectTreeViewController: NSViewController {
     }
 
     private func relativePath(for url: URL) -> String? {
-        guard let currentRootURL else { return nil }
-        let rootPath = currentRootURL.resolvingSymlinksInPath().path
-        let itemPath = url.resolvingSymlinksInPath().path
+        relativePath(forResolvedPath: url.resolvingSymlinksInPath().path)
+    }
+
+    private func relativePath(forResolvedPath itemPath: String) -> String? {
+        guard let rootPath = resolvedRootPath() else { return nil }
         let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
         guard itemPath.hasPrefix(prefix) else { return nil }
         return String(itemPath.dropFirst(prefix.count))
@@ -878,7 +1002,7 @@ final class ProjectTreeViewController: NSViewController {
 
     private func gitBadge(for node: ProjectOutlineNode) -> (text: String, color: NSColor)? {
         guard !node.node.isDirectory,
-              let relPath = relativePath(for: node.node.url),
+              let relPath = relativePath(forResolvedPath: node.resolvedPath),
               let entry = statusByRelativePath[relPath]
         else {
             return nil
@@ -930,8 +1054,7 @@ extension ProjectTreeViewController: NSOutlineViewDataSource, NSOutlineViewDeleg
         let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? ProjectTreeCellView)
             ?? ProjectTreeCellView(identifier: identifier)
 
-        let resolvedPath = node.node.url.resolvingSymlinksInPath().path
-        let isAgentTouched = !node.node.isDirectory && agentTouchedPaths.contains(resolvedPath)
+        let isAgentTouched = !node.node.isDirectory && agentTouchedPaths.contains(node.resolvedPath)
         let badge = gitBadge(for: node)
         cell.configure(
             url: node.node.url,
@@ -1255,7 +1378,7 @@ private final class ProjectOutlineView: NSOutlineView, NSMenuItemValidation {
 }
 
 @MainActor
-private final class ProjectTreeBackgroundView: NSView {
+private final class ProjectTreeBackgroundView: NSView, PhasmThemeRefreshable {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -1272,6 +1395,10 @@ private final class ProjectTreeBackgroundView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
     }
@@ -1281,6 +1408,16 @@ private final class ProjectTreeBackgroundView: NSView {
 private final class ProjectOutlineNode {
     var node: FileTreeNode
     var children: [ProjectOutlineNode]?
+    private var cachedResolvedPath: String?
+
+    var resolvedPath: String {
+        if let cachedResolvedPath {
+            return cachedResolvedPath
+        }
+        let path = node.url.standardizedFileURL.resolvingSymlinksInPath().path
+        cachedResolvedPath = path
+        return path
+    }
 
     init(node: FileTreeNode) {
         self.node = node

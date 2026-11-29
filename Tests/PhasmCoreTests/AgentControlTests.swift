@@ -187,6 +187,35 @@ struct AgentControlTests {
         }
     }
 
+    @Test("ControlAgentEvent and ControlRequest.event preserve timestamp across JSON encode/decode")
+    func controlEventTimestampRoundTrip() throws {
+        let fixedTimestamp = Date(timeIntervalSince1970: 1_700_000_123.5)
+        let event = ControlAgentEvent(
+            sessionID: UUID(),
+            event: .taskStart,
+            title: "Timestamp test",
+            timestamp: fixedTimestamp
+        )
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let eventData = try encoder.encode(event)
+        let decodedEvent = try decoder.decode(ControlAgentEvent.self, from: eventData)
+        #expect(decodedEvent == event)
+        #expect(decodedEvent.timestamp == fixedTimestamp)
+
+        let request = ControlRequest.event(event)
+        let requestData = try encoder.encode(request)
+        let decodedRequest = try decoder.decode(ControlRequest.self, from: requestData)
+        #expect(decodedRequest == request)
+        if case .event(let decodedReqEvent) = decodedRequest {
+            #expect(decodedReqEvent.timestamp == fixedTimestamp)
+        } else {
+            Issue.record("Expected .event request")
+        }
+    }
+
     @Test("ControlSocketServer and ControlSocketClient round-trip over Unix socket")
     func controlSocketRoundTrip() throws {
         let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
@@ -282,6 +311,111 @@ struct AgentControlTests {
         }
 
         #expect(String(data: responseData, encoding: .utf8) == #"{"ok":true}"#)
+    }
+
+    @Test("ControlSocketServer creates socket directory with 0o700 permissions and accepts same-UID peer")
+    func controlSocketDirectoryPermissionsAndPeerUID() throws {
+        let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("phasm-sock-perm-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let sockURL = dir.appendingPathComponent("c.sock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let server = ControlSocketServer(socketURL: sockURL, symlinkURL: nil) { _ in .success }
+        try server.start()
+        defer { server.stop() }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value
+        #expect(perms == 0o700)
+
+        var fds: [Int32] = [-1, -1]
+        #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        defer {
+            Darwin.close(fds[0])
+            Darwin.close(fds[1])
+        }
+
+        let myUID = geteuid()
+        #expect(ControlSocketServer.isAuthorizedPeer(fds[0], expectedUID: myUID))
+        #expect(!ControlSocketServer.isAuthorizedPeer(fds[0], expectedUID: myUID &+ 1))
+        #expect(!ControlSocketServer.isAuthorizedPeer(-1, expectedUID: myUID))
+    }
+
+    @Test("ControlSocketServer bounds concurrent client connections without blocking Swift cooperative pool on response writes")
+    func controlSocketConcurrencyAndWriteQueue() throws {
+        let activeCounts = LockedBox<(current: Int, peak: Int)>((0, 0))
+        let wroteOnIOQueue = LockedBox<[Bool]>([])
+
+        let server = ControlSocketServer(
+            socketURL: URL(fileURLWithPath: "/tmp/unused.sock"),
+            symlinkURL: nil,
+            maxConcurrentConnections: 2
+        ) { _ in
+            activeCounts.withLock {
+                $0.current += 1
+                $0.peak = max($0.peak, $0.current)
+            }
+            try? await Task.sleep(for: .milliseconds(60))
+            activeCounts.withLock { $0.current -= 1 }
+            return .success
+        }
+        server.onBeforeWriteResponse = {
+            wroteOnIOQueue.withLock { $0.append(ControlSocketServer.isOnIOQueue) }
+        }
+
+        let req = ControlRequest.open(path: "/tmp/test.swift", line: 1, column: 1, sessionID: UUID())
+        var payload = try JSONEncoder().encode(req)
+        payload.append(UInt8(ascii: "\n"))
+
+        let clientCount = 6
+        var clientFDs: [Int32] = []
+        var serverFDs: [Int32] = []
+        defer {
+            for fd in clientFDs where fd >= 0 { Darwin.close(fd) }
+        }
+
+        for _ in 0..<clientCount {
+            var fds: [Int32] = [-1, -1]
+            #expect(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            ControlSocketServer.setSocketTimeout(fds[1], seconds: 3.0)
+            let written = payload.withUnsafeBytes { rawBuffer -> Int in
+                guard let base = rawBuffer.baseAddress else { return -1 }
+                return Darwin.write(fds[1], base, payload.count)
+            }
+            #expect(written == payload.count)
+            serverFDs.append(fds[0])
+            clientFDs.append(fds[1])
+        }
+
+        let feederQueue = DispatchQueue(label: "test.control.feeder")
+        let capturedServerFDs = serverFDs
+        feederQueue.async {
+            for fd in capturedServerFDs {
+                server.enqueueAcceptedClient(fd)
+            }
+        }
+
+        for fd in clientFDs {
+            var responseData = Data()
+            var chunk = [UInt8](repeating: 0, count: 1024)
+            while true {
+                let n = Darwin.read(fd, &chunk, chunk.count)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { break }
+                if let newlineIdx = chunk[0..<n].firstIndex(of: UInt8(ascii: "\n")) {
+                    responseData.append(contentsOf: chunk[0..<newlineIdx])
+                    break
+                }
+                responseData.append(contentsOf: chunk[0..<n])
+            }
+            #expect(String(data: responseData, encoding: .utf8) == #"{"ok":true}"#)
+        }
+
+        let peak = activeCounts.withLock { $0.peak }
+        #expect(peak <= 2)
+        let writeQueueResults = wroteOnIOQueue.withLock { $0 }
+        #expect(writeQueueResults.count == clientCount)
+        #expect(writeQueueResults.allSatisfy { $0 })
     }
 
     @Test("ClaudeHookMapper maps Claude Code hook payloads")
@@ -992,6 +1126,68 @@ struct AgentControlTests {
         } else {
             Issue.record("Expected .event command")
         }
+    }
+
+    @Test("PhasmCLIParser.resolveSocketPath skips default symlink fallback for hook codex")
+    func cliParserResolveSocketPath() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-cli-sock-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fallbackURL = dir.appendingPathComponent("control.sock")
+        try Data().write(to: fallbackURL)
+
+        // Hooks and events must not fall back to default symlink when outside Phasm
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .hookCodex(sessionID: nil, socketPath: nil),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == nil)
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .hookClaude(sessionID: nil, socketPath: nil),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == nil)
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .hookAgy(sessionID: nil, socketPath: nil),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == nil)
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .event(ControlAgentEvent(event: .taskStart)),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == nil)
+
+        // Explicit socketPath or PHASM_SOCKET works for hook codex
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .hookCodex(sessionID: nil, socketPath: "/tmp/explicit.sock"),
+            environment: ["PHASM_SOCKET": "/tmp/env.sock"],
+            defaultSymlinkURL: fallbackURL
+        ) == "/tmp/explicit.sock")
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .hookCodex(sessionID: nil, socketPath: nil),
+            environment: ["PHASM_SOCKET": "  /tmp/env.sock  "],
+            defaultSymlinkURL: fallbackURL
+        ) == "/tmp/env.sock")
+
+        // User-invoked workspace commands still fall back to default symlink
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .open(path: "/tmp/a.swift", line: nil, column: nil, sessionID: nil),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == fallbackURL.path)
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .diff(path: "/tmp/a.swift", sessionID: nil),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == fallbackURL.path)
+        #expect(PhasmCLIParser.resolveSocketPath(
+            for: .notify(sessionID: nil, title: "Done", body: nil),
+            environment: [:],
+            defaultSymlinkURL: fallbackURL
+        ) == fallbackURL.path)
     }
 }
 

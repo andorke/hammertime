@@ -90,8 +90,9 @@ public enum RipgrepJSONParser {
                 standardizedRoot: standardizedRoot,
                 rootPrefix: rootPrefix
             )
-            let column = max(1, (matchData.submatches?.first?.start ?? 0) + 1)
             let lineText = trimTrailingNewlines(rawLineText)
+            let byteOffset = matchData.submatches?.first?.start ?? 0
+            let column = utf16Column(forUTF8ByteOffset: byteOffset, in: lineText)
 
             matches.append(
                 ProjectSearchMatch(
@@ -104,6 +105,24 @@ public enum RipgrepJSONParser {
             )
         }
         return matches
+    }
+
+    private static func utf16Column(forUTF8ByteOffset byteOffset: Int, in lineText: String) -> Int {
+        guard byteOffset > 0 else { return 1 }
+        let utf8 = lineText.utf8
+        let clampedOffset = min(byteOffset, utf8.count)
+        let utf8Index = utf8.index(utf8.startIndex, offsetBy: clampedOffset)
+        if let utf16Index = String.UTF16View.Index(utf8Index, within: lineText.utf16) {
+            return lineText.utf16.distance(from: lineText.utf16.startIndex, to: utf16Index) + 1
+        }
+        var cursor = utf8Index
+        while cursor > utf8.startIndex {
+            cursor = utf8.index(before: cursor)
+            if let utf16Index = String.UTF16View.Index(cursor, within: lineText.utf16) {
+                return lineText.utf16.distance(from: lineText.utf16.startIndex, to: utf16Index) + 1
+            }
+        }
+        return 1
     }
 
     private static func resolvePath(
@@ -191,7 +210,8 @@ public actor RipgrepSearchService {
             return match
         }
 
-        let shellPath = loginShellPathProvider.map { $0() } ?? defaultLoginShellPath(environment: environment)
+        let shellPath = loginShellPathProvider.map { $0() }
+            ?? CLIFormatterService.defaultLoginShellPath(environment: environment)
         return firstExecutable(inPathList: shellPath)
     }
 
@@ -204,64 +224,6 @@ public actor RipgrepSearchService {
             (home as NSString).appendingPathComponent(".cargo/bin"),
             "/nix/var/nix/profiles/default/bin",
         ]
-    }
-
-    private static func defaultLoginShellPath(environment: [String: String]) -> String? {
-        let configuredShell = environment["SHELL"].flatMap { $0.isEmpty ? nil : $0 }
-        let shellPath: String
-        if let configuredShell, FileManager.default.isExecutableFile(atPath: configuredShell) {
-            shellPath = configuredShell
-        } else {
-            shellPath = "/bin/zsh"
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shellPath)
-        process.arguments = ["-lc", "printf %s \"$PATH\""]
-        process.environment = environment
-
-        let stdoutPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
-
-        final class DataBox: @unchecked Sendable {
-            var data = Data()
-        }
-
-        let dataBox = DataBox()
-        let readDone = DispatchSemaphore(value: 0)
-        let terminated = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            terminated.signal()
-        }
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        DispatchQueue.global(qos: .utility).async {
-            dataBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            readDone.signal()
-        }
-
-        if terminated.wait(timeout: .now() + 2.0) == .timedOut {
-            if process.isRunning {
-                process.terminate()
-            }
-            return nil
-        }
-
-        _ = readDone.wait(timeout: .now() + 0.5)
-        guard process.terminationStatus == 0 else {
-            return nil
-        }
-
-        let output = String(data: dataBox.data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (output?.isEmpty == false) ? output : nil
     }
 
     private func resolveExecutableURL() -> URL? {
@@ -393,35 +355,44 @@ public actor RipgrepSearchService {
             let dataBox = DataBox()
             let ioGroup = DispatchGroup()
 
+            process.terminationHandler = { finished in
+                ioGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                    let stdout = String(data: dataBox.stdout, encoding: .utf8) ?? ""
+                    let stderr = String(data: dataBox.stderr, encoding: .utf8) ?? ""
+                    continuation.resume(
+                        returning: CommandOutput(
+                            stdout: stdout,
+                            stderr: stderr,
+                            exitCode: finished.terminationStatus
+                        )
+                    )
+                }
+            }
+
             ioGroup.enter()
+            ioGroup.enter()
+
+            do {
+                try process.run()
+            } catch {
+                ioGroup.leave()
+                ioGroup.leave()
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stdoutPipe.fileHandleForWriting.close()
+                try? stderrPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForWriting.close()
+                continuation.resume(throwing: error)
+                return
+            }
+
             DispatchQueue.global(qos: .userInitiated).async {
                 dataBox.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                 ioGroup.leave()
             }
 
-            ioGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 dataBox.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
                 ioGroup.leave()
-            }
-
-            process.terminationHandler = { finished in
-                ioGroup.wait()
-                let stdout = String(data: dataBox.stdout, encoding: .utf8) ?? ""
-                let stderr = String(data: dataBox.stderr, encoding: .utf8) ?? ""
-                continuation.resume(
-                    returning: CommandOutput(
-                        stdout: stdout,
-                        stderr: stderr,
-                        exitCode: finished.terminationStatus
-                    )
-                )
-            }
-
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
             }
         }
     }

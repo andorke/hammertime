@@ -273,4 +273,128 @@ struct GitOperationsTests {
         #expect(!status.entries.isEmpty)
         #expect((try await service.stashList(in: repo)).isEmpty)
     }
+
+    @Test("GitService status and diff preserve unquoted non-ASCII Cyrillic and CJK filenames")
+    func nonASCIICyrillicAndCJKFilenames() async throws {
+        let repo = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: repo) }
+        try initRepo(at: repo, withInitialCommit: true)
+
+        let cyrillicName = "привет.txt"
+        let cjkName = "日本語.txt"
+        let cyrillicURL = repo.appendingPathComponent(cyrillicName)
+        let cjkURL = repo.appendingPathComponent(cjkName)
+
+        try "line1\n".write(to: cyrillicURL, atomically: true, encoding: .utf8)
+        try await service.stageAll(in: repo)
+        try await service.commit(in: repo, message: "add cyrillic")
+
+        try "line1\nline2\n".write(to: cyrillicURL, atomically: true, encoding: .utf8)
+        try "hello cjk\n".write(to: cjkURL, atomically: true, encoding: .utf8)
+
+        let status = try await service.status(in: repo)
+        let paths = Set(status.entries.map(\.path))
+        #expect(paths.contains(cyrillicName))
+        #expect(paths.contains(cjkName))
+
+        let diffText = try await service.diff(in: repo, path: cyrillicName)
+        let parsedDiff = GitDiffParser.parseSingle(diffText)
+        #expect(parsedDiff?.oldPath == cyrillicName)
+        #expect(parsedDiff?.newPath == cyrillicName)
+
+        // Parsers also unquote C-escaped git paths when present
+        let quotedStatusOutput = """
+        # branch.head main
+        ? "\\346\\227\\245\\346\\234\\254\\350\\252\\236.txt"
+        1 .M N... 100644 100644 100644 abcdef1 abcdef1 "\\320\\277\\321\\200\\320\\270\\320\\262\\320\\265\\321\\202.txt"
+        """
+        let parsedStatus = GitStatusParser.parse(quotedStatusOutput)
+        #expect(parsedStatus.entries.map(\.path) == [cjkName, cyrillicName])
+
+        let quotedDiffOutput = """
+        diff --git "a/\\320\\277\\321\\200\\320\\270\\320\\262\\320\\265\\321\\202.txt" "b/\\320\\277\\321\\200\\320\\270\\320\\262\\320\\265\\321\\202.txt"
+        --- "a/\\320\\277\\321\\200\\320\\270\\320\\262\\320\\265\\321\\202.txt"
+        +++ "b/\\320\\277\\321\\200\\320\\270\\320\\262\\320\\265\\321\\202.txt"
+        @@ -1 +1,2 @@
+         line1
+        +line2
+        """
+        let parsedQuotedDiff = GitDiffParser.parseSingle(quotedDiffOutput)
+        #expect(parsedQuotedDiff?.oldPath == cyrillicName)
+        #expect(parsedQuotedDiff?.newPath == cyrillicName)
+    }
+
+    @Test("GitService rejects leading-dash branch or stash refs and discards untracked file with trailing space")
+    func rejectsLeadingDashRefsAndPreservesFilenameSpacesInDiscard() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        try initRepo(at: repo, withInitialCommit: true)
+
+        // Leading-dash branch names must be rejected before invoking git
+        await #expect(throws: GitServiceError.invalidOutput("Invalid branch name: --detach")) {
+            try await service.switchBranch(in: repo, name: "--detach")
+        }
+        await #expect(throws: GitServiceError.invalidOutput("Invalid branch name: -bad")) {
+            try await service.createBranch(in: repo, name: "-bad")
+        }
+
+        // Leading-dash and invalid stash refs must be rejected before invoking git
+        await #expect(throws: GitServiceError.invalidOutput("Invalid stash reference: --index")) {
+            try await service.stashPop(in: repo, reference: "--index")
+        }
+        await #expect(throws: GitServiceError.invalidOutput("Invalid stash reference: -q")) {
+            try await service.stashApply(in: repo, reference: "-q")
+        }
+        await #expect(throws: GitServiceError.invalidOutput("Invalid stash reference: --all")) {
+            try await service.stashDrop(in: repo, reference: "--all")
+        }
+        await #expect(throws: GitServiceError.invalidOutput("Invalid stash reference: HEAD~1")) {
+            try await service.stashDrop(in: repo, reference: "HEAD~1")
+        }
+
+        // Leading '/' path in discard must be rejected
+        await #expect(throws: GitServiceError.invalidOutput("Cannot discard path outside repository: /tmp/evil.txt")) {
+            try await service.discard(in: repo, path: "/tmp/evil.txt", isUntracked: true)
+        }
+
+        // Untracked file with trailing space (and leading space) must be discarded intact
+        let trailingSpaceName = "notes.txt "
+        let trailingSpaceURL = repo.appendingPathComponent(trailingSpaceName)
+        try "trailing".write(to: trailingSpaceURL, atomically: true, encoding: .utf8)
+        #expect(FileManager.default.fileExists(atPath: trailingSpaceURL.path))
+
+        try await service.discard(in: repo, path: trailingSpaceName, isUntracked: true)
+        #expect(!FileManager.default.fileExists(atPath: trailingSpaceURL.path))
+
+        let leadingSpaceName = " leading.txt"
+        let leadingSpaceURL = repo.appendingPathComponent(leadingSpaceName)
+        try "leading".write(to: leadingSpaceURL, atomically: true, encoding: .utf8)
+        #expect(FileManager.default.fileExists(atPath: leadingSpaceURL.path))
+
+        try await service.discard(in: repo, path: leadingSpaceName, isUntracked: true)
+        #expect(!FileManager.default.fileExists(atPath: leadingSpaceURL.path))
+    }
+
+    @Test("GitService.applyPatch throws commandFailed without SIGPIPE crash when git exits early on large stdin")
+    func applyPatchEarlyExitLargeStdinDoesNotCrashWithSIGPIPE() async throws {
+        let nonGitDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: nonGitDir) }
+
+        let largePatch = String(repeating: "+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", count: 16_384)
+        #expect(largePatch.utf8.count > 256 * 1024)
+
+        do {
+            try await service.applyPatch(in: nonGitDir, patch: largePatch, cached: true)
+            Issue.record("Expected GitServiceError.commandFailed when running git apply --cached in a non-git directory")
+        } catch let error as GitServiceError {
+            guard case .commandFailed(_, let exitCode, _) = error else {
+                Issue.record("Expected GitServiceError.commandFailed, got \(error)")
+                return
+            }
+            #expect(exitCode != 0)
+        }
+    }
 }

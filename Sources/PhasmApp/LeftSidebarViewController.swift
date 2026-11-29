@@ -115,6 +115,7 @@ final class LeftSidebarViewController: NSViewController {
     private var activeProjectID: UUID?
     private var activeProjectName: String = "Phasm"
     private var workspaces: [WorkspaceContext] = []
+    private var workspaceSnapshots: [WorkspaceRowSnapshot] = []
     private var activeWorkspaceID: UUID?
     private var activeWorkspaceRootURL: URL?
     private var terminalWorks: [TerminalWorkItem] = []
@@ -128,6 +129,7 @@ final class LeftSidebarViewController: NSViewController {
     private var availableBranches: [String] = []
     private var selectedBranchName: String = ""
     private var isReloadingTables = false
+    private var suppressNextClickAction: (tableID: ObjectIdentifier, row: Int)?
 
     private let canonicalSectionOrder: [SidebarSection] = [.workspaces, .terminals, .git]
     private var visibleSections: Set<SidebarSection> = Set(SidebarSection.allCases)
@@ -225,9 +227,20 @@ final class LeftSidebarViewController: NSViewController {
         self.activeProjectName = activeProjectName
         self.projectTitleLabel.stringValue = activeProjectName
 
+        let previousWorkspaceSnapshots = workspaceSnapshots
         self.workspaces = appState.workspaces
         self.activeWorkspaceID = appState.activeWorkspaceID
         self.activeWorkspaceRootURL = appState.activeWorkspace?.rootURL
+        let newWorkspaceSnapshots = appState.workspaces.map {
+            WorkspaceRowSnapshot(
+                id: $0.id,
+                name: $0.name,
+                rootPath: $0.rootURL.path,
+                isActive: $0.id == appState.activeWorkspaceID
+            )
+        }
+        workspaceSnapshots = newWorkspaceSnapshots
+
         let previousTerminalRows = terminalRows
         let previousShowAgentStatus = self.showAgentStatus
         self.terminalWorks = appState.allTerminalWorks()
@@ -241,11 +254,15 @@ final class LeftSidebarViewController: NSViewController {
         gitSectionView.setFocused(appState.focusedSection == .git)
 
         isReloadingTables = true
-        workspacesTableView.reloadData()
+        if newWorkspaceSnapshots != previousWorkspaceSnapshots {
+            workspacesTableView.reloadData()
+        }
         if let activeID = activeWorkspaceID,
            let row = workspaces.firstIndex(where: { $0.id == activeID }) {
-            workspacesTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        } else {
+            if workspacesTableView.selectedRow != row {
+                workspacesTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+        } else if workspacesTableView.selectedRow != -1 {
             workspacesTableView.deselectAll(nil)
         }
 
@@ -317,6 +334,10 @@ final class LeftSidebarViewController: NSViewController {
     }
 
     func submitCommitFromShortcut() {
+        guard let gitStatus = currentGitStatus, !gitStatus.stagedEntries.isEmpty else {
+            NSSound.beep()
+            return
+        }
         let message = commitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             focusCommitInput()
@@ -651,6 +672,9 @@ final class LeftSidebarViewController: NSViewController {
         terminalsSectionView.onSectionClicked = { [weak self] in
             self?.onFocusSection?(.terminals)
         }
+        terminalsSectionView.onRefreshTheme = { [weak self] in
+            self?.terminalsEmptyLabel.textColor = PhasmColors.textTertiary
+        }
 
         configureSidebarTable(
             terminalsTableView,
@@ -682,6 +706,15 @@ final class LeftSidebarViewController: NSViewController {
     private func setupGitSection() {
         gitSectionView.onSectionClicked = { [weak self] in
             self?.onFocusSection?(.git)
+        }
+        gitSectionView.onRefreshTheme = { [weak self] in
+            guard let self else { return }
+            self.commitField.textColor = PhasmColors.textPrimary
+            self.gitEmptyLabel.textColor = PhasmColors.textTertiary
+            let ahead = self.currentGitStatus?.branch.ahead ?? 0
+            let behind = self.currentGitStatus?.branch.behind ?? 0
+            self.pullButton.normalTintColor = behind > 0 ? PhasmColors.accentBlue : nil
+            self.pushButton.normalTintColor = ahead > 0 ? PhasmColors.accentBlue : nil
         }
 
         branchButton.target = self
@@ -842,8 +875,12 @@ final class LeftSidebarViewController: NSViewController {
         guard let gitStatus else {
             availableBranches = []
             selectedBranchName = ""
-            gitRows = []
-            gitTableView.reloadData()
+            if !gitRows.isEmpty {
+                gitRows = []
+                isReloadingTables = true
+                gitTableView.reloadData()
+                isReloadingTables = false
+            }
             return
         }
 
@@ -864,8 +901,8 @@ final class LeftSidebarViewController: NSViewController {
         pushButton.isEnabled = !isRemoteBusy
         pullButton.toolTip = behind > 0 ? "Pull (↓\(behind))" : "Pull"
         pushButton.toolTip = ahead > 0 ? "Push (↑\(ahead))" : "Push"
-        pullButton.normalTintColor = behind > 0 ? PhasmColors.accentBlue : PhasmColors.textSecondary
-        pushButton.normalTintColor = ahead > 0 ? PhasmColors.accentBlue : PhasmColors.textSecondary
+        pullButton.normalTintColor = behind > 0 ? PhasmColors.accentBlue : nil
+        pushButton.normalTintColor = ahead > 0 ? PhasmColors.accentBlue : nil
 
         var rows: [GitSidebarRow] = []
         let staged = gitStatus.stagedEntries
@@ -887,11 +924,14 @@ final class LeftSidebarViewController: NSViewController {
             rows.append(contentsOf: stashes.map { .stash($0) })
         }
 
+        let rowsChanged = gitRows != rows
         gitRows = rows
         commitButton.isEnabled = !staged.isEmpty
-        isReloadingTables = true
-        gitTableView.reloadData()
-        isReloadingTables = false
+        if rowsChanged {
+            isReloadingTables = true
+            gitTableView.reloadData()
+            isReloadingTables = false
+        }
     }
 
     @objc private func openProjectButtonTapped() {
@@ -972,16 +1012,44 @@ final class LeftSidebarViewController: NSViewController {
         onDeleteProject?()
     }
 
+    private func consumeSuppressedClick(for tableView: NSTableView, row: Int) -> Bool {
+        guard let suppressed = suppressNextClickAction,
+              suppressed.tableID == ObjectIdentifier(tableView),
+              suppressed.row == row
+        else {
+            return false
+        }
+        suppressNextClickAction = nil
+        return true
+    }
+
+    private func recordSelectionHandled(for tableView: NSTableView, row: Int) {
+        let token = (tableID: ObjectIdentifier(tableView), row: row)
+        suppressNextClickAction = token
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  let current = self.suppressNextClickAction,
+                  current.tableID == token.tableID,
+                  current.row == token.row
+            else {
+                return
+            }
+            self.suppressNextClickAction = nil
+        }
+    }
+
     @objc private func workspacesTableClicked() {
-        onFocusSection?(.workspaces)
         let row = workspacesTableView.clickedRow
+        guard !consumeSuppressedClick(for: workspacesTableView, row: row) else { return }
+        onFocusSection?(.workspaces)
         guard workspaces.indices.contains(row) else { return }
         onSelectWorkspace?(workspaces[row].id)
     }
 
     @objc private func terminalsTableClicked() {
-        onFocusSection?(.terminals)
         let row = terminalsTableView.clickedRow
+        guard !consumeSuppressedClick(for: terminalsTableView, row: row) else { return }
+        onFocusSection?(.terminals)
         guard terminalRows.indices.contains(row) else { return }
         switch terminalRows[row] {
         case .terminal(let item, _):
@@ -992,8 +1060,9 @@ final class LeftSidebarViewController: NSViewController {
     }
 
     @objc private func gitTableClicked() {
-        onFocusSection?(.git)
         let row = gitTableView.clickedRow
+        guard !consumeSuppressedClick(for: gitTableView, row: row) else { return }
+        onFocusSection?(.git)
         guard gitRows.indices.contains(row),
               case .entry(let entry, let staged) = gitRows[row],
               let rootURL = activeWorkspaceRootURL
@@ -1006,6 +1075,7 @@ final class LeftSidebarViewController: NSViewController {
 
     @objc private func commitTapped() {
         onFocusSection?(.git)
+        guard let gitStatus = currentGitStatus, !gitStatus.stagedEntries.isEmpty else { return }
         let message = commitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
         onCommit?(message)
@@ -1317,6 +1387,7 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
         if tableView === workspacesTableView {
             let row = workspacesTableView.selectedRow
             guard workspaces.indices.contains(row) else { return }
+            recordSelectionHandled(for: tableView, row: row)
             onFocusSection?(.workspaces)
             onSelectWorkspace?(workspaces[row].id)
             return
@@ -1325,6 +1396,7 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
         if tableView === terminalsTableView {
             let row = terminalsTableView.selectedRow
             guard terminalRows.indices.contains(row) else { return }
+            recordSelectionHandled(for: tableView, row: row)
             onFocusSection?(.terminals)
             switch terminalRows[row] {
             case .terminal(let item, _):
@@ -1343,6 +1415,7 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
             else {
                 return
             }
+            recordSelectionHandled(for: tableView, row: row)
             onFocusSection?(.git)
             let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
             onOpenDiff?(fileURL, staged)
@@ -1350,20 +1423,7 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
     }
 
     private func makeGitHeaderCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-        let cell = NSTableCellView()
-        cell.identifier = identifier
-        let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 11, weight: .medium)
-        label.textColor = PhasmColors.textSecondary
-        label.translatesAutoresizingMaskIntoConstraints = false
-        cell.addSubview(label)
-        cell.textField = label
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: PhasmSpacing.sm),
-            label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -PhasmSpacing.sm),
-            label.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-        ])
-        return cell
+        SidebarGitHeaderCellView(identifier: identifier)
     }
 }
 
@@ -1468,12 +1528,19 @@ extension LeftSidebarViewController: NSSplitViewDelegate {
     }
 }
 
+private struct WorkspaceRowSnapshot: Equatable {
+    let id: UUID
+    let name: String
+    let rootPath: String
+    let isActive: Bool
+}
+
 private enum TerminalSidebarRow: Equatable {
     case terminal(TerminalWorkItem, isExpanded: Bool)
     case subagent(parentTabID: UUID, workspaceID: UUID, subagent: AgentSubagentState)
 }
 
-private enum GitSidebarRow {
+private enum GitSidebarRow: Equatable {
     case header(String)
     case entry(GitStatusEntry, staged: Bool)
     case stash(GitStashEntry)
@@ -1623,7 +1690,36 @@ extension LeftSidebarViewController: NSMenuDelegate {
 }
 
 @MainActor
-private final class SidebarHeaderTitleLabel: NSTextField {
+private final class SidebarGitHeaderCellView: NSTableCellView, PhasmThemeRefreshable {
+    private let label = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        label.font = .systemFont(ofSize: 11, weight: .medium)
+        label.textColor = PhasmColors.textSecondary
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        textField = label
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PhasmSpacing.sm),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -PhasmSpacing.sm),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func refreshTheme() {
+        label.textColor = PhasmColors.textSecondary
+    }
+}
+
+@MainActor
+private final class SidebarHeaderTitleLabel: NSTextField, PhasmThemeRefreshable {
     convenience init(labelText: String) {
         self.init(frame: .zero)
         stringValue = labelText
@@ -1636,10 +1732,19 @@ private final class SidebarHeaderTitleLabel: NSTextField {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        textColor = PhasmColors.textPrimary
+    }
+
+    func refreshTheme() {
+        textColor = PhasmColors.textPrimary
+    }
 }
 
 @MainActor
-private final class SidebarBranchButton: NSControl {
+private final class SidebarBranchButton: NSControl, PhasmThemeRefreshable {
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private let chevronView = NSImageView()
@@ -1728,6 +1833,18 @@ private final class SidebarBranchButton: NSControl {
         )
         addTrackingArea(area)
         trackingArea = area
+
+        if let window {
+            let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let inside = bounds.contains(point)
+            if isHovered != inside {
+                isHovered = inside
+                applyAppearance()
+            }
+        } else if isHovered {
+            isHovered = false
+            applyAppearance()
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1750,6 +1867,10 @@ private final class SidebarBranchButton: NSControl {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
         let bg = isHovered ? PhasmColors.pillHover : PhasmColors.rowHover
         layer?.backgroundColor = bg.resolvedCGColor(in: self)
@@ -1760,7 +1881,7 @@ private final class SidebarBranchButton: NSControl {
 }
 
 @MainActor
-private final class SidebarInputContainerView: NSView {
+private final class SidebarInputContainerView: NSView, PhasmThemeRefreshable {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -1780,6 +1901,10 @@ private final class SidebarInputContainerView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.rowHover.resolvedCGColor(in: self)
         layer?.borderColor = PhasmColors.hairline.resolvedCGColor(in: self)
@@ -1787,9 +1912,10 @@ private final class SidebarInputContainerView: NSView {
 }
 
 @MainActor
-private final class SidebarSectionContainerView: NSView {
+private final class SidebarSectionContainerView: NSView, PhasmThemeRefreshable {
     var onAddTapped: (() -> Void)?
     var onSectionClicked: (() -> Void)?
+    var onRefreshTheme: (() -> Void)?
 
     let contentView = NSView()
     private let headerView = NSView()
@@ -1881,6 +2007,11 @@ private final class SidebarSectionContainerView: NSView {
         applyFocusAppearance()
     }
 
+    func refreshTheme() {
+        applyFocusAppearance()
+        onRefreshTheme?()
+    }
+
     private func applyFocusAppearance() {
         titleLabel.textColor = isFocused ? PhasmColors.textPrimary : PhasmColors.textSecondary
     }
@@ -1891,7 +2022,7 @@ private final class SidebarSectionContainerView: NSView {
 }
 
 @MainActor
-private final class WorkspaceRowCellView: NSView {
+private final class WorkspaceRowCellView: NSView, PhasmThemeRefreshable {
     private let folderIcon = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let closeButton = PhasmHoverButton(
@@ -1903,6 +2034,7 @@ private final class WorkspaceRowCellView: NSView {
         cornerRadius: PhasmRadius.xs,
         toolTip: "Close Workspace"
     )
+    private var isActiveRow = false
     private var onClose: (() -> Void)?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -1950,11 +2082,18 @@ private final class WorkspaceRowCellView: NSView {
 
     func configure(workspace: WorkspaceContext, isActive: Bool, onClose: @escaping () -> Void) {
         self.onClose = onClose
+        self.isActiveRow = isActive
         nameLabel.stringValue = workspace.name
         nameLabel.font = .systemFont(ofSize: 13, weight: isActive ? .medium : .regular)
-        nameLabel.textColor = isActive ? PhasmColors.textPrimary : PhasmColors.textSecondary
-        folderIcon.contentTintColor = isActive ? PhasmColors.textPrimary : PhasmColors.textSecondary
         toolTip = workspace.rootURL.path
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        let color = isActiveRow ? PhasmColors.textPrimary : PhasmColors.textSecondary
+        nameLabel.textColor = color
+        folderIcon.contentTintColor = color
+        closeButton.normalTintColor = PhasmColors.textTertiary
     }
 
     @objc private func closeTapped() {
@@ -1963,7 +2102,7 @@ private final class WorkspaceRowCellView: NSView {
 }
 
 @MainActor
-private final class TerminalWorkRowCellView: NSView {
+private final class TerminalWorkRowCellView: NSView, PhasmThemeRefreshable {
     private let expandButton = PhasmHoverButton(
         symbolName: "chevron.right",
         lucideName: "chevron-right",
@@ -1997,6 +2136,9 @@ private final class TerminalWorkRowCellView: NSView {
     private var subtitleTrailingConstraint: NSLayoutConstraint?
     private var titleTrailingToBadgeConstraint: NSLayoutConstraint?
 
+    private var lastTitleUsesStatusColor = false
+    private var lastStatusColor: NSColor?
+    private var lastDotColor: NSColor?
     private var onToggleExpand: (() -> Void)?
     private var onClose: (() -> Void)?
 
@@ -2150,6 +2292,8 @@ private final class TerminalWorkRowCellView: NSView {
             }
 
             let (dotColor, badgeText) = agentStatusAppearance(agentState.status)
+            lastDotColor = dotColor
+            lastStatusColor = dotColor
             statusDot.layer?.backgroundColor = dotColor.resolvedCGColor(in: self)
             if let badgeText {
                 statusBadgeLabel.stringValue = badgeText
@@ -2163,9 +2307,9 @@ private final class TerminalWorkRowCellView: NSView {
             if let subtitle = agentState.displaySubtitle, !subtitle.isEmpty {
                 titleLabel.stringValue = subtitle
                 titleLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-                titleLabel.textColor = (agentState.status == .needsInput || agentState.status == .error)
-                    ? dotColor
-                    : PhasmColors.textPrimary
+                let useStatusColor = (agentState.status == .needsInput || agentState.status == .error)
+                lastTitleUsesStatusColor = useStatusColor
+                titleLabel.textColor = useStatusColor ? dotColor : PhasmColors.textPrimary
                 titleLabel.toolTip = subtitle
 
                 subtitleLabel.stringValue = ""
@@ -2181,9 +2325,12 @@ private final class TerminalWorkRowCellView: NSView {
                 topRowCenterYConstraint?.isActive = false
                 topRowTopConstraint?.isActive = true
             } else {
+                lastTitleUsesStatusColor = false
                 applyCompactOneLineLayout(title: item.session.title, location: location)
             }
         } else {
+            lastTitleUsesStatusColor = false
+            lastStatusColor = nil
             expandButton.isHidden = true
             iconLeadingWithExpandConstraint?.isActive = false
             iconLeadingDefaultConstraint?.isActive = true
@@ -2191,15 +2338,34 @@ private final class TerminalWorkRowCellView: NSView {
             statusBadgeLabel.isHidden = true
             applyCompactOneLineLayout(title: item.session.title, location: location)
 
+            let dotColor: NSColor
             switch item.session.activity {
             case .running:
-                statusDot.layer?.backgroundColor = PhasmColors.runningGreen.resolvedCGColor(in: self)
+                dotColor = PhasmColors.runningGreen
             case .bell:
-                statusDot.layer?.backgroundColor = PhasmColors.bellAmber.resolvedCGColor(in: self)
+                dotColor = PhasmColors.bellAmber
             case .idle:
-                statusDot.layer?.backgroundColor = PhasmColors.textTertiary.resolvedCGColor(in: self)
+                dotColor = PhasmColors.textTertiary
             }
+            lastDotColor = dotColor
+            statusDot.layer?.backgroundColor = dotColor.resolvedCGColor(in: self)
         }
+        iconView.contentTintColor = PhasmColors.textSecondary
+        subtitleLabel.textColor = PhasmColors.textSecondary
+        expandButton.normalTintColor = PhasmColors.textTertiary
+        closeButton.normalTintColor = PhasmColors.textTertiary
+    }
+
+    func refreshTheme() {
+        iconView.contentTintColor = PhasmColors.textSecondary
+        titleLabel.textColor = lastTitleUsesStatusColor ? (lastStatusColor ?? PhasmColors.textPrimary) : PhasmColors.textPrimary
+        subtitleLabel.textColor = PhasmColors.textSecondary
+        taskLabel.textColor = PhasmColors.textSecondary
+        if let lastDotColor {
+            statusDot.layer?.backgroundColor = lastDotColor.resolvedCGColor(in: self)
+        }
+        expandButton.normalTintColor = PhasmColors.textTertiary
+        closeButton.normalTintColor = PhasmColors.textTertiary
     }
 
     private func applyCompactOneLineLayout(title: String, location: String) {
@@ -2305,7 +2471,7 @@ private final class TerminalSubagentRowCellView: NSView {
 }
 
 @MainActor
-private final class GitEntryCellView: NSView {
+private final class GitEntryCellView: NSView, PhasmThemeRefreshable {
     private let statusLabel = NSTextField(labelWithString: "")
     private let pathLabel = NSTextField(labelWithString: "")
     private let actionButton = PhasmHoverButton(
@@ -2367,11 +2533,16 @@ private final class GitEntryCellView: NSView {
         statusLabel.stringValue = letter
         statusLabel.textColor = color
         pathLabel.stringValue = entry.path
+        pathLabel.textColor = PhasmColors.textPrimary
         let iconName = staged ? "minus" : "plus"
         actionButton.image = PhasmIcons.lucide(iconName, size: 11, fallbackSymbol: iconName)
         actionButton.imageScaling = .scaleProportionallyDown
         actionButton.setAccessibilityLabel(staged ? "Unstage" : "Stage")
         actionButton.toolTip = staged ? "Unstage file" : "Stage file"
+    }
+
+    func refreshTheme() {
+        pathLabel.textColor = PhasmColors.textPrimary
     }
 
     private func badge(for kind: GitFileChangeKind?) -> (String, NSColor) {
@@ -2394,7 +2565,7 @@ private final class GitEntryCellView: NSView {
 }
 
 @MainActor
-private final class GitStashCellView: NSView {
+private final class GitStashCellView: NSView, PhasmThemeRefreshable {
     private let refLabel = NSTextField(labelWithString: "")
     private let messageLabel = NSTextField(labelWithString: "")
     private let popButton = PhasmHoverButton(
@@ -2456,8 +2627,15 @@ private final class GitStashCellView: NSView {
     func configure(stash: GitStashEntry, onPop: @escaping () -> Void) {
         self.onPop = onPop
         messageLabel.stringValue = stash.message
+        messageLabel.textColor = PhasmColors.textPrimary
         refLabel.stringValue = stash.reference
+        refLabel.textColor = PhasmColors.textTertiary
         toolTip = "\(stash.reference): \(stash.message)"
+    }
+
+    func refreshTheme() {
+        messageLabel.textColor = PhasmColors.textPrimary
+        refLabel.textColor = PhasmColors.textTertiary
     }
 
     @objc private func popTapped() {

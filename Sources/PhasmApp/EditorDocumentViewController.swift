@@ -96,7 +96,7 @@ final class EditorDocumentViewController: NSViewController {
     private var isSyntaxHighlightingActive = false
     private var lastAppliedNavigation: (line: Int?, column: Int?) = (nil, nil)
     private var gitGutterMarkers: [Int: GitGutterLineKind] = [:]
-    private var highlightedBracketRanges: [NSRange] = []
+    private var highlightedBracketRanges: [NSTextRange] = []
 
     private struct ThemeSignature: Equatable {
         let isDark: Bool
@@ -210,11 +210,17 @@ final class EditorDocumentViewController: NSViewController {
             updatePathBar()
             copyPathButton.applyAppearance()
             revealInProjectTreeButton.applyAppearance()
+            languageButton.refreshTheme()
+            pathSeparator.refreshTheme()
+            cursorPillView.refreshTheme()
+            workspacePillView.refreshTheme()
             imagePreviewView.refreshTheme()
             binaryFallbackView.refreshTheme()
-            if !bannerView.isHidden {
-                bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
-            }
+            bannerLabel.textColor = PhasmColors.textPrimary
+            bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
+            bannerSeparator.refreshTheme()
+            reloadButton.refreshTheme()
+            keepButton.refreshTheme()
             if hasLoadedInitialContent, isEditableTextDocument {
                 applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: hasExternalUpdate)
                 let isLarge = byteCount > largeFileThresholdBytes
@@ -744,11 +750,17 @@ final class EditorDocumentViewController: NSViewController {
         updatePathBar()
         copyPathButton.applyAppearance()
         revealInProjectTreeButton.applyAppearance()
+        languageButton.refreshTheme()
+        pathSeparator.refreshTheme()
+        cursorPillView.refreshTheme()
+        workspacePillView.refreshTheme()
         imagePreviewView.refreshTheme()
         binaryFallbackView.refreshTheme()
-        if !bannerView.isHidden {
-            bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
-        }
+        bannerLabel.textColor = PhasmColors.textPrimary
+        bannerView.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: bannerView)
+        bannerSeparator.refreshTheme()
+        reloadButton.refreshTheme()
+        keepButton.refreshTheme()
         guard hasLoadedInitialContent, isEditableTextDocument else { return }
         let isLarge = byteCount > largeFileThresholdBytes
         syncSyntaxHighlighting(isLarge: isLarge, forceReattach: false)
@@ -809,8 +821,8 @@ final class EditorDocumentViewController: NSViewController {
 
     private func applyLargeFileBehavior(byteCount: Int, hasExternalUpdate: Bool) {
         let isLarge = byteCount > largeFileThresholdBytes
-        editorScrollView.hasHorizontalScroller = !isLarge
-        textView.isHorizontallyResizable = !isLarge
+        editorScrollView.hasHorizontalScroller = isLarge
+        textView.isHorizontallyResizable = isLarge
         updateBanner(
             hasExternalUpdate: hasExternalUpdate,
             largeFileByteCount: isLarge ? byteCount : nil
@@ -887,13 +899,25 @@ final class EditorDocumentViewController: NSViewController {
     }
 
     private func updateCursorPosition() {
-        let text = (textView.text ?? "") as NSString
+        let text = textView.text ?? ""
+        let utf16 = text.utf16
         let rawLocation = textView.selectedRange().location
-        let location = rawLocation == NSNotFound ? 0 : min(rawLocation, text.length)
-        let prefix = text.substring(to: location)
-        let lines = prefix.split(separator: "\n", omittingEmptySubsequences: false)
-        let lineNumber = max(1, lines.count)
-        let columnNumber = (lines.last?.count ?? 0) + 1
+        let location = rawLocation == NSNotFound ? 0 : max(0, min(rawLocation, utf16.count))
+
+        var lineNumber = 1
+        var lastNewlineOffset = -1
+        var offset = 0
+        for unit in utf16 {
+            if offset >= location {
+                break
+            }
+            if unit == 0x0A {
+                lineNumber += 1
+                lastNewlineOffset = offset
+            }
+            offset += 1
+        }
+        let columnNumber = location - lastNewlineOffset
         cursorPosition = (lineNumber, columnNumber)
         cursorPillView.update(line: lineNumber, column: columnNumber)
     }
@@ -902,6 +926,7 @@ final class EditorDocumentViewController: NSViewController {
         clearMatchingBracketHighlight()
 
         guard isViewLoaded,
+              byteCount <= largeFileThresholdBytes,
               textView.textLayoutManager.textSelections.count <= 1 else {
             return
         }
@@ -916,31 +941,29 @@ final class EditorDocumentViewController: NSViewController {
         }
 
         let highlightColor = PhasmColors.bracketMatchHighlight
-        let ranges = [
-            NSRange(location: match.openLocation, length: 1),
-            NSRange(location: match.closeLocation, length: 1),
-        ]
-        for range in ranges {
-            textView.addRenderingAttributes([.backgroundColor: highlightColor], range: range)
+        let docStart = textView.textContentManager.documentRange.location
+        var textRanges: [NSTextRange] = []
+        for location in [match.openLocation, match.closeLocation] {
+            guard let start = textView.textContentManager.location(docStart, offsetBy: location),
+                  let end = textView.textContentManager.location(start, offsetBy: 1),
+                  let textRange = NSTextRange(location: start, end: end)
+            else { continue }
+            textView.textLayoutManager.addRenderingAttribute(.backgroundColor, value: highlightColor, for: textRange)
+            textRanges.append(textRange)
         }
-        highlightedBracketRanges = ranges
+        highlightedBracketRanges = textRanges
+        if !textRanges.isEmpty {
+            textView.needsLayout = true
+        }
     }
 
     private func clearMatchingBracketHighlight() {
         guard !highlightedBracketRanges.isEmpty else { return }
-        let docLength = textView.textContentManager.length
-        for range in highlightedBracketRanges {
-            let clampedLoc = min(max(0, range.location), docLength)
-            let clampedLen = min(max(0, range.length), docLength - clampedLoc)
-            guard clampedLen > 0,
-                  let start = textView.textContentManager.location(
-                      textView.textContentManager.documentRange.location,
-                      offsetBy: clampedLoc
-                  ),
-                  let end = textView.textContentManager.location(start, offsetBy: clampedLen),
-                  let textRange = NSTextRange(location: start, end: end)
-            else { continue }
-            textView.textLayoutManager.removeRenderingAttribute(.backgroundColor, for: textRange)
+        let docRange = textView.textContentManager.documentRange
+        for textRange in highlightedBracketRanges {
+            if let clamped = textRange.intersection(docRange), !clamped.isEmpty {
+                textView.textLayoutManager.removeRenderingAttribute(.backgroundColor, for: clamped)
+            }
         }
         highlightedBracketRanges.removeAll()
         textView.needsLayout = true
@@ -1340,6 +1363,12 @@ private final class EditorLanguageButton: NSControl {
     }
 }
 
+extension EditorLanguageButton: PhasmThemeRefreshable {
+    func refreshTheme() {
+        applyAppearance()
+    }
+}
+
 @MainActor
 private final class EditorCursorPillView: NSView {
     private let label = NSTextField(labelWithString: "Ln 1, Col 1 · UTF-8")
@@ -1385,5 +1414,12 @@ private final class EditorCursorPillView: NSView {
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: self)
         layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: self)
+        label.textColor = PhasmColors.textSecondary
+    }
+}
+
+extension EditorCursorPillView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        applyAppearance()
     }
 }

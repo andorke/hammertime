@@ -68,4 +68,35 @@ public enum FileTreeOperations {
             return String(itemPath.dropFirst(prefix.count))
         }
     }
+
+    public static func resolvedPathForContainment(
+        _ url: URL,
+        fileManager: FileManager = .default
+    ) -> String {
+        let standardized = url.standardizedFileURL
+        var existing = standardized
+        var trailing: [String] = []
+        while !fileManager.fileExists(atPath: existing.path) {
+            let parent = existing.deletingLastPathComponent().standardizedFileURL
+            if parent == existing { break }
+            trailing.append(existing.lastPathComponent)
+            existing = parent
+        }
+        var resolved = existing.resolvingSymlinksInPath().standardizedFileURL
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+
+    public static func isContained(
+        _ url: URL,
+        in rootURL: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let resolvedRoot = resolvedPathForContainment(rootURL, fileManager: fileManager)
+        let rootPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+        let resolvedTarget = resolvedPathForContainment(url, fileManager: fileManager)
+        return resolvedTarget.hasPrefix(rootPrefix)
+    }
 }

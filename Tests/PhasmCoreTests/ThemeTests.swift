@@ -298,4 +298,101 @@ struct ThemeTests {
         let available = config.availableThemes(ghosttyConfigURL: ghosttyURL)
         #expect(available.contains(where: { $0.id == "ghostty" }))
     }
+
+    @Test("GhosttyThemeParser ignores theme names attempting .. path traversal outside themesDirectories")
+    func ghosttyParserRejectsPathTraversalAndEscapingSymlinks() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let themesDir = root.appendingPathComponent("themes", isDirectory: true)
+        try FileManager.default.createDirectory(at: themesDir, withIntermediateDirectories: true)
+
+        let outsideFile = root.appendingPathComponent("secret-theme")
+        try """
+        background = #112233
+        foreground = #ddeeff
+        """.write(to: outsideFile, atomically: true, encoding: .utf8)
+
+        let escapingSymlink = themesDir.appendingPathComponent("escaped")
+        try FileManager.default.createSymbolicLink(at: escapingSymlink, withDestinationURL: outsideFile)
+
+        #expect(
+            GhosttyThemeParser.parse(
+                configText: "theme = ../secret-theme",
+                themesDirectories: [themesDir]
+            ) == nil
+        )
+        #expect(
+            GhosttyThemeParser.parse(
+                configText: "theme = escaped",
+                themesDirectories: [themesDir]
+            ) == nil
+        )
+    }
+
+    @Test("PhasmConfig.resolvePalette skips Ghostty config disk read for built-in and custom presets")
+    func resolvePaletteSkipsGhosttyReadForNonGhosttyPresets() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fifoURL = root.appendingPathComponent("ghostty-fifo")
+        #expect(mkfifo(fifoURL.path, 0o600) == 0)
+
+        final class ProbeState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var finished = false
+            var opened = false
+
+            func markOpenedIfActive() {
+                lock.lock()
+                if !finished {
+                    opened = true
+                }
+                lock.unlock()
+            }
+
+            func finish() {
+                lock.lock()
+                finished = true
+                lock.unlock()
+            }
+        }
+
+        let probe = ProbeState()
+        let writerDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fd = open(fifoURL.path, O_WRONLY)
+            if fd >= 0 {
+                probe.markOpenedIfActive()
+                close(fd)
+            }
+            writerDone.signal()
+        }
+        defer {
+            probe.finish()
+            let readFD = open(fifoURL.path, O_RDONLY | O_NONBLOCK)
+            if readFD >= 0 {
+                close(readFD)
+            }
+            _ = writerDone.wait(timeout: .now() + 2)
+        }
+
+        Thread.sleep(forTimeInterval: 0.02)
+
+        let config = PhasmConfigLoader.parse("""
+        [[themes]]
+        id = "my-custom"
+        name = "My Custom"
+        background = "#10141c"
+        foreground = "#e6edf3"
+        """)
+
+        let builtIn = config.resolvePalette(for: .preset("nord"), ghosttyConfigURL: fifoURL)
+        #expect(builtIn?.id == "nord")
+
+        let custom = config.resolvePalette(for: .preset("my-custom"), ghosttyConfigURL: fifoURL)
+        #expect(custom?.id == "my-custom")
+
+        #expect(!probe.opened)
+    }
 }

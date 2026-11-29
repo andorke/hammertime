@@ -161,7 +161,7 @@ public enum GitStatusParser {
 
     private static func parseEntry(_ line: String) -> GitStatusEntry? {
         if line.hasPrefix("? ") {
-            let path = String(line.dropFirst(2))
+            let path = unquoteGitPath(String(line.dropFirst(2)))
             return GitStatusEntry(path: path, unstagedStatus: .untracked)
         }
 
@@ -170,7 +170,7 @@ public enum GitStatusParser {
             guard parts.count == 9 else { return nil }
             let (staged, unstaged) = parseXY(parts[1])
             return GitStatusEntry(
-                path: String(parts[8]),
+                path: unquoteGitPath(String(parts[8])),
                 stagedStatus: staged,
                 unstagedStatus: unstaged
             )
@@ -181,8 +181,8 @@ public enum GitStatusParser {
             guard parts.count == 10 else { return nil }
             let (staged, unstaged) = parseXY(parts[1])
             let paths = parts[9].split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
-            let path = String(paths[0])
-            let origPath = paths.count > 1 ? String(paths[1]) : nil
+            let path = unquoteGitPath(String(paths[0]))
+            let origPath = paths.count > 1 ? unquoteGitPath(String(paths[1])) : nil
             return GitStatusEntry(
                 path: path,
                 originalPath: origPath,
@@ -195,13 +195,86 @@ public enum GitStatusParser {
             let parts = line.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false)
             guard parts.count == 11 else { return nil }
             return GitStatusEntry(
-                path: String(parts[10]),
+                path: unquoteGitPath(String(parts[10])),
                 stagedStatus: .unmerged,
                 unstagedStatus: .unmerged
             )
         }
 
         return nil
+    }
+
+    static func unquoteGitPath(_ raw: String) -> String {
+        let utf8 = Array(raw.utf8)
+        guard utf8.count >= 2,
+              utf8.first == UInt8(ascii: "\""),
+              utf8.last == UInt8(ascii: "\"")
+        else {
+            return raw
+        }
+
+        let end = utf8.count - 1
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(utf8.count - 2)
+        var i = 1
+
+        while i < end {
+            if utf8[i] == UInt8(ascii: "\\"), i + 1 < end {
+                let next = utf8[i + 1]
+                switch next {
+                case UInt8(ascii: "\\"):
+                    bytes.append(UInt8(ascii: "\\"))
+                    i += 2
+                case UInt8(ascii: "\""):
+                    bytes.append(UInt8(ascii: "\""))
+                    i += 2
+                case UInt8(ascii: "a"):
+                    bytes.append(0x07)
+                    i += 2
+                case UInt8(ascii: "b"):
+                    bytes.append(0x08)
+                    i += 2
+                case UInt8(ascii: "f"):
+                    bytes.append(0x0C)
+                    i += 2
+                case UInt8(ascii: "n"):
+                    bytes.append(0x0A)
+                    i += 2
+                case UInt8(ascii: "r"):
+                    bytes.append(0x0D)
+                    i += 2
+                case UInt8(ascii: "t"):
+                    bytes.append(0x09)
+                    i += 2
+                case UInt8(ascii: "v"):
+                    bytes.append(0x0B)
+                    i += 2
+                case UInt8(ascii: "0")...UInt8(ascii: "3") where i + 3 < end:
+                    let b1 = utf8[i + 2]
+                    let b2 = utf8[i + 3]
+                    if (UInt8(ascii: "0")...UInt8(ascii: "7")).contains(b1),
+                       (UInt8(ascii: "0")...UInt8(ascii: "7")).contains(b2)
+                    {
+                        let d0 = next - UInt8(ascii: "0")
+                        let d1 = b1 - UInt8(ascii: "0")
+                        let d2 = b2 - UInt8(ascii: "0")
+                        bytes.append((d0 << 6) | (d1 << 3) | d2)
+                        i += 4
+                    } else {
+                        bytes.append(next)
+                        i += 2
+                    }
+                default:
+                    bytes.append(next)
+                    i += 2
+                }
+            } else {
+                bytes.append(utf8[i])
+                i += 1
+            }
+        }
+
+        return String(bytes: bytes, encoding: .utf8) ?? raw
     }
 
     private static func parseXY(_ xy: Substring) -> (GitFileChangeKind?, GitFileChangeKind?) {

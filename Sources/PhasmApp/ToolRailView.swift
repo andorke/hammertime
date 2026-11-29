@@ -16,6 +16,7 @@ final class ToolRailView: NSView {
     var onOpenWorkspaceFolder: (() -> Void)?
 
     private var agents: [AgentPreset] = PhasmConfig.defaultAgents
+    private var isSidebarVisible = false
 
     private let frostedBackground = PhasmFrostedView(frame: .zero)
     private let topDragView = PhasmTitlebarDragView()
@@ -93,7 +94,9 @@ final class ToolRailView: NSView {
         super.init(frame: frameRect)
 
         frostedBackground.translatesAutoresizingMaskIntoConstraints = false
-        topDragView.backgroundColor = PhasmColors.mainBackground
+        topDragView.backgroundColorProvider = { [weak self] in
+            (self?.isSidebarVisible ?? false) ? nil : PhasmColors.mainBackground
+        }
         topDragView.translatesAutoresizingMaskIntoConstraints = false
 
         stack.orientation = .vertical
@@ -120,8 +123,6 @@ final class ToolRailView: NSView {
         let toolButtons = [addButton, projectButton, searchButton]
 
         for button in sidebarButtons {
-            button.activeBackgroundColor = PhasmColors.selectedRow
-            button.hoverBackgroundColor = PhasmColors.rowHover
             stack.addArrangedSubview(button)
             NSLayoutConstraint.activate([
                 button.widthAnchor.constraint(equalToConstant: 30),
@@ -134,8 +135,6 @@ final class ToolRailView: NSView {
         stack.setCustomSpacing(6, after: sectionDivider)
 
         for button in toolButtons {
-            button.activeBackgroundColor = PhasmColors.selectedRow
-            button.hoverBackgroundColor = PhasmColors.rowHover
             stack.addArrangedSubview(button)
             NSLayoutConstraint.activate([
                 button.widthAnchor.constraint(equalToConstant: 30),
@@ -196,19 +195,19 @@ final class ToolRailView: NSView {
         agents: [AgentPreset] = PhasmConfig.defaultAgents
     ) {
         self.agents = agents.isEmpty ? PhasmConfig.defaultAgents : agents
+        self.isSidebarVisible = isSidebarVisible
         sidebarToggleButton.isActiveState = isSidebarVisible
 
         if isSidebarVisible {
-            topDragView.backgroundColor = nil
             frostedTopBelowHeaderConstraint?.isActive = false
             frostedTopFullConstraint?.isActive = true
             topDivider.isHidden = true
         } else {
-            topDragView.backgroundColor = PhasmColors.mainBackground
             frostedTopFullConstraint?.isActive = false
             frostedTopBelowHeaderConstraint?.isActive = true
             topDivider.isHidden = false
         }
+        topDragView.refreshTheme()
 
         let sectionAlpha: CGFloat = isSidebarVisible ? 1.0 : 0.45
         workspacesButton.alphaValue = sectionAlpha
@@ -302,5 +301,26 @@ final class ToolRailView: NSView {
 
     @objc private func searchTapped() {
         onSearch?()
+    }
+}
+
+extension ToolRailView: PhasmThemeRefreshable {
+    func refreshTheme() {
+        frostedBackground.refreshTheme()
+        topDragView.refreshTheme()
+        topDivider.refreshTheme()
+        sectionDivider.refreshTheme()
+        separator.refreshTheme()
+        for button in [
+            sidebarToggleButton,
+            workspacesButton,
+            terminalsButton,
+            gitButton,
+            addButton,
+            projectButton,
+            searchButton,
+        ] {
+            button.refreshTheme()
+        }
     }
 }

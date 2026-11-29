@@ -95,4 +95,26 @@ struct FileContentClassifierTests {
             #expect(FileContentClassifier.classify(url: url, sampleBytes: Data(sample)) == .text)
         }
     }
+
+    @Test("Classifies Data slice with non-zero startIndex splitting multi-byte UTF-8 as text")
+    func dataSliceWithNonZeroStartIndexSplittingMultibyteUTF8() {
+        let limit = FileContentClassifier.sampleByteLimit
+        let offset = 16
+
+        // 2-byte Cyrillic character ('Ж' = D0 96) split at end of slice with startIndex == 16
+        var cyrillicBuffer = Data(repeating: 0x61, count: offset + limit - 1)
+        cyrillicBuffer.append(contentsOf: "Жизнь".utf8)
+        let cyrillicSlice = cyrillicBuffer[offset..<(offset + limit)]
+        #expect(cyrillicSlice.startIndex == offset)
+        #expect(FileContentClassifier.classify(url: URL(fileURLWithPath: "/tmp/slice-cyr.txt"), sampleBytes: cyrillicSlice) == .text)
+
+        // 4-byte emoji ('🎉' = F0 9F 8E 89) split at 1, 2, and 3 bytes inside a non-zero-based slice
+        for prefixBytes in 1...3 {
+            var emojiBuffer = Data(repeating: 0x61, count: offset + limit - prefixBytes)
+            emojiBuffer.append(contentsOf: "🎉hello".utf8)
+            let emojiSlice = emojiBuffer[offset..<(offset + limit)]
+            #expect(emojiSlice.startIndex == offset)
+            #expect(FileContentClassifier.classify(url: URL(fileURLWithPath: "/tmp/slice-emoji-\(prefixBytes).txt"), sampleBytes: emojiSlice) == .text)
+        }
+    }
 }

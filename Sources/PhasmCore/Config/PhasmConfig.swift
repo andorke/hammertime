@@ -179,9 +179,7 @@ public struct PhasmConfig: Sendable, Equatable {
         self.plugins = plugins
     }
 
-    public func availableThemes(
-        ghosttyConfigURL: URL = GhosttyThemeParser.defaultConfigURL
-    ) -> [PhasmColorPalette] {
+    private func mergedPresetThemes() -> [PhasmColorPalette] {
         var result = PhasmThemePresets.all
         for custom in themes {
             if let existingIndex = result.firstIndex(where: {
@@ -193,6 +191,13 @@ public struct PhasmConfig: Sendable, Equatable {
                 result.append(custom)
             }
         }
+        return result
+    }
+
+    public func availableThemes(
+        ghosttyConfigURL: URL = GhosttyThemeParser.defaultConfigURL
+    ) -> [PhasmColorPalette] {
+        var result = mergedPresetThemes()
         if let ghosttyPalette = GhosttyThemeParser.loadPalette(configURL: ghosttyConfigURL),
            !result.contains(where: { $0.id.caseInsensitiveCompare(ghosttyPalette.id) == .orderedSame }) {
             result.append(ghosttyPalette)
@@ -213,12 +218,19 @@ public struct PhasmConfig: Sendable, Equatable {
         case .preset(let id):
             let lowered = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let slug = AgentPreset.makeID(from: lowered)
-            let candidates = availableThemes(ghosttyConfigURL: ghosttyConfigURL)
-            return candidates.first { palette in
+            let matches: (PhasmColorPalette) -> Bool = { palette in
                 palette.id.lowercased() == lowered
                     || AgentPreset.makeID(from: palette.id) == slug
                     || palette.name.caseInsensitiveCompare(lowered) == .orderedSame
             }
+            if let preset = mergedPresetThemes().first(where: matches) {
+                return preset
+            }
+            if let ghosttyPalette = GhosttyThemeParser.loadPalette(configURL: ghosttyConfigURL),
+               matches(ghosttyPalette) {
+                return ghosttyPalette
+            }
+            return nil
         }
     }
 

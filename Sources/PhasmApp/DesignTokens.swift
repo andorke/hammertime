@@ -11,12 +11,61 @@ func refreshPhasmThemeHierarchy(in rootView: NSView?) {
     guard let rootView else { return }
     if let refreshable = rootView as? PhasmThemeRefreshable {
         refreshable.refreshTheme()
-    } else {
-        rootView.viewDidChangeEffectiveAppearance()
     }
     rootView.needsDisplay = true
     for subview in rootView.subviews {
         refreshPhasmThemeHierarchy(in: subview)
+    }
+}
+
+@MainActor
+enum PhasmFloatingPanelPositioner {
+    static func clampedOrigin(
+        desiredOrigin: NSPoint,
+        panelSize: NSSize,
+        screen: NSScreen?,
+        margin: CGFloat = 16
+    ) -> NSPoint {
+        guard let visibleFrame = (screen ?? NSScreen.main)?.visibleFrame else {
+            return desiredOrigin
+        }
+        let minX = visibleFrame.minX + margin
+        let maxX = max(minX, visibleFrame.maxX - panelSize.width - margin)
+        let minY = visibleFrame.minY + margin
+        let maxY = max(minY, visibleFrame.maxY - panelSize.height - margin)
+        return NSPoint(
+            x: min(max(desiredOrigin.x, minX), maxX),
+            y: min(max(desiredOrigin.y, minY), maxY)
+        )
+    }
+
+    static func position(
+        _ panel: NSWindow,
+        relativeTo parentWindow: NSWindow?,
+        topOffset: CGFloat? = nil,
+        margin: CGFloat = 16
+    ) {
+        guard let parentWindow else {
+            panel.center()
+            return
+        }
+        let parentFrame = parentWindow.frame
+        let panelSize = panel.frame.size
+        let desiredX = parentFrame.midX - (panelSize.width / 2)
+        let desiredY: CGFloat
+        if let topOffset {
+            desiredY = parentFrame.maxY - panelSize.height - topOffset
+        } else {
+            desiredY = parentFrame.midY - (panelSize.height / 2)
+        }
+        let targetScreen = parentWindow.screen ?? panel.screen ?? NSScreen.main
+        let origin = clampedOrigin(
+            desiredOrigin: NSPoint(x: desiredX, y: desiredY),
+            panelSize: panelSize,
+            screen: targetScreen,
+            margin: margin
+        )
+        panel.setFrameOrigin(origin)
     }
 }
 
@@ -532,19 +581,19 @@ final class PhasmHoverButton: NSButton {
         }
     }
 
-    var activeBackgroundColor: NSColor = PhasmColors.selectedRow {
+    var activeBackgroundColor: NSColor? {
         didSet { applyAppearance() }
     }
 
-    var hoverBackgroundColor: NSColor = PhasmColors.rowHover {
+    var hoverBackgroundColor: NSColor? {
         didSet { applyAppearance() }
     }
 
-    var normalTintColor: NSColor = PhasmColors.textSecondary {
+    var normalTintColor: NSColor? {
         didSet { applyAppearance() }
     }
 
-    var activeTintColor: NSColor = PhasmColors.textPrimary {
+    var activeTintColor: NSColor? {
         didSet { applyAppearance() }
     }
 
@@ -647,17 +696,17 @@ final class PhasmHoverButton: NSButton {
         if !isEnabled {
             tint = PhasmColors.textTertiary
         } else if isActiveState || isHovered {
-            tint = activeTintColor
+            tint = activeTintColor ?? PhasmColors.textPrimary
         } else {
-            tint = normalTintColor
+            tint = normalTintColor ?? PhasmColors.textSecondary
         }
         contentTintColor = tint
 
         let bg: NSColor
         if isActiveState {
-            bg = activeBackgroundColor
+            bg = activeBackgroundColor ?? PhasmColors.selectedRow
         } else if isHovered && isEnabled {
-            bg = hoverBackgroundColor
+            bg = hoverBackgroundColor ?? PhasmColors.rowHover
         } else {
             bg = .clear
         }
@@ -780,7 +829,7 @@ final class PhasmPillButton: NSButton {
         applyAppearance()
     }
 
-    private func applyAppearance() {
+    fileprivate func applyAppearance() {
         let bg = (isHovered && isEnabled) ? PhasmColors.pillHover : PhasmColors.pillFill
         layer?.backgroundColor = bg.resolvedCGColor(in: self)
         layer?.borderColor = PhasmColors.pillBorder.resolvedCGColor(in: self)
@@ -823,7 +872,7 @@ final class PhasmHudPanelContainerView: NSVisualEffectView {
         applyAppearance()
     }
 
-    private func applyAppearance() {
+    fileprivate func applyAppearance() {
         layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: self)
     }
 }
@@ -834,6 +883,14 @@ class PhasmTitlebarDragView: NSView {
     var backgroundColor: NSColor? {
         didSet {
             if backgroundColor != nil {
+                wantsLayer = true
+            }
+            applyBackgroundColor()
+        }
+    }
+    var backgroundColorProvider: (@MainActor () -> NSColor?)? {
+        didSet {
+            if backgroundColorProvider != nil {
                 wantsLayer = true
             }
             applyBackgroundColor()
@@ -856,9 +913,11 @@ class PhasmTitlebarDragView: NSView {
         window?.performDrag(with: event)
     }
 
-    private func applyBackgroundColor() {
-        if let backgroundColor {
-            layer?.backgroundColor = backgroundColor.resolvedCGColor(in: self)
+    fileprivate func applyBackgroundColor() {
+        let resolved = backgroundColorProvider?() ?? backgroundColor
+        if let resolved {
+            wantsLayer = true
+            layer?.backgroundColor = resolved.resolvedCGColor(in: self)
         } else {
             layer?.backgroundColor = nil
         }
@@ -977,18 +1036,18 @@ extension PhasmHoverButton: PhasmThemeRefreshable {
 
 extension PhasmPillButton: PhasmThemeRefreshable {
     func refreshTheme() {
-        viewDidChangeEffectiveAppearance()
+        applyAppearance()
     }
 }
 
 extension PhasmHudPanelContainerView: PhasmThemeRefreshable {
     func refreshTheme() {
-        viewDidChangeEffectiveAppearance()
+        applyAppearance()
     }
 }
 
 extension PhasmTitlebarDragView: PhasmThemeRefreshable {
     func refreshTheme() {
-        viewDidChangeEffectiveAppearance()
+        applyBackgroundColor()
     }
 }

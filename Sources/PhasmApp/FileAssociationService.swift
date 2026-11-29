@@ -7,6 +7,12 @@ struct FileTypeGroup: Identifiable, Sendable {
     let extensions: [String]
 }
 
+struct FileTypeGroupStatus: Sendable {
+    let matched: Int
+    let total: Int
+    let otherAppName: String?
+}
+
 enum FileAssociationError: LocalizedError {
     case notAppBundle
     case invalidExtension(String)
@@ -78,6 +84,59 @@ enum FileAssociationService {
             && Bundle.main.bundleIdentifier != nil
     }
 
+    static func groupStatuses(for groups: [FileTypeGroup] = groups) -> [String: FileTypeGroupStatus] {
+        let phasmBundleID = Bundle.main.bundleIdentifier
+        var typeToAppURL: [UTType: URL?] = [:]
+        var appURLToInfo: [URL: (bundleID: String?, displayName: String)] = [:]
+        var result: [String: FileTypeGroupStatus] = [:]
+        result.reserveCapacity(groups.count)
+
+        for group in groups {
+            let normalized = group.extensions.map(normalizeExtension).filter { !$0.isEmpty }
+            var matched = 0
+            var otherAppNames = Set<String>()
+
+            for ext in normalized {
+                guard let type = UTType(filenameExtension: ext) else { continue }
+                let appURL: URL?
+                if let cached = typeToAppURL[type] {
+                    appURL = cached
+                } else {
+                    let resolved = NSWorkspace.shared.urlForApplication(toOpen: type)
+                    typeToAppURL[type] = resolved
+                    appURL = resolved
+                }
+
+                guard let appURL else { continue }
+                let info: (bundleID: String?, displayName: String)
+                if let cachedInfo = appURLToInfo[appURL] {
+                    info = cachedInfo
+                } else {
+                    let bundle = Bundle(url: appURL)
+                    let displayName = resolvedAppName(for: appURL, bundle: bundle)
+                    let resolvedInfo = (bundleID: bundle?.bundleIdentifier, displayName: displayName)
+                    appURLToInfo[appURL] = resolvedInfo
+                    info = resolvedInfo
+                }
+
+                if let phasmBundleID, info.bundleID == phasmBundleID {
+                    matched += 1
+                } else {
+                    otherAppNames.insert(info.displayName)
+                }
+            }
+
+            let otherAppName = otherAppNames.count == 1 ? otherAppNames.first : nil
+            result[group.id] = FileTypeGroupStatus(
+                matched: matched,
+                total: normalized.count,
+                otherAppName: otherAppName
+            )
+        }
+
+        return result
+    }
+
     static func currentDefaultAppName(for ext: String) -> String? {
         let normalized = normalizeExtension(ext)
         guard !normalized.isEmpty,
@@ -87,7 +146,11 @@ enum FileAssociationService {
             return nil
         }
 
-        if let bundle = Bundle(url: appURL) {
+        return resolvedAppName(for: appURL, bundle: Bundle(url: appURL))
+    }
+
+    private static func resolvedAppName(for appURL: URL, bundle: Bundle?) -> String {
+        if let bundle {
             if let displayName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
                !displayName.isEmpty
             {

@@ -70,17 +70,18 @@ public enum FileContentClassifier: Sendable {
     }
 
     private static func trimTrailingIncompleteUTF8(_ data: Data) -> Data {
-        let count = data.count
-        guard count > 0 else { return data }
+        guard !data.isEmpty else { return data }
 
         var trailingContinuations = 0
-        var index = count - 1
-        while trailingContinuations < 3 && index >= 0 && (data[index] & 0xC0) == 0x80 {
+        var index = data.index(before: data.endIndex)
+        while trailingContinuations < 3 && (data[index] & 0xC0) == 0x80 {
             trailingContinuations += 1
-            index -= 1
+            if index == data.startIndex {
+                return data
+            }
+            index = data.index(before: index)
         }
 
-        guard index >= 0 else { return data }
         let leadByte = data[index]
         let expectedLength: Int
         if (leadByte & 0xE0) == 0xC0 {
@@ -95,7 +96,7 @@ public enum FileContentClassifier: Sendable {
 
         let actualLength = 1 + trailingContinuations
         if actualLength < expectedLength {
-            return data.prefix(index)
+            return data[data.startIndex..<index]
         }
         return data
     }

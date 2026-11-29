@@ -7,6 +7,7 @@ final class AgentNotificationManager: NSObject, UNUserNotificationCenterDelegate
     var onSelectTerminal: ((UUID, UUID) -> Void)?
 
     private var isConfigured = false
+    private var authorizationTask: Task<Bool, Never>?
 
     private static var isBundledApp: Bool {
         Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
@@ -17,13 +18,18 @@ final class AgentNotificationManager: NSObject, UNUserNotificationCenterDelegate
         isConfigured = true
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        Self.requestAuthorization()
+        _ = ensureAuthorizationTask()
     }
 
-    private nonisolated static func requestAuthorization() {
-        Task.detached {
-            _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+    private func ensureAuthorizationTask() -> Task<Bool, Never> {
+        if let existing = authorizationTask {
+            return existing
         }
+        let task = Task.detached { () -> Bool in
+            (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
+        }
+        authorizationTask = task
+        return task
     }
 
     func post(
@@ -35,28 +41,38 @@ final class AgentNotificationManager: NSObject, UNUserNotificationCenterDelegate
         guard Self.isBundledApp else { return }
         activateIfSupported()
 
-        let content = UNMutableNotificationContent()
-        content.title = title
-        if let body, !body.isEmpty {
-            content.body = body
-        }
-        content.sound = .default
+        let authTask = ensureAuthorizationTask()
+        let identifier = "phasm-agent-\(UUID().uuidString)"
+        let workspaceIDString = workspaceID?.uuidString
+        let tabIDString = tabID?.uuidString
 
-        var userInfo: [AnyHashable: Any] = [:]
-        if let workspaceID {
-            userInfo["workspace_id"] = workspaceID.uuidString
-        }
-        if let tabID {
-            userInfo["tab_id"] = tabID.uuidString
-        }
-        content.userInfo = userInfo
+        Task { @MainActor in
+            let granted = await authTask.value
+            guard granted else { return }
 
-        let request = UNNotificationRequest(
-            identifier: "phasm-agent-\(UUID().uuidString)",
-            content: content,
-            trigger: nil
-        )
-        UNUserNotificationCenter.current().add(request)
+            let content = UNMutableNotificationContent()
+            content.title = title
+            if let body, !body.isEmpty {
+                content.body = body
+            }
+            content.sound = .default
+
+            var userInfo: [AnyHashable: Any] = [:]
+            if let workspaceIDString {
+                userInfo["workspace_id"] = workspaceIDString
+            }
+            if let tabIDString {
+                userInfo["tab_id"] = tabIDString
+            }
+            content.userInfo = userInfo
+
+            let request = UNNotificationRequest(
+                identifier: identifier,
+                content: content,
+                trigger: nil
+            )
+            try? await UNUserNotificationCenter.current().add(request)
+        }
     }
 
     nonisolated func userNotificationCenter(
@@ -76,12 +92,20 @@ final class AgentNotificationManager: NSObject, UNUserNotificationCenterDelegate
         let workspaceID = (userInfo["workspace_id"] as? String).flatMap(UUID.init(uuidString:))
         let tabID = (userInfo["tab_id"] as? String).flatMap(UUID.init(uuidString:))
 
+        let finish = SendableCompletion(completionHandler)
         Task { @MainActor [weak self] in
+            defer { finish.call() }
             NSApp.activate(ignoringOtherApps: true)
             if let workspaceID, let tabID {
                 self?.onSelectTerminal?(workspaceID, tabID)
             }
         }
-        completionHandler()
+    }
+}
+
+private final class SendableCompletion: @unchecked Sendable {
+    let call: () -> Void
+    init(_ call: @escaping () -> Void) {
+        self.call = call
     }
 }

@@ -328,12 +328,13 @@ public enum GitDiffParser {
     }
 
     private static func stripPrefixPath(_ raw: String, prefix: String) -> String {
-        if raw == "/dev/null" {
-            return raw
+        let unquoted = GitStatusParser.unquoteGitPath(raw)
+        if unquoted == "/dev/null" {
+            return unquoted
         }
-        if raw.hasPrefix(prefix) {
-            return String(raw.dropFirst(prefix.count))
+        if unquoted.hasPrefix(prefix) {
+            return String(unquoted.dropFirst(prefix.count))
         }
-        return raw
+        return unquoted
     }
 }

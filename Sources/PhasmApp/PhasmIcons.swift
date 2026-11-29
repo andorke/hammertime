@@ -9,6 +9,7 @@ enum PhasmIcons {
     }
 
     private static var cache: [CacheKey: NSImage] = [:]
+    private static var missingPaths: Set<String> = []
 
     private static let resourceBundle: Bundle = {
         if let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("Phasm_PhasmApp.bundle"),
@@ -89,8 +90,13 @@ enum PhasmIcons {
         size: CGFloat,
         isTemplate: Bool
     ) -> NSImage? {
+        let resourcePath = "\(subdirectory)/\(name)"
+        if missingPaths.contains(resourcePath) {
+            return nil
+        }
+
         let sizeSteps = max(1, Int((size * 2).rounded()))
-        let key = CacheKey(path: "\(subdirectory)/\(name)", sizeSteps: sizeSteps, isTemplate: isTemplate)
+        let key = CacheKey(path: resourcePath, sizeSteps: sizeSteps, isTemplate: isTemplate)
         if let cached = cache[key] {
             return cached
         }
@@ -99,6 +105,7 @@ enum PhasmIcons {
             ?? resourceBundle.url(forResource: name, withExtension: "svg"),
               let image = NSImage(contentsOf: url)
         else {
+            missingPaths.insert(resourcePath)
             return nil
         }
 

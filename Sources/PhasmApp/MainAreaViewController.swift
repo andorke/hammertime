@@ -802,10 +802,29 @@ final class MainTabGroupViewController: NSViewController {
     private var tabsScrollPreferredWidthConstraint: NSLayoutConstraint?
 
     private var hostedTabViews: [UUID: NSView] = [:]
+    private var pillViewsByTabID: [UUID: MainTabPillView] = [:]
+    private var renderedPillStates: [TabPillState] = []
+    private var resolvedFilePathCache: [URL: String] = [:]
     private var agents: [AgentPreset] = PhasmConfig.defaultAgents
     private var isActiveGroupState = false
     private var showActiveGroupBorderState = false
     private var lastActiveTabID: UUID?
+
+    private struct TabPillState: Equatable {
+        enum KindTag: Equatable {
+            case projectTree
+            case file(URL?)
+            case diff(staged: Bool)
+            case terminal(activity: TerminalActivityState)
+        }
+
+        let tabID: UUID
+        let title: String
+        let isDirty: Bool
+        let isActive: Bool
+        let isAgent: Bool
+        let kind: KindTag
+    }
 
     init(groupID: UUID) {
         self.groupID = groupID
@@ -1039,56 +1058,129 @@ final class MainTabGroupViewController: NSViewController {
     }
 
     private func rebuildTabs(tabs: [MainTabItem], activeTabID: UUID?, agentTouchedPaths: Set<String>) {
-        let savedScrollX = tabsScrollView.contentView.bounds.origin.x
         let activeTabChanged = (activeTabID != lastActiveTabID)
         lastActiveTabID = activeTabID
 
-        tabsStack.arrangedSubviews.forEach {
-            tabsStack.removeArrangedSubview($0)
-            $0.removeFromSuperview()
-        }
-
-        for tab in tabs {
+        let desiredStates: [TabPillState] = tabs.map { tab in
             let isAgentBadge: Bool
+            let kindTag: TabPillState.KindTag
             switch tab.kind {
             case .file:
-                if let url = tab.fileURL {
-                    isAgentBadge = agentTouchedPaths.contains(url.standardizedFileURL.resolvingSymlinksInPath().path)
+                if !agentTouchedPaths.isEmpty, let url = tab.fileURL {
+                    let standardized = url.standardizedFileURL
+                    let resolvedPath: String
+                    if let cached = resolvedFilePathCache[standardized] {
+                        resolvedPath = cached
+                    } else {
+                        let computed = standardized.resolvingSymlinksInPath().path
+                        resolvedFilePathCache[standardized] = computed
+                        resolvedPath = computed
+                    }
+                    isAgentBadge = agentTouchedPaths.contains(resolvedPath)
                 } else {
                     isAgentBadge = false
                 }
+                kindTag = .file(tab.fileURL)
             case .terminal(let session):
                 isAgentBadge = session.initialCommand != nil
-            case .diff, .projectTree:
+                kindTag = .terminal(activity: session.activity)
+            case .diff(let staged):
                 isAgentBadge = false
+                kindTag = .diff(staged: staged)
+            case .projectTree:
+                isAgentBadge = false
+                kindTag = .projectTree
             }
 
-            let pill = MainTabPillView(
-                tab: tab,
-                groupID: groupID,
+            return TabPillState(
+                tabID: tab.id,
+                title: tab.title,
+                isDirty: tab.isDirty,
                 isActive: tab.id == activeTabID,
                 isAgent: isAgentBadge,
-                onSelect: { [weak self] in
-                    guard let self else { return }
-                    self.onActivateGroup?(self.groupID)
-                    self.onSelectTab?(self.groupID, tab.id)
-                },
-                onClose: { [weak self] in
-                    guard let self else { return }
-                    self.onCloseTab?(self.groupID, tab.id)
-                }
+                kind: kindTag
             )
-            tabsStack.addArrangedSubview(pill)
         }
 
-        tabsDocView.layoutSubtreeIfNeeded()
-        tabsScrollPreferredWidthConstraint?.constant = tabsDocView.fittingSize.width
-        headerBar.layoutSubtreeIfNeeded()
+        if desiredStates == renderedPillStates {
+            if activeTabChanged, let activeTabID {
+                scrollActiveTabToVisible(activeTabID: activeTabID)
+            }
+            return
+        }
+
+        let savedScrollX = tabsScrollView.contentView.bounds.origin.x
+        let validIDs = Set(tabs.map(\.id))
+        for (tabID, pill) in pillViewsByTabID where !validIDs.contains(tabID) {
+            tabsStack.removeArrangedSubview(pill)
+            pill.removeFromSuperview()
+            pillViewsByTabID.removeValue(forKey: tabID)
+        }
+        if resolvedFilePathCache.count > max(32, tabs.count * 2) {
+            let activeFileURLs = Set(tabs.compactMap { $0.fileURL?.standardizedFileURL })
+            resolvedFilePathCache = resolvedFilePathCache.filter { activeFileURLs.contains($0.key) }
+        }
+
+        let previousOrder = renderedPillStates.map(\.tabID)
+        let desiredOrder = desiredStates.map(\.tabID)
+        let orderChanged = previousOrder != desiredOrder
+
+        for (index, (tab, state)) in zip(tabs, desiredStates).enumerated() {
+            let pill: MainTabPillView
+            if let existing = pillViewsByTabID[tab.id] {
+                existing.update(tab: tab, isActive: state.isActive, isAgent: state.isAgent)
+                pill = existing
+            } else {
+                let created = MainTabPillView(
+                    tab: tab,
+                    groupID: groupID,
+                    isActive: state.isActive,
+                    isAgent: state.isAgent,
+                    onSelect: { [weak self] in
+                        guard let self else { return }
+                        self.onActivateGroup?(self.groupID)
+                        self.onSelectTab?(self.groupID, tab.id)
+                    },
+                    onClose: { [weak self] in
+                        guard let self else { return }
+                        self.onCloseTab?(self.groupID, tab.id)
+                    }
+                )
+                pillViewsByTabID[tab.id] = created
+                pill = created
+            }
+
+            if orderChanged || pill.superview !== tabsStack {
+                let currentArranged = tabsStack.arrangedSubviews
+                if index < currentArranged.count, currentArranged[index] === pill {
+                    continue
+                }
+                if pill.superview === tabsStack {
+                    tabsStack.removeArrangedSubview(pill)
+                    pill.removeFromSuperview()
+                }
+                let insertAt = min(index, tabsStack.arrangedSubviews.count)
+                tabsStack.insertArrangedSubview(pill, at: insertAt)
+            }
+        }
+
+        renderedPillStates = desiredStates
+
+        let newWidth = tabsDocView.fittingSize.width
+        let widthChanged = abs((tabsScrollPreferredWidthConstraint?.constant ?? 0) - newWidth) > 0.5
+        if widthChanged {
+            tabsScrollPreferredWidthConstraint?.constant = newWidth
+        }
+        if orderChanged || widthChanged || activeTabChanged {
+            headerBar.layoutSubtreeIfNeeded()
+        }
 
         let maxX = max(0, tabsDocView.frame.width - tabsScrollView.contentView.bounds.width)
         let clampedX = min(max(0, savedScrollX), maxX)
-        tabsScrollView.contentView.scroll(to: NSPoint(x: clampedX, y: 0))
-        tabsScrollView.reflectScrolledClipView(tabsScrollView.contentView)
+        if abs(clampedX - tabsScrollView.contentView.bounds.origin.x) > 0.5 {
+            tabsScrollView.contentView.scroll(to: NSPoint(x: clampedX, y: 0))
+            tabsScrollView.reflectScrolledClipView(tabsScrollView.contentView)
+        }
 
         if activeTabChanged, let activeTabID {
             scrollActiveTabToVisible(activeTabID: activeTabID)
@@ -1369,17 +1461,19 @@ private final class NonHitTestableLabel: NSTextField {
 }
 
 @MainActor
-private final class MainTabPillView: NSControl, NSDraggingSource {
+private final class MainTabPillView: NSControl, NSDraggingSource, PhasmThemeRefreshable {
     let tabID: UUID
     private let groupID: UUID
-    private let tab: MainTabItem
-    private let isActive: Bool
+    private var tab: MainTabItem
+    private var isActive: Bool
+    private var isAgent: Bool
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
     private var mouseDownLocation: NSPoint?
     private var didStartDrag = false
     private let titleLabel = NonHitTestableLabel(labelText: "")
     private let kindIcon = NonHitTestableImageView()
+    private let agentBadge = NonHitTestableLabel(labelText: " Agent ")
     private let closeButton = PhasmHoverButton(
         symbolName: "xmark",
         lucideName: "x",
@@ -1389,6 +1483,10 @@ private final class MainTabPillView: NSControl, NSDraggingSource {
         cornerRadius: PhasmRadius.xs,
         toolTip: "Close Tab (Cmd+W)"
     )
+    private var closeLeadingToTitleConstraint: NSLayoutConstraint?
+    private var closeLeadingToAgentConstraint: NSLayoutConstraint?
+    private var agentLeadingConstraint: NSLayoutConstraint?
+    private var agentCenterYConstraint: NSLayoutConstraint?
     private let onSelect: () -> Void
     private let onClose: () -> Void
 
@@ -1408,6 +1506,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource {
         self.groupID = groupID
         self.tab = tab
         self.isActive = isActive
+        self.isAgent = isAgent
         self.onSelect = onSelect
         self.onClose = onClose
         super.init(frame: .zero)
@@ -1418,22 +1517,14 @@ private final class MainTabPillView: NSControl, NSDraggingSource {
 
         kindIcon.imageScaling = .scaleProportionallyDown
         kindIcon.translatesAutoresizingMaskIntoConstraints = false
-        updateKindIcon()
 
-        let dirtyPrefix = tab.isDirty ? "● " : ""
-        titleLabel.stringValue = "\(dirtyPrefix)\(tab.title)"
-        titleLabel.font = .systemFont(ofSize: 12.5, weight: isActive ? .medium : .regular)
-        titleLabel.textColor = isActive ? PhasmColors.textPrimary : PhasmColors.textSecondary
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let agentBadge = NonHitTestableLabel(labelText: " Agent ")
         agentBadge.font = .systemFont(ofSize: 9.5, weight: .semibold)
-        agentBadge.textColor = PhasmColors.accentBlue
         agentBadge.wantsLayer = true
         agentBadge.layer?.cornerRadius = 4
         agentBadge.translatesAutoresizingMaskIntoConstraints = false
-        agentBadge.isHidden = !isAgent
 
         closeButton.target = self
         closeButton.action = #selector(closeTapped)
@@ -1445,7 +1536,16 @@ private final class MainTabPillView: NSControl, NSDraggingSource {
         addSubview(agentBadge)
         addSubview(closeButton)
 
-        var constraints: [NSLayoutConstraint] = [
+        let closeToTitle = closeButton.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6)
+        let closeToAgent = closeButton.leadingAnchor.constraint(equalTo: agentBadge.trailingAnchor, constant: 6)
+        let agentLeading = agentBadge.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6)
+        let agentCenterY = agentBadge.centerYAnchor.constraint(equalTo: centerYAnchor)
+        closeLeadingToTitleConstraint = closeToTitle
+        closeLeadingToAgentConstraint = closeToAgent
+        agentLeadingConstraint = agentLeading
+        agentCenterYConstraint = agentCenterY
+
+        NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: PhasmDesign.tabPillHeight),
             kindIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: PhasmSpacing.s),
             kindIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -1459,21 +1559,43 @@ private final class MainTabPillView: NSControl, NSDraggingSource {
             closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             closeButton.widthAnchor.constraint(equalToConstant: 18),
             closeButton.heightAnchor.constraint(equalToConstant: 18),
-        ]
+        ])
 
-        if isAgent {
-            constraints.append(contentsOf: [
-                agentBadge.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
-                agentBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
-                closeButton.leadingAnchor.constraint(equalTo: agentBadge.trailingAnchor, constant: 6),
-            ])
-        } else {
-            constraints.append(
-                closeButton.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6)
-            )
+        applyState()
+    }
+
+    func update(tab: MainTabItem, isActive: Bool, isAgent: Bool) {
+        self.tab = tab
+        self.isActive = isActive
+        self.isAgent = isAgent
+        applyState()
+    }
+
+    func refreshTheme() {
+        applyState()
+    }
+
+    private func applyState() {
+        updateKindIcon()
+
+        let dirtyPrefix = tab.isDirty ? "● " : ""
+        let newTitle = "\(dirtyPrefix)\(tab.title)"
+        if titleLabel.stringValue != newTitle {
+            titleLabel.stringValue = newTitle
         }
+        titleLabel.font = .systemFont(ofSize: 12.5, weight: isActive ? .medium : .regular)
+        titleLabel.textColor = isActive ? PhasmColors.textPrimary : PhasmColors.textSecondary
 
-        NSLayoutConstraint.activate(constraints)
+        agentBadge.isHidden = !isAgent
+        agentBadge.textColor = PhasmColors.accentBlue
+        agentLeadingConstraint?.isActive = isAgent
+        agentCenterYConstraint?.isActive = isAgent
+        closeLeadingToAgentConstraint?.isActive = isAgent
+        closeLeadingToTitleConstraint?.isActive = !isAgent
+
+        closeButton.normalTintColor = PhasmColors.textTertiary
+        closeButton.hoverBackgroundColor = PhasmColors.pillHover
+
         applyAppearance(agentBadge: agentBadge)
     }
 
@@ -1637,7 +1759,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource {
 }
 
 @MainActor
-private final class MainEmptyStateView: NSView {
+private final class MainEmptyStateView: NSView, PhasmThemeRefreshable {
     var onOpenFolder: (() -> Void)?
     var onNewTerminal: (() -> Void)?
     var onQuickOpen: (() -> Void)?
@@ -1757,7 +1879,14 @@ private final class MainEmptyStateView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
+        symbolView.contentTintColor = PhasmColors.textTertiary
+        titleLabel.textColor = PhasmColors.textPrimary
+        badgeLabel.textColor = PhasmColors.textSecondary
         badgeLabel.layer?.backgroundColor = PhasmColors.pillFill.resolvedCGColor(in: self)
         badgeLabel.layer?.borderColor = PhasmColors.pillBorder.resolvedCGColor(in: self)
     }
@@ -1776,7 +1905,7 @@ private final class MainEmptyStateView: NSView {
 }
 
 @MainActor
-private final class MainBackgroundView: NSView {
+private final class MainBackgroundView: NSView, PhasmThemeRefreshable {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -1790,6 +1919,10 @@ private final class MainBackgroundView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func refreshTheme() {
         applyAppearance()
     }
 
@@ -1826,7 +1959,7 @@ private final class MainPaneSplitView: PhasmSplitView {
 }
 
 @MainActor
-private final class GroupContainerView: NSView {
+private final class GroupContainerView: NSView, PhasmThemeRefreshable {
     var onMouseDown: (() -> Void)?
     var onAppearanceChanged: (() -> Void)?
 
@@ -1837,6 +1970,10 @@ private final class GroupContainerView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        onAppearanceChanged?()
+    }
+
+    func refreshTheme() {
         onAppearanceChanged?()
     }
 }

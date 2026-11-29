@@ -7,8 +7,9 @@ enum QuickOpenMode {
 }
 
 @MainActor
-final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, PhasmThemeRefreshable {
     var onSelectFile: ((URL) -> Void)?
+    var onClose: (() -> Void)?
 
     private let modeLabel = NSTextField(labelWithString: "")
     private let searchField = NSTextField()
@@ -18,6 +19,7 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
 
     private var mode: QuickOpenMode = .projectFiles
     private var rootURL: URL?
+    private var isIndexing = false
     private var allProjectEntries: [ProjectFileEntry] = []
     private var recentEntries: [(entry: ProjectFileEntry, isAgentTouched: Bool)] = []
     private var agentTouchedPaths: Set<String> = []
@@ -59,15 +61,21 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         rootURL: URL?,
         entries: [ProjectFileEntry],
         recentAndAgentFiles: [(url: URL, isAgentTouched: Bool)],
-        agentTouchedURLs: [URL]
+        agentTouchedURLs: [URL],
+        isIndexing: Bool = false
     ) {
         self.mode = mode
         self.rootURL = rootURL?.standardizedFileURL
+        self.isIndexing = isIndexing
         self.allProjectEntries = entries
         self.agentTouchedPaths = Set(agentTouchedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
 
+        let resolvedRootPrefix: String? = self.rootURL.map { root in
+            let resolvedRoot = root.resolvingSymlinksInPath().path
+            return resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
+        }
         self.recentEntries = recentAndAgentFiles.map { item in
-            let relPath = Self.displayRelativePath(for: item.url, rootURL: self.rootURL)
+            let relPath = Self.displayRelativePath(for: item.url, resolvedRootPrefix: resolvedRootPrefix)
             let entry = ProjectFileEntry(url: item.url, relativePath: relPath)
             return (entry: entry, isAgentTouched: item.isAgentTouched)
         }
@@ -84,6 +92,7 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         }
 
         searchField.stringValue = ""
+        refreshTheme()
         applyFilter()
         positionPanel(relativeTo: parentWindow)
 
@@ -91,8 +100,42 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         window?.makeFirstResponder(searchField)
     }
 
+    func updateProjectEntries(
+        _ entries: [ProjectFileEntry],
+        for rootURL: URL? = nil,
+        isIndexing: Bool = false
+    ) {
+        if let rootURL, let currentRoot = self.rootURL,
+           rootURL.standardizedFileURL != currentRoot {
+            return
+        }
+        self.allProjectEntries = entries
+        self.isIndexing = isIndexing
+        if mode == .projectFiles {
+            applyFilter()
+        }
+    }
+
+    func refreshTheme() {
+        modeLabel.textColor = PhasmColors.textSecondary
+        searchField.textColor = PhasmColors.textPrimary
+        emptyLabel.textColor = PhasmColors.textSecondary
+        refreshPhasmThemeHierarchy(in: window?.contentView)
+        if !displayedItems.isEmpty {
+            let selected = tableView.selectedRowIndexes
+            tableView.reloadData()
+            if !selected.isEmpty {
+                tableView.selectRowIndexes(selected, byExtendingSelection: false)
+            }
+        }
+    }
+
     func closePanel() {
+        let wasVisible = window?.isVisible ?? false
         window?.orderOut(nil)
+        if wasVisible {
+            onClose?()
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -219,13 +262,7 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
 
     private func positionPanel(relativeTo parentWindow: NSWindow?) {
         guard let panel = window else { return }
-        if let parentFrame = parentWindow?.frame {
-            let x = parentFrame.midX - (panel.frame.width / 2)
-            let y = parentFrame.maxY - panel.frame.height - 90
-            panel.setFrameOrigin(NSPoint(x: x, y: max(40, y)))
-        } else {
-            panel.center()
-        }
+        PhasmFloatingPanelPositioner.position(panel, relativeTo: parentWindow, topOffset: 90)
     }
 
     private func applyFilter() {
@@ -234,13 +271,19 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         switch mode {
         case .projectFiles:
             let ranked = FuzzyMatcher.filterAndRank(query: query, entries: allProjectEntries, limit: 100)
-            displayedItems = ranked.map { entry in
-                let key = entry.url.standardizedFileURL.resolvingSymlinksInPath().path
-                return (entry: entry, isAgentTouched: agentTouchedPaths.contains(key))
+            if agentTouchedPaths.isEmpty {
+                displayedItems = ranked.map { (entry: $0, isAgentTouched: false) }
+            } else {
+                displayedItems = ranked.map { entry in
+                    let key = entry.url.standardizedFileURL.resolvingSymlinksInPath().path
+                    return (entry: entry, isAgentTouched: agentTouchedPaths.contains(key))
+                }
             }
-            emptyLabel.stringValue = allProjectEntries.isEmpty
-                ? "No project files indexed"
-                : "No matching files"
+            if allProjectEntries.isEmpty {
+                emptyLabel.stringValue = isIndexing ? "Indexing project files..." : "No project files indexed"
+            } else {
+                emptyLabel.stringValue = "No matching files"
+            }
 
         case .recentAndAgent:
             if query.isEmpty {
@@ -297,13 +340,11 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         onSelectFile?(url)
     }
 
-    private static func displayRelativePath(for url: URL, rootURL: URL?) -> String {
-        let resolvedFile = url.standardizedFileURL.resolvingSymlinksInPath().path
-        if let rootURL {
-            let resolvedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath().path
-            let prefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
-            if resolvedFile.hasPrefix(prefix) {
-                return String(resolvedFile.dropFirst(prefix.count))
+    private static func displayRelativePath(for url: URL, resolvedRootPrefix: String?) -> String {
+        if let resolvedRootPrefix {
+            let resolvedFile = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if resolvedFile.hasPrefix(resolvedRootPrefix) {
+                return String(resolvedFile.dropFirst(resolvedRootPrefix.count))
             }
         }
         return url.standardizedFileURL.path
@@ -317,7 +358,7 @@ private final class QuickOpenPanel: NSPanel {
 }
 
 @MainActor
-private final class QuickOpenResultCellView: NSView {
+private final class QuickOpenResultCellView: NSView, PhasmThemeRefreshable {
     private let iconView = NSImageView()
     private let nameLabel = NSTextField(labelWithString: "")
     private let pathLabel = NSTextField(labelWithString: "")
@@ -388,6 +429,12 @@ private final class QuickOpenResultCellView: NSView {
         nameLabel.stringValue = entry.fileName
         pathLabel.stringValue = entry.relativePath == entry.fileName ? "" : entry.relativePath
         agentDot.isHidden = !isAgentTouched
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        nameLabel.textColor = PhasmColors.textPrimary
+        pathLabel.textColor = PhasmColors.textSecondary
         agentDot.layer?.backgroundColor = PhasmColors.accentBlue.resolvedCGColor(in: self)
     }
 }

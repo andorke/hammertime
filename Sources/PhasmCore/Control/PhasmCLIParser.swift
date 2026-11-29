@@ -187,4 +187,42 @@ public enum PhasmCLIParser {
             throw PhasmCLIParseError.unknownSubcommand(subcommand)
         }
     }
+
+    public static func resolveSocketPath(
+        for command: PhasmCLICommand,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        defaultSymlinkURL: URL = ControlSocketPath.symlinkURL()
+    ) -> String? {
+        let explicitSocketPath: String?
+        let allowDefaultFallback: Bool
+
+        switch command {
+        case .hookClaude(_, let socketPath),
+             .hookAgy(_, let socketPath),
+             .hookCodex(_, let socketPath):
+            explicitSocketPath = socketPath
+            allowDefaultFallback = false
+        case .event:
+            explicitSocketPath = nil
+            allowDefaultFallback = false
+        case .open, .diff, .notify:
+            explicitSocketPath = nil
+            allowDefaultFallback = true
+        case .help, .installHooksClaude, .installHooksAgy, .installHooksCodex:
+            return nil
+        }
+
+        if let trimmedExplicit = explicitSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedExplicit.isEmpty {
+            return trimmedExplicit
+        }
+        if let envPath = environment["PHASM_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envPath.isEmpty {
+            return envPath
+        }
+        if allowDefaultFallback, FileManager.default.fileExists(atPath: defaultSymlinkURL.path) {
+            return defaultSymlinkURL.path
+        }
+        return nil
+    }
 }

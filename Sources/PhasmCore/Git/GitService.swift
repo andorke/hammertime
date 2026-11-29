@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum GitServiceError: Error, LocalizedError, Sendable, Equatable {
@@ -98,16 +99,18 @@ public actor GitService {
 
     public func discard(in repoURL: URL, path: String, isUntracked: Bool) async throws {
         if isUntracked {
-            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
+            guard !path.isEmpty else {
                 throw GitServiceError.invalidOutput("Path cannot be empty.")
+            }
+            guard !path.hasPrefix("/") else {
+                throw GitServiceError.invalidOutput("Cannot discard path outside repository: \(path)")
             }
 
             let resolvedRoot = repoURL.resolvingSymlinksInPath().standardizedFileURL
             let rootPath = resolvedRoot.path
             let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
 
-            let candidateURL = resolvedRoot.appendingPathComponent(trimmed).standardizedFileURL
+            let candidateURL = resolvedRoot.appendingPathComponent(path).standardizedFileURL
             let resolvedCandidateURL = candidateURL.resolvingSymlinksInPath().standardizedFileURL
 
             guard candidateURL.path.hasPrefix(rootPrefix),
@@ -192,15 +195,13 @@ public actor GitService {
     }
 
     public func switchBranch(in repoURL: URL, name: String) async throws {
-        _ = try await runGit(["switch", name], in: repoURL)
+        let validated = try validateBranchName(name)
+        _ = try await runGit(["switch", validated], in: repoURL)
     }
 
     public func createBranch(in repoURL: URL, name: String) async throws {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw GitServiceError.invalidOutput("Branch name cannot be empty.")
-        }
-        _ = try await runGit(["switch", "-c", trimmed], in: repoURL)
+        let validated = try validateBranchName(name)
+        _ = try await runGit(["switch", "-c", validated], in: repoURL)
     }
 
     public func stashList(in repoURL: URL) async throws -> [GitStashEntry] {
@@ -232,26 +233,42 @@ public actor GitService {
         if let reference {
             let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
-                args.append(trimmed)
+                args.append(try validateStashReference(trimmed))
             }
         }
         _ = try await runGit(args, in: repoURL)
     }
 
     public func stashApply(in repoURL: URL, reference: String) async throws {
-        let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw GitServiceError.invalidOutput("Stash reference cannot be empty.")
-        }
-        _ = try await runGit(["stash", "apply", trimmed], in: repoURL)
+        let validated = try validateStashReference(reference)
+        _ = try await runGit(["stash", "apply", validated], in: repoURL)
     }
 
     public func stashDrop(in repoURL: URL, reference: String) async throws {
+        let validated = try validateStashReference(reference)
+        _ = try await runGit(["stash", "drop", validated], in: repoURL)
+    }
+
+    private func validateBranchName(_ name: String) throws -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw GitServiceError.invalidOutput("Branch name cannot be empty.")
+        }
+        guard !trimmed.hasPrefix("-") else {
+            throw GitServiceError.invalidOutput("Invalid branch name: \(trimmed)")
+        }
+        return trimmed
+    }
+
+    private func validateStashReference(_ reference: String) throws -> String {
         let trimmed = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw GitServiceError.invalidOutput("Stash reference cannot be empty.")
         }
-        _ = try await runGit(["stash", "drop", trimmed], in: repoURL)
+        guard !trimmed.hasPrefix("-"), trimmed.wholeMatch(of: /^stash@\{\d+\}$/) != nil else {
+            throw GitServiceError.invalidOutput("Invalid stash reference: \(trimmed)")
+        }
+        return trimmed
     }
 
     private struct CommandOutput: Sendable {
@@ -272,7 +289,7 @@ public actor GitService {
         let output: CommandOutput = try await withCheckedThrowingContinuation { continuation in
             let process = Process()
             process.executableURL = executableURL
-            process.arguments = arguments
+            process.arguments = ["-c", "core.quotePath=false"] + arguments
             process.currentDirectoryURL = workingDir
 
             var env = ProcessInfo.processInfo.environment
@@ -285,8 +302,12 @@ public actor GitService {
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
 
-            let stdinPipe = Pipe()
-            process.standardInput = stdinPipe
+            let stdinPipe: Pipe? = stdinData != nil ? Pipe() : nil
+            if let stdinPipe {
+                process.standardInput = stdinPipe
+            } else {
+                process.standardInput = FileHandle.nullDevice
+            }
 
             final class DataBox: @unchecked Sendable {
                 var stdout = Data()
@@ -297,39 +318,56 @@ public actor GitService {
             let ioGroup = DispatchGroup()
 
             ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.stdout = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                ioGroup.leave()
-            }
-
             ioGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.stderr = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                ioGroup.leave()
-            }
 
             process.terminationHandler = { finishedProcess in
-                ioGroup.wait()
-                let stdout = String(data: box.stdout, encoding: .utf8) ?? ""
-                let stderr = String(data: box.stderr, encoding: .utf8) ?? ""
-                continuation.resume(
-                    returning: CommandOutput(
-                        stdout: stdout,
-                        stderr: stderr,
-                        exitCode: finishedProcess.terminationStatus
+                let exitCode = finishedProcess.terminationStatus
+                ioGroup.notify(queue: .global(qos: .userInitiated)) {
+                    let stdout = String(data: box.stdout, encoding: .utf8) ?? ""
+                    let stderr = String(data: box.stderr, encoding: .utf8) ?? ""
+                    continuation.resume(
+                        returning: CommandOutput(
+                            stdout: stdout,
+                            stderr: stderr,
+                            exitCode: exitCode
+                        )
                     )
-                )
+                }
             }
 
             do {
                 try process.run()
-                if let stdinData {
-                    stdinPipe.fileHandleForWriting.write(stdinData)
-                }
-                try? stdinPipe.fileHandleForWriting.close()
             } catch {
-                try? stdinPipe.fileHandleForWriting.close()
+                ioGroup.leave()
+                ioGroup.leave()
+                try? stdoutPipe.fileHandleForReading.close()
+                try? stdoutPipe.fileHandleForWriting.close()
+                try? stderrPipe.fileHandleForReading.close()
+                try? stderrPipe.fileHandleForWriting.close()
+                try? stdinPipe?.fileHandleForReading.close()
+                try? stdinPipe?.fileHandleForWriting.close()
                 continuation.resume(throwing: error)
+                return
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.stdout = (try? stdoutPipe.fileHandleForReading.readToEnd()) ?? Data()
+                try? stdoutPipe.fileHandleForReading.close()
+                ioGroup.leave()
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.stderr = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
+                try? stderrPipe.fileHandleForReading.close()
+                ioGroup.leave()
+            }
+
+            if let stdinData, let stdinPipe {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                    try? stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
+                    try? stdinPipe.fileHandleForWriting.close()
+                }
             }
         }
 

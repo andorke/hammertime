@@ -21,11 +21,15 @@ public enum ProjectFileIndex {
     ) -> [ProjectFileEntry] {
         guard limit > 0 else { return [] }
         let standardizedRoot = rootURL.standardizedFileURL
+        let standardizedPath = standardizedRoot.path
+        let standardizedPrefix = standardizedPath.hasSuffix("/") ? standardizedPath : standardizedPath + "/"
         let resolvedRootPath = standardizedRoot.resolvingSymlinksInPath().path
-        let prefix = resolvedRootPath.hasSuffix("/") ? resolvedRootPath : resolvedRootPath + "/"
+        let resolvedPrefix = resolvedRootPath.hasSuffix("/") ? resolvedRootPath : resolvedRootPath + "/"
 
-        let keys: [URLResourceKey] = [.isDirectoryKey, .nameKey]
-        guard let enumerator = FileManager.default.enumerator(
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .nameKey]
+        let keySet = Set(keys)
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
             at: standardizedRoot,
             includingPropertiesForKeys: keys,
             options: [],
@@ -36,9 +40,10 @@ public enum ProjectFileIndex {
 
         var entries: [ProjectFileEntry] = []
         for case let itemURL as URL in enumerator {
-            let values = try? itemURL.resourceValues(forKeys: Set(keys))
+            let values = try? itemURL.resourceValues(forKeys: keySet)
             let name = values?.name ?? itemURL.lastPathComponent
             let isDirectory = values?.isDirectory ?? false
+            let isSymbolicLink = values?.isSymbolicLink ?? false
 
             if ignoredNames.contains(name) {
                 if isDirectory {
@@ -51,10 +56,20 @@ public enum ProjectFileIndex {
                 continue
             }
 
-            let resolvedPath = itemURL.resolvingSymlinksInPath().path
+            if isSymbolicLink {
+                var targetIsDirectory: ObjCBool = false
+                let targetExists = fm.fileExists(atPath: itemURL.path, isDirectory: &targetIsDirectory)
+                if !targetExists || targetIsDirectory.boolValue {
+                    continue
+                }
+            }
+
+            let itemPath = itemURL.standardizedFileURL.path
             let relativePath: String
-            if resolvedPath.hasPrefix(prefix) {
-                relativePath = String(resolvedPath.dropFirst(prefix.count))
+            if itemPath.hasPrefix(standardizedPrefix) {
+                relativePath = String(itemPath.dropFirst(standardizedPrefix.count))
+            } else if itemPath.hasPrefix(resolvedPrefix) {
+                relativePath = String(itemPath.dropFirst(resolvedPrefix.count))
             } else {
                 relativePath = name
             }
@@ -82,80 +97,80 @@ public enum ProjectFileIndex {
 }
 
 public enum FuzzyMatcher {
+    private struct PreparedQuery {
+        let raw: String
+        let isASCII: Bool
+        let asciiBytes: [UInt8]
+        let asciiLowerBytes: [UInt8]
+        let chars: [Character]
+        let lowerChars: [Character]
+
+        init?(_ query: String) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            self.raw = trimmed
+            let utf8 = Array(trimmed.utf8)
+            let ascii = utf8.allSatisfy { $0 < 128 }
+            self.isASCII = ascii
+            if ascii {
+                self.asciiBytes = utf8
+                self.asciiLowerBytes = utf8.map(FuzzyMatcher.asciiLower)
+                self.chars = []
+                self.lowerChars = []
+            } else {
+                self.asciiBytes = []
+                self.asciiLowerBytes = []
+                let chars = Array(trimmed)
+                self.chars = chars
+                self.lowerChars = chars.map { Character($0.lowercased()) }
+            }
+        }
+    }
+
     public static func score(query: String, candidate: String) -> Int? {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return 0 }
-
-        let queryChars = Array(trimmed)
-        let candidateChars = Array(candidate)
-        let qCount = queryChars.count
-        let cCount = candidateChars.count
-        guard qCount <= cCount else { return nil }
-
-        let queryLower = queryChars.map { Character($0.lowercased()) }
-        let candidateLower = candidateChars.map { Character($0.lowercased()) }
-
-        guard isSubsequence(queryLower, in: candidateLower) else { return nil }
-
-        if candidate.caseInsensitiveCompare(trimmed) == .orderedSame {
-            return 10_000 + (candidate == trimmed ? 100 : 0)
-        }
-
-        let boundaryBonuses = computeBoundaryBonuses(for: candidateChars)
-        let negInf = Int.min / 4
-
-        // DP over (query index, candidate index, whether previous char was matched consecutively)
-        var prevMatch = [Int](repeating: negInf, count: cCount)
-        var prevBest = [Int](repeating: negInf, count: cCount)
-
-        for c in 0..<cCount {
-            if candidateLower[c] == queryLower[0] {
-                var val = 10 + boundaryBonuses[c]
-                if candidateChars[c] == queryChars[0] { val += 4 }
-                if c == 0 { val += 20 }
-                val -= c // prefer earlier match
-                prevMatch[c] = val
-            }
-            prevBest[c] = c == 0 ? prevMatch[0] : max(prevBest[c - 1], prevMatch[c])
-        }
-
-        for q in 1..<qCount {
-            var currMatch = [Int](repeating: negInf, count: cCount)
-            var currBest = [Int](repeating: negInf, count: cCount)
-
-            for c in q..<cCount {
-                if candidateLower[c] == queryLower[q] {
-                    let exactCase = candidateChars[c] == queryChars[q] ? 4 : 0
-                    let fromConsecutive = prevMatch[c - 1] > negInf
-                        ? prevMatch[c - 1] + 22 + boundaryBonuses[c] + exactCase
-                        : negInf
-                    let fromGap = prevBest[c - 1] > negInf
-                        ? prevBest[c - 1] + 5 + boundaryBonuses[c] + exactCase
-                        : negInf
-                    currMatch[c] = max(fromConsecutive, fromGap)
-                }
-                currBest[c] = max(currBest[c - 1], currMatch[c])
-            }
-
-            prevMatch = currMatch
-            prevBest = currBest
-        }
-
-        guard let bestEndScore = prevBest.last, bestEndScore > negInf else {
-            return nil
-        }
-
-        // Prefix bonus and slight length penalty to prefer concise filenames
-        var finalScore = bestEndScore - (cCount / 4)
-        if candidateLower.starts(with: queryLower) {
-            finalScore += 45
-        }
-        return finalScore
+        guard let prepared = PreparedQuery(query) else { return 0 }
+        return score(prepared: prepared, candidate: candidate)
     }
 
     public static func score(query: String, entry: ProjectFileEntry) -> Int? {
-        let fileNameScore = score(query: query, candidate: entry.fileName).map { $0 + 30 }
-        let pathScore = score(query: query, candidate: entry.relativePath)
+        guard let prepared = PreparedQuery(query) else { return 30 }
+        return score(prepared: prepared, entry: entry)
+    }
+
+    public static func filterAndRank(
+        query: String,
+        entries: [ProjectFileEntry],
+        limit: Int = 100
+    ) -> [ProjectFileEntry] {
+        guard limit > 0 else { return [] }
+        guard let prepared = PreparedQuery(query) else {
+            return Array(entries.prefix(limit))
+        }
+
+        var scored: [(entry: ProjectFileEntry, score: Int)] = []
+        scored.reserveCapacity(min(entries.count, limit * 2))
+        for entry in entries {
+            if let s = score(prepared: prepared, entry: entry) {
+                scored.append((entry, s))
+            }
+        }
+
+        scored.sort { lhs, rhs in
+            if lhs.score != rhs.score {
+                return lhs.score > rhs.score
+            }
+            if lhs.entry.fileName.count != rhs.entry.fileName.count {
+                return lhs.entry.fileName.count < rhs.entry.fileName.count
+            }
+            return lhs.entry.relativePath.localizedCaseInsensitiveCompare(rhs.entry.relativePath) == .orderedAscending
+        }
+
+        return scored.prefix(limit).map(\.entry)
+    }
+
+    private static func score(prepared: PreparedQuery, entry: ProjectFileEntry) -> Int? {
+        let fileNameScore = score(prepared: prepared, candidate: entry.fileName).map { $0 + 30 }
+        let pathScore = score(prepared: prepared, candidate: entry.relativePath)
 
         switch (fileNameScore, pathScore) {
         case (.some(let f), .some(let p)):
@@ -169,33 +184,203 @@ public enum FuzzyMatcher {
         }
     }
 
-    public static func filterAndRank(
-        query: String,
-        entries: [ProjectFileEntry],
-        limit: Int = 100
-    ) -> [ProjectFileEntry] {
-        guard limit > 0 else { return [] }
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return Array(entries.prefix(limit))
+    private static func score(prepared: PreparedQuery, candidate: String) -> Int? {
+        if prepared.isASCII && candidate.utf8.allSatisfy({ $0 < 128 }) {
+            return scoreASCII(prepared: prepared, candidate: candidate)
         }
+        return scoreUnicode(prepared: prepared, candidate: candidate)
+    }
 
-        let scored: [(entry: ProjectFileEntry, score: Int)] = entries.compactMap { entry in
-            guard let s = score(query: trimmed, entry: entry) else { return nil }
-            return (entry, s)
-        }
+    private static func scoreASCII(prepared: PreparedQuery, candidate: String) -> Int? {
+        let qBytes = prepared.asciiBytes
+        let qLower = prepared.asciiLowerBytes
+        let qCount = qLower.count
+        let cCount = candidate.utf8.count
+        guard qCount <= cCount else { return nil }
 
-        let sorted = scored.sorted { lhs, rhs in
-            if lhs.score != rhs.score {
-                return lhs.score > rhs.score
+        // Fast subsequence pre-check with zero heap allocations.
+        var qIdx = 0
+        for byte in candidate.utf8 {
+            if asciiLower(byte) == qLower[qIdx] {
+                qIdx += 1
+                if qIdx == qCount { break }
             }
-            if lhs.entry.fileName.count != rhs.entry.fileName.count {
-                return lhs.entry.fileName.count < rhs.entry.fileName.count
+        }
+        guard qIdx == qCount else { return nil }
+
+        if qCount == cCount {
+            var exactCase = true
+            var allLowerEqual = true
+            var i = 0
+            for byte in candidate.utf8 {
+                if byte != qBytes[i] { exactCase = false }
+                if asciiLower(byte) != qLower[i] {
+                    allLowerEqual = false
+                    break
+                }
+                i += 1
             }
-            return lhs.entry.relativePath.localizedCaseInsensitiveCompare(rhs.entry.relativePath) == .orderedAscending
+            if allLowerEqual {
+                return 10_000 + (exactCase ? 100 : 0)
+            }
         }
 
-        return Array(sorted.prefix(limit).map(\.entry))
+        let cBytes = Array(candidate.utf8)
+        let boundaryBonuses = computeASCIIBoundaryBonuses(for: cBytes)
+        let negInf = Int.min / 4
+
+        var prevMatch = [Int](repeating: negInf, count: cCount)
+        var prevBest = [Int](repeating: negInf, count: cCount)
+        var currMatch = [Int](repeating: negInf, count: cCount)
+        var currBest = [Int](repeating: negInf, count: cCount)
+
+        for c in 0..<cCount {
+            if asciiLower(cBytes[c]) == qLower[0] {
+                var val = 10 + boundaryBonuses[c]
+                if cBytes[c] == qBytes[0] { val += 4 }
+                if c == 0 { val += 20 }
+                val -= c
+                prevMatch[c] = val
+            }
+            prevBest[c] = c == 0 ? prevMatch[0] : max(prevBest[c - 1], prevMatch[c])
+        }
+
+        for q in 1..<qCount {
+            for c in 0..<q {
+                currMatch[c] = negInf
+                currBest[c] = negInf
+            }
+            let qChar = qBytes[q]
+            let qLow = qLower[q]
+            for c in q..<cCount {
+                if asciiLower(cBytes[c]) == qLow {
+                    let exactCase = cBytes[c] == qChar ? 4 : 0
+                    let fromConsecutive = prevMatch[c - 1] > negInf
+                        ? prevMatch[c - 1] + 22 + boundaryBonuses[c] + exactCase
+                        : negInf
+                    let fromGap = prevBest[c - 1] > negInf
+                        ? prevBest[c - 1] + 5 + boundaryBonuses[c] + exactCase
+                        : negInf
+                    currMatch[c] = max(fromConsecutive, fromGap)
+                } else {
+                    currMatch[c] = negInf
+                }
+                currBest[c] = max(currBest[c - 1], currMatch[c])
+            }
+            swap(&prevMatch, &currMatch)
+            swap(&prevBest, &currBest)
+        }
+
+        guard let bestEndScore = prevBest.last, bestEndScore > negInf else {
+            return nil
+        }
+
+        var finalScore = bestEndScore - (cCount / 4)
+        var startsWithQuery = true
+        for i in 0..<qCount where asciiLower(cBytes[i]) != qLower[i] {
+            startsWithQuery = false
+            break
+        }
+        if startsWithQuery {
+            finalScore += 45
+        }
+        return finalScore
+    }
+
+    private static func scoreUnicode(prepared: PreparedQuery, candidate: String) -> Int? {
+        let queryChars = prepared.isASCII ? Array(prepared.raw) : prepared.chars
+        let queryLower = prepared.isASCII ? queryChars.map { Character($0.lowercased()) } : prepared.lowerChars
+        let candidateChars = Array(candidate)
+        let qCount = queryChars.count
+        let cCount = candidateChars.count
+        guard qCount <= cCount else { return nil }
+
+        let candidateLower = candidateChars.map { Character($0.lowercased()) }
+        guard isSubsequence(queryLower, in: candidateLower) else { return nil }
+
+        if candidate.caseInsensitiveCompare(prepared.raw) == .orderedSame {
+            return 10_000 + (candidate == prepared.raw ? 100 : 0)
+        }
+
+        let boundaryBonuses = computeBoundaryBonuses(for: candidateChars)
+        let negInf = Int.min / 4
+
+        var prevMatch = [Int](repeating: negInf, count: cCount)
+        var prevBest = [Int](repeating: negInf, count: cCount)
+        var currMatch = [Int](repeating: negInf, count: cCount)
+        var currBest = [Int](repeating: negInf, count: cCount)
+
+        for c in 0..<cCount {
+            if candidateLower[c] == queryLower[0] {
+                var val = 10 + boundaryBonuses[c]
+                if candidateChars[c] == queryChars[0] { val += 4 }
+                if c == 0 { val += 20 }
+                val -= c
+                prevMatch[c] = val
+            }
+            prevBest[c] = c == 0 ? prevMatch[0] : max(prevBest[c - 1], prevMatch[c])
+        }
+
+        for q in 1..<qCount {
+            for c in 0..<q {
+                currMatch[c] = negInf
+                currBest[c] = negInf
+            }
+            for c in q..<cCount {
+                if candidateLower[c] == queryLower[q] {
+                    let exactCase = candidateChars[c] == queryChars[q] ? 4 : 0
+                    let fromConsecutive = prevMatch[c - 1] > negInf
+                        ? prevMatch[c - 1] + 22 + boundaryBonuses[c] + exactCase
+                        : negInf
+                    let fromGap = prevBest[c - 1] > negInf
+                        ? prevBest[c - 1] + 5 + boundaryBonuses[c] + exactCase
+                        : negInf
+                    currMatch[c] = max(fromConsecutive, fromGap)
+                } else {
+                    currMatch[c] = negInf
+                }
+                currBest[c] = max(currBest[c - 1], currMatch[c])
+            }
+            swap(&prevMatch, &currMatch)
+            swap(&prevBest, &currBest)
+        }
+
+        guard let bestEndScore = prevBest.last, bestEndScore > negInf else {
+            return nil
+        }
+
+        var finalScore = bestEndScore - (cCount / 4)
+        if candidateLower.starts(with: queryLower) {
+            finalScore += 45
+        }
+        return finalScore
+    }
+
+    @inline(__always)
+    private static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+    }
+
+    private static func computeASCIIBoundaryBonuses(for bytes: [UInt8]) -> [Int] {
+        var bonuses = [Int](repeating: 0, count: bytes.count)
+        for i in bytes.indices {
+            if i == 0 {
+                bonuses[i] = 28
+                continue
+            }
+            let prev = bytes[i - 1]
+            let curr = bytes[i]
+            if prev == 47 { // '/'
+                bonuses[i] = 28
+            } else if prev == 95 || prev == 45 || prev == 46 || prev == 32 { // '_', '-', '.', ' '
+                bonuses[i] = 22
+            } else if (prev >= 97 && prev <= 122) && (curr >= 65 && curr <= 90) { // lower -> upper
+                bonuses[i] = 20
+            } else if !(prev >= 48 && prev <= 57) && (curr >= 48 && curr <= 57) { // non-digit -> digit
+                bonuses[i] = 14
+            }
+        }
+        return bonuses
     }
 
     private static func isSubsequence(_ needle: [Character], in haystack: [Character]) -> Bool {

@@ -36,23 +36,48 @@ public enum ControlSocketError: Error, LocalizedError, Sendable {
 public final class ControlSocketServer: @unchecked Sendable {
     public let socketURL: URL
     public let symlinkURL: URL?
+    public let maxConcurrentConnections: Int
 
+    private static let ioQueueKey = DispatchSpecificKey<UInt8>()
     private let handler: @Sendable (ControlRequest) async -> ControlResponse
     private let acceptQueue = DispatchQueue(label: "com.phasm.control.accept", qos: .userInitiated)
     private let ioQueue = DispatchQueue(label: "com.phasm.control.io", qos: .userInitiated, attributes: .concurrent)
+    private let connectionSemaphore: DispatchSemaphore
     private let lock = NSLock()
     private var listenFD: Int32 = -1
     private var readSource: DispatchSourceRead?
     private var isRunning = false
+    private var _onBeforeWriteResponse: (@Sendable () -> Void)?
+
+    var onBeforeWriteResponse: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onBeforeWriteResponse
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _onBeforeWriteResponse = newValue
+        }
+    }
+
+    static var isOnIOQueue: Bool {
+        DispatchQueue.getSpecific(key: ioQueueKey) == 1
+    }
 
     public init(
         socketURL: URL = ControlSocketPath.socketURL(),
         symlinkURL: URL? = ControlSocketPath.symlinkURL(),
+        maxConcurrentConnections: Int = 16,
         handler: @escaping @Sendable (ControlRequest) async -> ControlResponse
     ) {
         self.socketURL = socketURL.standardizedFileURL
         self.symlinkURL = symlinkURL?.standardizedFileURL
+        self.maxConcurrentConnections = max(1, maxConcurrentConnections)
+        self.connectionSemaphore = DispatchSemaphore(value: self.maxConcurrentConnections)
         self.handler = handler
+        self.ioQueue.setSpecific(key: Self.ioQueueKey, value: 1)
     }
 
     deinit {
@@ -65,7 +90,12 @@ public final class ControlSocketServer: @unchecked Sendable {
         guard !isRunning else { return }
 
         let parentDir = socketURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: parentDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        chmod(parentDir.path, 0o700)
 
         let path = socketURL.path
         var addr = sockaddr_un()
@@ -123,10 +153,13 @@ public final class ControlSocketServer: @unchecked Sendable {
 
         if let symlinkURL {
             let linkPath = symlinkURL.path
+            let linkDir = symlinkURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(
-                at: symlinkURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
+                at: linkDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
             )
+            chmod(linkDir.path, 0o700)
             unlink(linkPath)
             _ = Darwin.symlink(path, linkPath)
         }
@@ -190,29 +223,53 @@ public final class ControlSocketServer: @unchecked Sendable {
                 break
             }
 
-            let clientFlags = fcntl(clientFD, F_GETFL, 0)
-            if clientFlags >= 0, (clientFlags & O_NONBLOCK) != 0 {
-                _ = fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+            guard Self.isAuthorizedPeer(clientFD) else {
+                Darwin.close(clientFD)
+                continue
             }
 
-            var one: Int32 = 1
-            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            Self.setSocketTimeout(clientFD, seconds: 2.0)
+            enqueueAcceptedClient(clientFD)
+        }
+    }
 
-            let handler = self.handler
-            ioQueue.async {
-                Self.handleClientConnection(clientFD, handler: handler)
-            }
+    func enqueueAcceptedClient(_ clientFD: Int32) {
+        let clientFlags = fcntl(clientFD, F_GETFL, 0)
+        if clientFlags >= 0, (clientFlags & O_NONBLOCK) != 0 {
+            _ = fcntl(clientFD, F_SETFL, clientFlags & ~O_NONBLOCK)
+        }
+
+        var one: Int32 = 1
+        setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        Self.setSocketTimeout(clientFD, seconds: 2.0)
+
+        connectionSemaphore.wait()
+        let handler = self.handler
+        let ioQueue = self.ioQueue
+        let semaphore = self.connectionSemaphore
+        let beforeWrite = self.onBeforeWriteResponse
+        ioQueue.async {
+            Self.handleClientConnection(
+                clientFD,
+                handler: handler,
+                ioQueue: ioQueue,
+                semaphore: semaphore,
+                onBeforeWriteResponse: beforeWrite
+            )
         }
     }
 
     private static func handleClientConnection(
         _ clientFD: Int32,
-        handler: @escaping @Sendable (ControlRequest) async -> ControlResponse
+        handler: @escaping @Sendable (ControlRequest) async -> ControlResponse,
+        ioQueue: DispatchQueue,
+        semaphore: DispatchSemaphore,
+        onBeforeWriteResponse: (@Sendable () -> Void)?
     ) {
         guard let lineData = readLine(from: clientFD, maxBytes: 65_536) else {
+            onBeforeWriteResponse?()
             writeResponse(.failure("empty or unreadable request"), to: clientFD)
             Darwin.close(clientFD)
+            semaphore.signal()
             return
         }
 
@@ -220,15 +277,21 @@ public final class ControlSocketServer: @unchecked Sendable {
         do {
             request = try JSONDecoder().decode(ControlRequest.self, from: lineData)
         } catch {
+            onBeforeWriteResponse?()
             writeResponse(.failure("invalid request: \(error.localizedDescription)"), to: clientFD)
             Darwin.close(clientFD)
+            semaphore.signal()
             return
         }
 
         Task {
             let response = await handler(request)
-            writeResponse(response, to: clientFD)
-            Darwin.close(clientFD)
+            ioQueue.async {
+                onBeforeWriteResponse?()
+                writeResponse(response, to: clientFD)
+                Darwin.close(clientFD)
+                semaphore.signal()
+            }
         }
     }
 
@@ -273,6 +336,15 @@ public final class ControlSocketServer: @unchecked Sendable {
                 totalSent += written
             }
         }
+    }
+
+    static func isAuthorizedPeer(_ fd: Int32, expectedUID: uid_t = geteuid()) -> Bool {
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard getpeereid(fd, &peerUID, &peerGID) == 0 else {
+            return false
+        }
+        return peerUID == expectedUID
     }
 
     static func setSocketTimeout(_ fd: Int32, seconds: Double) {

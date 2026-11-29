@@ -427,4 +427,116 @@ struct PluginTests {
             #expect(result.stdout == "hello\n")
         }
     }
+
+    @Test("PluginActionService omits unsafe agent.env keys from agentLaunchCommand")
+    func omitsUnsafeAgentEnvKeysFromAgentLaunchCommand() {
+        let agent = AgentPreset(
+            id: "custom",
+            name: "Custom",
+            command: "my-agent",
+            env: [
+                "SAFE_KEY_1": "ok",
+                "_PRIVATE": "yes",
+                "1INVALID": "bad",
+                "FOO;rm -rf /": "bad",
+                "A B": "bad",
+                "": "bad",
+                "BAD-DASH": "bad",
+                "$(id)": "bad",
+            ]
+        )
+
+        let cmd = PluginActionService.agentLaunchCommand(for: agent)
+        #expect(cmd == "SAFE_KEY_1=ok _PRIVATE=yes my-agent")
+
+        let onlyUnsafe = AgentPreset(
+            id: "unsafe",
+            name: "Unsafe",
+            command: "my-agent",
+            env: ["FOO;echo pwn": "1", "9NOPE": "2"]
+        )
+        #expect(PluginActionService.agentLaunchCommand(for: onlyUnsafe) == "my-agent")
+    }
+
+    @Test("PluginActionService terminates child process promptly when background task is cancelled")
+    func terminatesChildProcessPromptlyWhenTaskIsCancelled() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let action = PluginAction(
+            id: "sleep-cancel",
+            name: "Sleep Cancel",
+            command: "/bin/sleep",
+            args: ["10"]
+        )
+        let context = PluginActionContextData(workspaceRoot: root)
+
+        let start = Date()
+        let task = Task {
+            try await PluginActionService.runBackground(
+                action: action,
+                context: context,
+                timeoutSeconds: 3
+            )
+        }
+
+        try await Task.sleep(for: .milliseconds(150))
+        task.cancel()
+
+        var caughtCancellation = false
+        do {
+            _ = try await task.value
+            Issue.record("Expected cancellation error")
+        } catch is CancellationError {
+            caughtCancellation = true
+        } catch {
+            Issue.record("Expected CancellationError, got \(error)")
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        #expect(caughtCancellation)
+        #expect(elapsed < 1.5)
+    }
+
+    @Test("Later config layer overrides plugin formatter by explicit name without duplicating")
+    func laterLayerOverridesPluginFormatterByExplicitNameWithoutDuplicating() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let globalPluginsDir = root.appendingPathComponent("global-plugins", isDirectory: true)
+        let globalPlugin = globalPluginsDir.appendingPathComponent("01-base", isDirectory: true)
+        let projectRoot = root.appendingPathComponent("workspace", isDirectory: true)
+        let projectPlugin = projectRoot.appendingPathComponent(".phasm/plugins/01-proj", isDirectory: true)
+
+        for dir in [globalPlugin, projectPlugin] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        try """
+        [[formatters]]
+        id = "swift-fmt-id"
+        name = "SwiftFmt"
+        extensions = ["swift"]
+        command = "swift-format-v1"
+        """.write(to: globalPlugin.appendingPathComponent("plugin.toml"), atomically: true, encoding: .utf8)
+
+        try """
+        [[formatters]]
+        name = "SwiftFmt"
+        extensions = ["swift"]
+        command = "swift-format-v2"
+        """.write(to: projectPlugin.appendingPathComponent("plugin.toml"), atomically: true, encoding: .utf8)
+
+        let config = PhasmConfigLoader.load(
+            globalURL: nil,
+            globalPluginsDirectory: globalPluginsDir,
+            projectRoot: projectRoot
+        )
+
+        #expect(config.formatters.count == 1)
+        let fmt = try #require(config.formatters.first)
+        #expect(fmt.id == "swift-fmt-id")
+        #expect(fmt.name == "SwiftFmt")
+        #expect(fmt.command == "swift-format-v2")
+    }
 }

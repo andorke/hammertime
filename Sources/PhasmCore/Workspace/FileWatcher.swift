@@ -42,30 +42,38 @@ public final class FileWatcher: @unchecked Sendable {
 
     public let rootURL: URL
     public let debounceInterval: TimeInterval
+    public let maxCoalesceInterval: TimeInterval
 
     private let onChange: @Sendable ([URL]) -> Void
     private let onGitMetadataChange: (@Sendable () -> Void)?
     private let queue = DispatchQueue(label: "com.phasm.filewatcher")
+    private let callbackQueue = DispatchQueue(label: "com.phasm.filewatcher.callback")
+    private let queueKey = DispatchSpecificKey<Void>()
     private var stream: FSEventStreamRef?
     private var pendingURLs: Set<URL> = []
     private var hasPendingGitMetadataChange = false
     private var debounceWorkItem: DispatchWorkItem?
+    private var firstPendingEventTime: DispatchTime?
     private var isRunning = false
 
     public init(
         rootURL: URL,
         debounceInterval: TimeInterval = 0.15,
+        maxCoalesceInterval: TimeInterval = 1.0,
         onGitMetadataChange: (@Sendable () -> Void)? = nil,
         onChange: @escaping @Sendable ([URL]) -> Void
     ) {
         self.rootURL = rootURL.standardizedFileURL
-        self.debounceInterval = max(0, debounceInterval)
+        let clampedDebounce = max(0, debounceInterval)
+        self.debounceInterval = clampedDebounce
+        self.maxCoalesceInterval = max(clampedDebounce, maxCoalesceInterval)
         self.onGitMetadataChange = onGitMetadataChange
         self.onChange = onChange
+        self.queue.setSpecific(key: queueKey, value: ())
     }
 
     deinit {
-        stop()
+        stopOnQueue()
     }
 
     public static func shouldIgnore(path: String) -> Bool {
@@ -183,22 +191,37 @@ public final class FileWatcher: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.sync {
-            debounceWorkItem?.cancel()
-            debounceWorkItem = nil
-            pendingURLs.removeAll()
-            hasPendingGitMetadataChange = false
-
-            guard let activeStream = stream else {
-                isRunning = false
-                return
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            stopOnQueue()
+        } else {
+            queue.sync {
+                stopOnQueue()
             }
+        }
+    }
 
-            FSEventStreamStop(activeStream)
-            FSEventStreamInvalidate(activeStream)
-            FSEventStreamRelease(activeStream)
-            stream = nil
+    private func stopOnQueue() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        firstPendingEventTime = nil
+        pendingURLs.removeAll()
+        hasPendingGitMetadataChange = false
+
+        guard let activeStream = stream else {
             isRunning = false
+            return
+        }
+
+        FSEventStreamStop(activeStream)
+        FSEventStreamInvalidate(activeStream)
+        FSEventStreamRelease(activeStream)
+        stream = nil
+        isRunning = false
+    }
+
+    internal func simulateEvents(paths: [String]) {
+        queue.async { [weak self] in
+            self?.enqueue(paths: paths)
         }
     }
 
@@ -216,25 +239,45 @@ public final class FileWatcher: @unchecked Sendable {
         }
         debounceWorkItem?.cancel()
 
+        let now = DispatchTime.now()
+        if firstPendingEventTime == nil {
+            firstPendingEventTime = now
+        }
+        let elapsedNanos = now.uptimeNanoseconds &- (firstPendingEventTime?.uptimeNanoseconds ?? now.uptimeNanoseconds)
+        let elapsed = TimeInterval(elapsedNanos) / 1_000_000_000
+        if elapsed >= maxCoalesceInterval {
+            flushPending()
+            return
+        }
+
+        let remainingCap = max(0, maxCoalesceInterval - elapsed)
+        let delay = min(debounceInterval, remainingCap)
         let workItem = DispatchWorkItem { [weak self] in
             self?.flushPending()
         }
         debounceWorkItem = workItem
-        queue.asyncAfter(deadline: .now() + debounceInterval, execute: workItem)
+        queue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func flushPending() {
         debounceWorkItem = nil
+        firstPendingEventTime = nil
         let urls = pendingURLs.sorted { $0.path < $1.path }
         let shouldNotifyGit = hasPendingGitMetadataChange
         pendingURLs.removeAll()
         hasPendingGitMetadataChange = false
 
-        if !urls.isEmpty {
-            onChange(urls)
-        }
-        if shouldNotifyGit {
-            onGitMetadataChange?()
+        let onChange = self.onChange
+        let onGitMetadataChange = self.onGitMetadataChange
+        guard !urls.isEmpty || shouldNotifyGit else { return }
+
+        callbackQueue.async {
+            if !urls.isEmpty {
+                onChange(urls)
+            }
+            if shouldNotifyGit {
+                onGitMetadataChange?()
+            }
         }
     }
 }

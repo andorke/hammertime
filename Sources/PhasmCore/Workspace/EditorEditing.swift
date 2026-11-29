@@ -276,7 +276,7 @@ public enum EditorEditing {
 
         let targetIndices = Array(firstIdx...lastIdx)
         let nonEmptyIndices = targetIndices.filter { idx in
-            !lines[idx].content.trimmingCharacters(in: .whitespaces).isEmpty
+            !lines[idx].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
 
         let shouldUncomment: Bool
@@ -291,24 +291,30 @@ public enum EditorEditing {
         var updatedContents: [String] = []
         updatedContents.reserveCapacity(targetIndices.count)
 
-        var firstLineDelta = 0
+        var firstLinePrefixDelta = 0
         var firstLineEditOffset = affectedStart
+        var firstLineSuffixStartOffset: Int?
+        var firstLineSuffixDelta = 0
         var totalDelta = 0
 
         if shouldUncomment {
             for (offset, idx) in targetIndices.enumerated() {
                 let line = lines[idx]
-                if line.content.trimmingCharacters(in: .whitespaces).isEmpty {
+                if line.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     updatedContents.append(line.content)
                     continue
                 }
-                let (newLine, editLocalOffset, delta) = uncommentLine(line.content, syntax: syntax)
-                updatedContents.append(newLine)
+                let result = uncommentLine(line.content, syntax: syntax)
+                updatedContents.append(result.line)
                 if offset == 0 {
-                    firstLineEditOffset = line.contentStart + editLocalOffset
-                    firstLineDelta = delta
+                    firstLineEditOffset = line.contentStart + result.editLocalOffset
+                    firstLinePrefixDelta = result.prefixDelta
+                    if let localSuffixStart = result.suffixStartOffset {
+                        firstLineSuffixStartOffset = line.contentStart + localSuffixStart
+                        firstLineSuffixDelta = result.suffixDelta
+                    }
                 }
-                totalDelta += delta
+                totalDelta += result.totalDelta
             }
         } else {
             let indicesToComment = nonEmptyIndices.isEmpty ? [firstIdx] : nonEmptyIndices
@@ -325,7 +331,7 @@ public enum EditorEditing {
                 updatedContents.append(newLine)
                 if offset == 0 {
                     firstLineEditOffset = line.contentStart + min(commonIndent, line.content.utf16.count)
-                    firstLineDelta = syntax.prefix.utf16.count + 1
+                    firstLinePrefixDelta = syntax.prefix.utf16.count + 1
                 }
                 totalDelta += delta
             }
@@ -334,22 +340,29 @@ public enum EditorEditing {
         let replacementText = updatedContents.joined(separator: "\n")
         let newTextLength = nsText.length - affectedRange.length + replacementText.utf16.count
 
+        func adjustFirstLinePosition(_ position: Int, shiftAtBoundary: Bool) -> Int {
+            var adjusted = position
+            let shouldShiftPrefix = shiftAtBoundary ? (position >= firstLineEditOffset) : (position > firstLineEditOffset)
+            if shouldShiftPrefix {
+                adjusted = max(firstLineEditOffset, position + firstLinePrefixDelta)
+            }
+            if let suffixStart = firstLineSuffixStartOffset, firstLineSuffixDelta < 0 {
+                let suffixEnd = suffixStart - firstLineSuffixDelta
+                if position >= suffixEnd {
+                    adjusted += firstLineSuffixDelta
+                } else if position > suffixStart {
+                    adjusted -= (position - suffixStart)
+                }
+            }
+            return adjusted
+        }
+
         let newSelection: NSRange
         if safeSelection.length == 0 {
-            let rawLoc: Int
-            if safeSelection.location >= firstLineEditOffset {
-                rawLoc = max(firstLineEditOffset, safeSelection.location + firstLineDelta)
-            } else {
-                rawLoc = safeSelection.location
-            }
+            let rawLoc = adjustFirstLinePosition(safeSelection.location, shiftAtBoundary: true)
             newSelection = NSRange(location: min(max(0, rawLoc), newTextLength), length: 0)
         } else {
-            let newStart: Int
-            if safeSelection.location > firstLineEditOffset {
-                newStart = max(firstLineEditOffset, safeSelection.location + firstLineDelta)
-            } else {
-                newStart = safeSelection.location
-            }
+            let newStart = adjustFirstLinePosition(safeSelection.location, shiftAtBoundary: false)
             let rawEnd = NSMaxRange(safeSelection) + totalDelta
             let clampedStart = min(max(0, newStart), newTextLength)
             let clampedEnd = min(max(clampedStart, rawEnd), newTextLength)
@@ -503,7 +516,8 @@ public enum EditorEditing {
     }
 
     private static func isLineCommented(_ line: String, syntax: CommentSyntax) -> Bool {
-        let trimmedLeading = line.drop(while: { $0 == " " || $0 == "\t" })
+        let core = line.hasSuffix("\r") ? line.dropLast() : Substring(line)
+        let trimmedLeading = core.drop(while: { $0 == " " || $0 == "\t" })
         guard trimmedLeading.hasPrefix(syntax.prefix) else { return false }
         if let suffix = syntax.suffix {
             let trimmedBoth = trimmedLeading.reversed().drop(while: { $0 == " " || $0 == "\t" })
@@ -519,50 +533,70 @@ public enum EditorEditing {
         atUTF16Indent indent: Int,
         syntax: CommentSyntax
     ) -> (String, Int) {
-        let nsLine = line as NSString
-        let insertOffset = min(indent, nsLine.length)
-        let leading = nsLine.substring(to: insertOffset)
-        let rest = nsLine.substring(from: insertOffset)
+        let hasCR = line.hasSuffix("\r")
+        let core = hasCR ? String(line.dropLast()) : line
+        let cr = hasCR ? "\r" : ""
+        let nsCore = core as NSString
+        let insertOffset = min(indent, nsCore.length)
+        let leading = nsCore.substring(to: insertOffset)
+        let rest = nsCore.substring(from: insertOffset)
 
         if let suffix = syntax.suffix {
-            let updated = leading + syntax.prefix + " " + rest + " " + suffix
-            return (updated, updated.utf16.count - nsLine.length)
+            let updated = leading + syntax.prefix + " " + rest + " " + suffix + cr
+            return (updated, updated.utf16.count - (line as NSString).length)
         } else {
-            let updated = leading + syntax.prefix + " " + rest
-            return (updated, updated.utf16.count - nsLine.length)
+            let updated = leading + syntax.prefix + " " + rest + cr
+            return (updated, updated.utf16.count - (line as NSString).length)
         }
     }
 
     private static func uncommentLine(
         _ line: String,
         syntax: CommentSyntax
-    ) -> (String, Int, Int) {
-        let nsLine = line as NSString
-        let indentLen = leadingWhitespaceUTF16Length(of: line)
-        let leading = nsLine.substring(to: indentLen)
-        var body = nsLine.substring(from: indentLen)
+    ) -> (line: String, editLocalOffset: Int, prefixDelta: Int, suffixStartOffset: Int?, suffixDelta: Int, totalDelta: Int) {
+        let hasCR = line.hasSuffix("\r")
+        let core = hasCR ? String(line.dropLast()) : line
+        let cr = hasCR ? "\r" : ""
+        let nsCore = core as NSString
+        let indentLen = leadingWhitespaceUTF16Length(of: core)
+        let leading = nsCore.substring(to: indentLen)
+        var body = nsCore.substring(from: indentLen)
 
+        let prefixRemovedUTF16: Int
         if body.hasPrefix(syntax.prefix + " ") {
             body.removeFirst(syntax.prefix.count + 1)
+            prefixRemovedUTF16 = syntax.prefix.utf16.count + 1
         } else if body.hasPrefix(syntax.prefix) {
             body.removeFirst(syntax.prefix.count)
+            prefixRemovedUTF16 = syntax.prefix.utf16.count
+        } else {
+            prefixRemovedUTF16 = 0
         }
 
+        var suffixStartOffset: Int?
+        var suffixRemovedUTF16 = 0
         if let suffix = syntax.suffix {
             var trailingWhitespace = ""
             while let last = body.last, last == " " || last == "\t" {
                 trailingWhitespace.insert(body.removeLast(), at: trailingWhitespace.startIndex)
             }
+            let bodyBeforeSuffixUTF16 = body.utf16.count
             if body.hasSuffix(" " + suffix) {
                 body.removeLast(suffix.count + 1)
+                suffixRemovedUTF16 = suffix.utf16.count + 1
             } else if body.hasSuffix(suffix) {
                 body.removeLast(suffix.count)
+                suffixRemovedUTF16 = suffix.utf16.count
+            }
+            if suffixRemovedUTF16 > 0 {
+                suffixStartOffset = indentLen + prefixRemovedUTF16 + (bodyBeforeSuffixUTF16 - suffixRemovedUTF16)
             }
             body += trailingWhitespace
         }
 
-        let updated = leading + body
-        return (updated, indentLen, updated.utf16.count - nsLine.length)
+        let updated = leading + body + cr
+        let totalDelta = -(prefixRemovedUTF16 + suffixRemovedUTF16)
+        return (updated, indentLen, -prefixRemovedUTF16, suffixStartOffset, -suffixRemovedUTF16, totalDelta)
     }
 
     private static func leadingWhitespaceUTF16Length(of line: String) -> Int {

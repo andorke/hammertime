@@ -2,7 +2,7 @@ import AppKit
 import PhasmCore
 
 @MainActor
-final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate, PhasmThemeRefreshable {
     struct State {
         var editableSettings: PhasmConfigWriter.EditableSettings
         var availablePalettes: [PhasmColorPalette]
@@ -178,15 +178,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         applyState()
 
         if !settingsWindow.isVisible {
-            if let parentWindow {
-                let parentFrame = parentWindow.frame
-                let size = settingsWindow.frame.size
-                let x = parentFrame.midX - size.width / 2
-                let y = parentFrame.midY - size.height / 2
-                settingsWindow.setFrameOrigin(NSPoint(x: x, y: max(40, y)))
-            } else {
-                settingsWindow.center()
-            }
+            PhasmFloatingPanelPositioner.position(settingsWindow, relativeTo: parentWindow)
         }
         settingsWindow.makeKeyAndOrderFront(nil)
     }
@@ -304,7 +296,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             footerView.heightAnchor.constraint(equalToConstant: 48),
         ])
 
-        updateVisibleTab()
+        updateVisibleTab(refreshContent: false)
     }
 
     private func setupGeneralTab() {
@@ -687,54 +679,64 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         isSyncingControls = true
         defer { isSyncingControls = false }
 
-        let settings = state.editableSettings
-
-        // Theme popup
-        rebuildThemePopup(selectedTheme: settings.theme)
-
-        // Font combo box
-        var fontOptions = Self.commonMonospaceFonts
-        let currentFont = settings.editorFontName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !currentFont.isEmpty && !fontOptions.contains(currentFont) {
-            fontOptions.insert(currentFont, at: 0)
-        }
-        fontComboBox.removeAllItems()
-        fontComboBox.addItems(withObjectValues: fontOptions)
-        fontComboBox.stringValue = currentFont.isEmpty ? "SFMono-Regular" : currentFont
-
-        // Font size
-        let clampedSize = max(9, min(32, Int(settings.editorFontSize.rounded())))
-        fontSizeField.stringValue = String(clampedSize)
-        fontSizeStepper.integerValue = clampedSize
-
-        // Tab width
-        switch settings.tabWidth {
-        case 2: tabWidthSegment.selectedSegment = 0
-        case 8: tabWidthSegment.selectedSegment = 2
-        default: tabWidthSegment.selectedSegment = 1
-        }
-
-        // Tab limit
-        let clampedLimit = max(0, min(100, settings.tabLimit))
-        tabLimitField.stringValue = String(clampedLimit)
-        tabLimitStepper.integerValue = clampedLimit
-        tabLimitUnitLabel.stringValue = clampedLimit == 0 ? "Unlimited" : (clampedLimit == 1 ? "tab" : "tabs")
-
-        // Format on save
-        formatOnSaveCheckbox.state = settings.formatOnSave ? .on : .off
-
-        // Agent control
-        agentControlCheckbox.state = settings.enableAgentControl ? .on : .off
-
-        // Hooks & CLI agents
-        rebuildHooksList()
-        rebuildCLIAgentsList()
-        rebuildFileTypesList()
+        applyVisibleTabState()
 
         // Footer
         let hasProjectConfig = state.activeProjectConfigURL != nil
         projectConfigButton.isHidden = !hasProjectConfig
         globalConfigPathLabel.isHidden = hasProjectConfig
+    }
+
+    private func applyVisibleTabState() {
+        let settings = state.editableSettings
+
+        switch currentTab {
+        case .general:
+            // Theme popup
+            rebuildThemePopup(selectedTheme: settings.theme)
+
+            // Font combo box
+            var fontOptions = Self.commonMonospaceFonts
+            let currentFont = settings.editorFontName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !currentFont.isEmpty && !fontOptions.contains(currentFont) {
+                fontOptions.insert(currentFont, at: 0)
+            }
+            fontComboBox.removeAllItems()
+            fontComboBox.addItems(withObjectValues: fontOptions)
+            fontComboBox.stringValue = currentFont.isEmpty ? "SFMono-Regular" : currentFont
+
+            // Font size
+            let clampedSize = max(9, min(32, Int(settings.editorFontSize.rounded())))
+            fontSizeField.stringValue = String(clampedSize)
+            fontSizeStepper.integerValue = clampedSize
+
+            // Tab width
+            switch settings.tabWidth {
+            case 2: tabWidthSegment.selectedSegment = 0
+            case 8: tabWidthSegment.selectedSegment = 2
+            default: tabWidthSegment.selectedSegment = 1
+            }
+
+            // Tab limit
+            let clampedLimit = max(0, min(100, settings.tabLimit))
+            tabLimitField.stringValue = String(clampedLimit)
+            tabLimitStepper.integerValue = clampedLimit
+            tabLimitUnitLabel.stringValue = clampedLimit == 0 ? "Unlimited" : (clampedLimit == 1 ? "tab" : "tabs")
+
+            // Format on save
+            formatOnSaveCheckbox.state = settings.formatOnSave ? .on : .off
+
+        case .agentsAndHooks:
+            // Agent control
+            agentControlCheckbox.state = settings.enableAgentControl ? .on : .off
+
+            // Hooks & CLI agents
+            rebuildHooksList()
+            rebuildCLIAgentsList()
+
+        case .fileTypes:
+            rebuildFileTypesList()
+        }
     }
 
     private func rebuildThemePopup(selectedTheme: PhasmTheme) {
@@ -935,6 +937,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         bundleWarningBanner.isHidden = isBundleAvailable
         let disabledTip = "File associations require running the bundled Phasm.app"
 
+        let statuses = FileAssociationService.groupStatuses(for: FileAssociationService.groups)
         var allGroupsDefault = true
 
         for (index, group) in FileAssociationService.groups.enumerated() {
@@ -944,7 +947,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
                 divider.widthAnchor.constraint(equalTo: fileTypesListStack.widthAnchor).isActive = true
             }
 
-            let status = FileAssociationService.isPhasmDefault(for: group.extensions)
+            let status = statuses[group.id] ?? FileTypeGroupStatus(
+                matched: 0,
+                total: group.extensions.count,
+                otherAppName: nil
+            )
             let isAllDefault = status.total > 0 && status.matched == status.total
             if !isAllDefault {
                 allGroupsDefault = false
@@ -959,8 +966,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
                 pillText = "Partial (\(status.matched)/\(status.total))"
                 pillStyle = .warning
             } else {
-                let appNames = Set(group.extensions.compactMap { FileAssociationService.currentDefaultAppName(for: $0) })
-                pillText = appNames.count == 1 ? (appNames.first ?? "Other") : "Other"
+                pillText = status.otherAppName ?? "Other"
                 pillStyle = .neutral
             }
 
@@ -988,12 +994,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         customExtensionField.isEnabled = isBundleAvailable && !isUpdatingFileTypes
     }
 
-    private func updateVisibleTab() {
+    private func updateVisibleTab(refreshContent: Bool = true) {
         generalStack.isHidden = currentTab != .general
         agentsStack.isHidden = currentTab != .agentsAndHooks
         fileTypesStack.isHidden = currentTab != .fileTypes
-        if currentTab == .fileTypes {
-            rebuildFileTypesList()
+        if refreshContent {
+            isSyncingControls = true
+            defer { isSyncingControls = false }
+            applyVisibleTabState()
         }
         scrollView.contentView.scroll(to: .zero)
         scrollView.reflectScrolledClipView(scrollView.contentView)
@@ -1003,7 +1011,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     @objc private func tabChanged() {
         currentTab = Tab(rawValue: tabSegment.selectedSegment) ?? .general
-        updateVisibleTab()
+        updateVisibleTab(refreshContent: true)
     }
 
     @objc private func themeChanged() {
@@ -2034,6 +2042,7 @@ private final class AgentPromptController: NSObject, NSWindowDelegate, NSTextFie
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
         panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
         panel.hasShadow = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -2042,6 +2051,9 @@ private final class AgentPromptController: NSObject, NSWindowDelegate, NSTextFie
         panel.standardWindowButton(.zoomButton)?.isHidden = true
         panel.appearance = NSApp.appearance
         panel.delegate = self
+        panel.onCancel = { [weak self] in
+            self?.cancelTapped()
+        }
 
         let container = PhasmHudPanelContainerView()
         panel.contentView = container
@@ -2105,19 +2117,14 @@ private final class AgentPromptController: NSObject, NSWindowDelegate, NSTextFie
     }
 
     func runModal(relativeTo parentWindow: NSWindow?) -> SettingsAgentPrompt.Result? {
-        if let parentFrame = parentWindow?.frame {
-            let x = parentFrame.midX - panel.frame.width / 2
-            let y = parentFrame.midY - panel.frame.height / 2
-            panel.setFrameOrigin(NSPoint(x: x, y: max(40, y)))
-        } else {
-            panel.center()
-        }
+        PhasmFloatingPanelPositioner.position(panel, relativeTo: parentWindow)
 
         panel.initialFirstResponder = nameField
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(nameField)
 
         let response = NSApp.runModal(for: panel)
+        panel.onCancel = nil
         panel.delegate = nil
         panel.orderOut(nil)
 
@@ -2171,6 +2178,12 @@ private final class AgentPromptController: NSObject, NSWindowDelegate, NSTextFie
 }
 
 private final class AgentPromptPanel: NSPanel {
+    var onCancel: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
 }

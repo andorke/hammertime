@@ -122,6 +122,8 @@ final class EditorImagePreviewView: NSView, PhasmThemeRefreshable {
     private var currentImage: NSImage?
     private var baseDisplaySize: NSSize = .zero
     private var zoomMode: ZoomMode = .fit
+    private var isUpdatingImageLayout = false
+    private var lastFittedViewportSize: NSSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -169,15 +171,17 @@ final class EditorImagePreviewView: NSView, PhasmThemeRefreshable {
 
         openDefaultButton.title = defaultOpenButtonTitle(for: url)
         openDefaultButton.invalidateIntrinsicContentSize()
+        lastFittedViewportSize = .zero
         applyAppearance()
         updateImageLayout()
     }
 
     override func layout() {
         super.layout()
-        if zoomMode == .fit {
-            updateImageLayout()
-        }
+        guard zoomMode == .fit, !isUpdatingImageLayout else { return }
+        let viewport = scrollView.contentSize
+        guard viewport != lastFittedViewportSize else { return }
+        updateImageLayout()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -299,7 +303,15 @@ final class EditorImagePreviewView: NSView, PhasmThemeRefreshable {
     }
 
     private func updateImageLayout() {
-        guard baseDisplaySize.width > 0, baseDisplaySize.height > 0 else { return }
+        guard !isUpdatingImageLayout, baseDisplaySize.width > 0, baseDisplaySize.height > 0 else { return }
+        isUpdatingImageLayout = true
+        defer { isUpdatingImageLayout = false }
+
+        if zoomMode == .fit {
+            lastFittedViewportSize = scrollView.contentSize
+        } else {
+            lastFittedViewportSize = .zero
+        }
         let scale = currentEffectiveScale()
         let scaledWidth = max(1, round(baseDisplaySize.width * scale))
         let scaledHeight = max(1, round(baseDisplaySize.height * scale))
@@ -388,10 +400,22 @@ private final class CenteredImageClipView: NSClipView {
 
 @MainActor
 private final class ImageCheckerboardView: NSView {
+    private static let tileSize: CGFloat = 8
+    private static let darkPatternColor: NSColor = makePatternColor(isDark: true)
+    private static let lightPatternColor: NSColor = makePatternColor(isDark: false)
+
     override var isOpaque: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let patternColor = isDark ? Self.darkPatternColor : Self.lightPatternColor
+        NSGraphicsContext.current?.patternPhase = .zero
+        patternColor.setFill()
+        dirtyRect.fill()
+    }
+
+    private static func makePatternColor(isDark: Bool) -> NSColor {
+        let size = tileSize * 2
         let lightSquare = isDark
             ? NSColor(srgbRed: 0.19, green: 0.19, blue: 0.21, alpha: 1)
             : NSColor(srgbRed: 0.94, green: 0.94, blue: 0.96, alpha: 1)
@@ -399,27 +423,15 @@ private final class ImageCheckerboardView: NSView {
             ? NSColor(srgbRed: 0.13, green: 0.13, blue: 0.15, alpha: 1)
             : NSColor(srgbRed: 0.85, green: 0.85, blue: 0.88, alpha: 1)
 
-        lightSquare.setFill()
-        dirtyRect.fill()
-
-        let tileSize: CGFloat = 8
-        let minCol = max(0, Int(floor(dirtyRect.minX / tileSize)))
-        let maxCol = Int(ceil(dirtyRect.maxX / tileSize))
-        let minRow = max(0, Int(floor(dirtyRect.minY / tileSize)))
-        let maxRow = Int(ceil(dirtyRect.maxY / tileSize))
-
-        darkSquare.setFill()
-        for row in minRow..<maxRow {
-            for col in minCol..<maxCol where (row + col) % 2 == 1 {
-                let rect = NSRect(
-                    x: CGFloat(col) * tileSize,
-                    y: CGFloat(row) * tileSize,
-                    width: tileSize,
-                    height: tileSize
-                )
-                rect.fill()
-            }
+        let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            lightSquare.setFill()
+            rect.fill()
+            darkSquare.setFill()
+            NSRect(x: tileSize, y: 0, width: tileSize, height: tileSize).fill()
+            NSRect(x: 0, y: tileSize, width: tileSize, height: tileSize).fill()
+            return true
         }
+        return NSColor(patternImage: image)
     }
 }
 

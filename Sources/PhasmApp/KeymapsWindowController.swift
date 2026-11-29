@@ -2,7 +2,7 @@ import AppKit
 import PhasmCore
 
 @MainActor
-final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
+final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, PhasmThemeRefreshable {
     struct ShortcutItem {
         let action: String
         let keys: [String]
@@ -343,20 +343,23 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
         }
 
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerQuery = trimmed.lowercased()
         let normalizedQuery = Self.normalizeSearchText(trimmed)
 
         let filteredCategories: [ShortcutCategory] = Self.categories.compactMap { category in
-            if normalizedQuery.isEmpty {
+            if lowerQuery.isEmpty {
                 return category
             }
-            if Self.normalizeSearchText(category.title).contains(normalizedQuery) {
+            if category.title.lowercased().contains(lowerQuery) {
                 return category
             }
             let matchingItems = category.items.filter { item in
-                let searchable = Self.normalizeSearchText(
-                    "\(item.action) \(item.keys.joined(separator: " ")) \(item.keywords)"
-                )
-                return searchable.contains(normalizedQuery)
+                let textSearchable = "\(item.action) \(item.keywords)".lowercased()
+                if textSearchable.contains(lowerQuery) {
+                    return true
+                }
+                let keysSearchable = Self.normalizeSearchText(item.keys.joined(separator: " "))
+                return keysSearchable.contains(normalizedQuery)
             }
             guard !matchingItems.isEmpty else { return nil }
             return ShortcutCategory(
@@ -399,14 +402,14 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
 
     private static func normalizeSearchText(_ text: String) -> String {
         text.lowercased()
-            .replacingOccurrences(of: "cmd", with: "⌘")
             .replacingOccurrences(of: "command", with: "⌘")
+            .replacingOccurrences(of: "cmd", with: "⌘")
             .replacingOccurrences(of: "shift", with: "⇧")
-            .replacingOccurrences(of: "opt", with: "⌥")
             .replacingOccurrences(of: "option", with: "⌥")
+            .replacingOccurrences(of: "opt", with: "⌥")
             .replacingOccurrences(of: "alt", with: "⌥")
-            .replacingOccurrences(of: "ctrl", with: "⌃")
             .replacingOccurrences(of: "control", with: "⌃")
+            .replacingOccurrences(of: "ctrl", with: "⌃")
             .replacingOccurrences(of: "+", with: "")
     }
 

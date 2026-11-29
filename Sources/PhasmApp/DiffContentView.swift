@@ -12,7 +12,7 @@ struct DiffTerminalTarget: Equatable {
 }
 
 @MainActor
-final class DiffContentView: NSView {
+final class DiffContentView: NSView, PhasmThemeRefreshable {
     var onStageHunk: ((GitFileDiff, Int) -> Void)?
     var onUnstageHunk: ((GitFileDiff, Int) -> Void)?
     var onRevertHunk: ((GitFileDiff, Int) -> Void)?
@@ -88,6 +88,7 @@ final class DiffContentView: NSView {
     private var viewMode: DiffViewMode = .unified
     private var selectedHunkIndex: Int = 0
     private var hunkCards: [DiffHunkCardView] = []
+    private var unmatchedCommentsCard: DiffUnmatchedCommentsCardView?
 
     private var currentTabID: UUID?
     private var currentWorkspaceRootURL: URL?
@@ -275,6 +276,10 @@ final class DiffContentView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
         let mainBackground = PhasmColors.mainBackground.resolvedColor(in: self)
         layer?.backgroundColor = mainBackground.cgColor
@@ -282,6 +287,10 @@ final class DiffContentView: NSView {
         reviewBar.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: reviewBar)
         scrollView.backgroundColor = mainBackground
         scrollView.contentView.backgroundColor = mainBackground
+        headerLabel.textColor = PhasmColors.textPrimary
+        hunkIndicatorLabel.textColor = PhasmColors.textSecondary
+        reviewSummaryLabel.textColor = PhasmColors.textSecondary
+        emptyLabel.textColor = PhasmColors.textSecondary
     }
 
     func update(
@@ -325,7 +334,7 @@ final class DiffContentView: NSView {
 
         updateReviewBar()
         if needsRerender {
-            renderCurrentDiff()
+            renderCurrentDiff(preserveComposers: !isNewTab)
         }
     }
 
@@ -346,7 +355,18 @@ final class DiffContentView: NSView {
         updateSelectionState(scrollToActive: true)
     }
 
-    private func renderCurrentDiff() {
+    private func renderCurrentDiff(preserveComposers: Bool = true) {
+        let savedNewCommentDraft: DiffHunkCardView.ActiveComposerDraft?
+        let savedEditCommentDraft: DiffReviewCommentRowView.ActiveEditDraft?
+        if preserveComposers {
+            savedNewCommentDraft = hunkCards.compactMap { $0.captureActiveComposerDraft() }.first
+            savedEditCommentDraft = hunkCards.compactMap { $0.captureActiveEditDraft() }.first
+                ?? unmatchedCommentsCard?.captureActiveEditDraft()
+        } else {
+            savedNewCommentDraft = nil
+            savedEditCommentDraft = nil
+        }
+
         let modeTitle = currentStaged ? "Staged" : (currentIsUntracked ? "Untracked" : "Unstaged")
         headerLabel.stringValue = "\(currentFileName) — \(modeTitle)"
 
@@ -355,6 +375,7 @@ final class DiffContentView: NSView {
             $0.removeFromSuperview()
         }
         hunkCards.removeAll()
+        unmatchedCommentsCard = nil
 
         let hunks = currentDiff?.hunks ?? []
         guard let diff = currentDiff, !hunks.isEmpty else {
@@ -364,6 +385,9 @@ final class DiffContentView: NSView {
             } else {
                 emptyLabel.isHidden = true
                 addUnmatchedCommentsCard(currentFileComments)
+                if let savedEditCommentDraft {
+                    unmatchedCommentsCard?.restoreActiveEditDraft(savedEditCommentDraft)
+                }
             }
             updateNavigationControls()
             return
@@ -448,6 +472,24 @@ final class DiffContentView: NSView {
             addUnmatchedCommentsCard(unmatchedComments)
         }
 
+        if let savedNewCommentDraft {
+            if let matchingCard = hunkCards.first(where: { $0.hunkHeader == savedNewCommentDraft.hunkHeader }) {
+                matchingCard.restoreActiveComposerDraft(savedNewCommentDraft)
+            } else if hunkCards.indices.contains(selectedHunkIndex) {
+                hunkCards[selectedHunkIndex].restoreActiveComposerDraft(savedNewCommentDraft)
+            }
+        }
+        if let savedEditCommentDraft {
+            var restored = false
+            for card in hunkCards where card.restoreActiveEditDraft(savedEditCommentDraft) {
+                restored = true
+                break
+            }
+            if !restored {
+                unmatchedCommentsCard?.restoreActiveEditDraft(savedEditCommentDraft)
+            }
+        }
+
         updateNavigationControls()
     }
 
@@ -464,6 +506,7 @@ final class DiffContentView: NSView {
         card.translatesAutoresizingMaskIntoConstraints = false
         stackView.addArrangedSubview(card)
         card.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -24).isActive = true
+        unmatchedCommentsCard = card
     }
 
     private static func hunk(_ hunk: GitDiffHunk, contains comment: InlineReviewComment) -> Bool {
@@ -576,7 +619,7 @@ final class DiffContentView: NSView {
 }
 
 @MainActor
-private final class DiffModeSegmentedControl: NSView {
+private final class DiffModeSegmentedControl: NSView, PhasmThemeRefreshable {
     var onModeChanged: ((DiffViewMode) -> Void)?
     var selectedMode: DiffViewMode = .unified {
         didSet { updateSelection() }
@@ -639,6 +682,10 @@ private final class DiffModeSegmentedControl: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.pillFill.resolvedCGColor(in: self)
         layer?.borderColor = PhasmColors.pillBorder.resolvedCGColor(in: self)
@@ -666,7 +713,15 @@ private final class FlippedDocumentView: NSView {
 }
 
 @MainActor
-private final class DiffHunkCardView: NSView {
+private final class DiffHunkCardView: NSView, PhasmThemeRefreshable {
+    struct ActiveComposerDraft {
+        let hunkHeader: String
+        let target: CommentTarget
+        let text: String
+        let selectedRange: NSRange
+        let wasFocused: Bool
+    }
+
     private let hunk: GitDiffHunk
     private let fileURL: URL
     private let workspaceRootURL: URL?
@@ -675,13 +730,18 @@ private final class DiffHunkCardView: NSView {
     private let viewMode: DiffViewMode
     private let sideBySideRows: [GitSideBySideRow]
     private let headerBar = NSView()
+    private let hunkTitleLabel: NSTextField
     private let headerSeparator = PhasmHairlineView(orientation: .horizontal)
     private let commentsContainer = NSStackView()
+    private var commentRows: [DiffReviewCommentRowView] = []
     private var unifiedCodeView: DiffCodeTextView?
     private var leftCodeView: DiffCodeTextView?
     private var rightCodeView: DiffCodeTextView?
     private weak var contextMenuCodeView: DiffCodeTextView?
     private var activeComposer: DiffCommentComposerView?
+    private var activeComposerTarget: CommentTarget?
+
+    var hunkHeader: String { hunk.header }
 
     private let availableTerminalsProvider: () -> [DiffTerminalTarget]
     private let onSelect: () -> Void
@@ -733,6 +793,7 @@ private final class DiffHunkCardView: NSView {
         self.onCreateComment = onCreateComment
         self.onUpdateComment = onUpdateComment
         self.onDeleteComment = onDeleteComment
+        self.hunkTitleLabel = NSTextField(labelWithString: hunk.header)
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -742,7 +803,7 @@ private final class DiffHunkCardView: NSView {
         headerBar.wantsLayer = true
         headerBar.translatesAutoresizingMaskIntoConstraints = false
 
-        let hunkTitle = NSTextField(labelWithString: hunk.header)
+        let hunkTitle = hunkTitleLabel
         hunkTitle.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         hunkTitle.textColor = PhasmColors.textSecondary
         hunkTitle.lineBreakMode = .byTruncatingTail
@@ -842,6 +903,7 @@ private final class DiffHunkCardView: NSView {
             )
             row.translatesAutoresizingMaskIntoConstraints = false
             commentsContainer.addArrangedSubview(row)
+            commentRows.append(row)
             row.widthAnchor.constraint(equalTo: commentsContainer.widthAnchor).isActive = true
         }
 
@@ -890,6 +952,42 @@ private final class DiffHunkCardView: NSView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyCardAppearance()
+    }
+
+    func refreshTheme() {
+        applyCardAppearance()
+        hunkTitleLabel.textColor = PhasmColors.textSecondary
+        switch viewMode {
+        case .unified:
+            if let codeView = unifiedCodeView {
+                let savedSelection = codeView.selectedRange()
+                let content = Self.attributedUnifiedLines(for: hunk.lines)
+                codeView.setDiffContent(text: content.text, rowBackgrounds: content.backgrounds)
+                let length = (codeView.string as NSString).length
+                if savedSelection.location != NSNotFound, NSMaxRange(savedSelection) <= length {
+                    codeView.setSelectedRange(savedSelection)
+                }
+            }
+        case .sideBySide:
+            if let leftCodeView {
+                let savedSelection = leftCodeView.selectedRange()
+                let leftContent = Self.attributedSideColumn(rows: sideBySideRows, isLeft: true)
+                leftCodeView.setDiffContent(text: leftContent.text, rowBackgrounds: leftContent.backgrounds)
+                let length = (leftCodeView.string as NSString).length
+                if savedSelection.location != NSNotFound, NSMaxRange(savedSelection) <= length {
+                    leftCodeView.setSelectedRange(savedSelection)
+                }
+            }
+            if let rightCodeView {
+                let savedSelection = rightCodeView.selectedRange()
+                let rightContent = Self.attributedSideColumn(rows: sideBySideRows, isLeft: false)
+                rightCodeView.setDiffContent(text: rightContent.text, rowBackgrounds: rightContent.backgrounds)
+                let length = (rightCodeView.string as NSString).length
+                if savedSelection.location != NSNotFound, NSMaxRange(savedSelection) <= length {
+                    rightCodeView.setSelectedRange(savedSelection)
+                }
+            }
+        }
     }
 
     func setSelected(_ selected: Bool) {
@@ -963,7 +1061,7 @@ private final class DiffHunkCardView: NSView {
         return container
     }
 
-    private struct CommentTarget {
+    struct CommentTarget {
         let startLine: Int
         let endLine: Int
         let side: InlineReviewSide
@@ -975,6 +1073,39 @@ private final class DiffHunkCardView: NSView {
         }
     }
 
+    func captureActiveComposerDraft() -> ActiveComposerDraft? {
+        guard let composer = activeComposer, let target = activeComposerTarget else { return nil }
+        return ActiveComposerDraft(
+            hunkHeader: hunk.header,
+            target: target,
+            text: composer.currentDraftText,
+            selectedRange: composer.currentSelectedRange,
+            wasFocused: composer.isEditingFocused
+        )
+    }
+
+    func restoreActiveComposerDraft(_ draft: ActiveComposerDraft) {
+        presentInlineComposer(
+            target: draft.target,
+            initialText: draft.text,
+            selectedRange: draft.selectedRange,
+            focus: draft.wasFocused
+        )
+    }
+
+    func captureActiveEditDraft() -> DiffReviewCommentRowView.ActiveEditDraft? {
+        commentRows.compactMap { $0.captureActiveEditDraft() }.first
+    }
+
+    @discardableResult
+    func restoreActiveEditDraft(_ draft: DiffReviewCommentRowView.ActiveEditDraft) -> Bool {
+        for row in commentRows where row.commentID == draft.commentID {
+            row.restoreActiveEditDraft(draft)
+            return true
+        }
+        return false
+    }
+
     private func openInlineComposer(preferredCodeView: DiffCodeTextView? = nil) {
         onSelect()
         if let existing = activeComposer {
@@ -983,9 +1114,19 @@ private final class DiffHunkCardView: NSView {
         }
 
         let target = resolveCommentTarget(preferredCodeView: preferredCodeView)
+        presentInlineComposer(target: target, initialText: "", selectedRange: nil, focus: true)
+    }
+
+    private func presentInlineComposer(
+        target: CommentTarget,
+        initialText: String,
+        selectedRange: NSRange?,
+        focus: Bool
+    ) {
+        removeActiveComposer()
         let composer = DiffCommentComposerView(
             headerTitle: "Comment on \(target.rangeLabel)",
-            initialText: "",
+            initialText: initialText,
             submitTitle: "Add Comment",
             onCancel: { [weak self] in
                 self?.removeActiveComposer()
@@ -1000,7 +1141,12 @@ private final class DiffHunkCardView: NSView {
         commentsContainer.addArrangedSubview(composer)
         composer.widthAnchor.constraint(equalTo: commentsContainer.widthAnchor).isActive = true
         activeComposer = composer
-        composer.focusInput()
+        activeComposerTarget = target
+        if let selectedRange {
+            composer.restoreSelection(selectedRange, focus: focus)
+        } else if focus {
+            composer.focusInput()
+        }
     }
 
     private func removeActiveComposer() {
@@ -1008,6 +1154,7 @@ private final class DiffHunkCardView: NSView {
         commentsContainer.removeArrangedSubview(composer)
         composer.removeFromSuperview()
         activeComposer = nil
+        activeComposerTarget = nil
     }
 
     private func resolveCommentTarget(preferredCodeView: DiffCodeTextView?) -> CommentTarget {
@@ -1393,6 +1540,7 @@ private final class DiffHunkCardView: NSView {
 @MainActor
 private final class DiffCodeTextView: NSTextView {
     var rowBackgrounds: [NSColor] = []
+    private var lineStartOffsets: [Int] = []
     var onWillShowContextMenu: (() -> Void)?
     var onBuildContextMenu: ((DiffCodeTextView) -> NSMenu)?
 
@@ -1437,8 +1585,32 @@ private final class DiffCodeTextView: NSTextView {
 
     func setDiffContent(text: NSAttributedString, rowBackgrounds: [NSColor]) {
         self.rowBackgrounds = rowBackgrounds
+        var starts: [Int] = [0]
+        var offset = 0
+        for unit in text.string.utf16 {
+            offset += 1
+            if unit == 0x0A {
+                starts.append(offset)
+            }
+        }
+        self.lineStartOffsets = starts
         textStorage?.setAttributedString(text)
         invalidateIntrinsicContentSize()
+    }
+
+    private func lineIndex(forCharLocation location: Int) -> Int {
+        guard !lineStartOffsets.isEmpty else { return 0 }
+        var low = 0
+        var high = lineStartOffsets.count - 1
+        while low < high {
+            let mid = (low + high + 1) / 2
+            if lineStartOffsets[mid] <= location {
+                low = mid
+            } else {
+                high = mid - 1
+            }
+        }
+        return low
     }
 
     override func drawBackground(in rect: NSRect) {
@@ -1448,28 +1620,21 @@ private final class DiffCodeTextView: NSTextView {
               let textContainer
         else { return }
 
-        let inset = textContainerInset
-        let fullGlyphRange = layoutManager.glyphRange(for: textContainer)
-        guard fullGlyphRange.length > 0 else { return }
+        let origin = textContainerOrigin
+        let containerRect = rect.offsetBy(dx: -origin.x, dy: -origin.y)
+        let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        guard visibleGlyphRange.length > 0 else { return }
 
-        let storage = textStorage?.string as NSString?
-        var currentLineIndex = 0
-        var lastCharIndex = 0
-
-        layoutManager.enumerateLineFragments(forGlyphRange: fullGlyphRange) { lineRect, _, _, glyphRange, _ in
+        layoutManager.enumerateLineFragments(forGlyphRange: visibleGlyphRange) { lineRect, _, _, glyphRange, _ in
             let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-            if let storage, charRange.location > lastCharIndex {
-                let delta = storage.substring(with: NSRange(location: lastCharIndex, length: charRange.location - lastCharIndex))
-                currentLineIndex += delta.filter { $0 == "\n" }.count
-            }
-            lastCharIndex = charRange.location
+            let currentLineIndex = self.lineIndex(forCharLocation: charRange.location)
 
             if currentLineIndex < self.rowBackgrounds.count {
                 let color = self.rowBackgrounds[currentLineIndex]
                 if color != .clear {
                     let fillRect = NSRect(
                         x: 0,
-                        y: lineRect.origin.y + inset.height,
+                        y: lineRect.origin.y + origin.y,
                         width: self.bounds.width,
                         height: lineRect.height
                     )
@@ -1484,7 +1649,14 @@ private final class DiffCodeTextView: NSTextView {
 }
 
 @MainActor
-private final class DiffReviewCommentRowView: NSView {
+private final class DiffReviewCommentRowView: NSView, PhasmThemeRefreshable {
+    struct ActiveEditDraft {
+        let commentID: UUID
+        let text: String
+        let selectedRange: NSRange
+        let wasFocused: Bool
+    }
+
     private let comment: InlineReviewComment
     private let onSaveEdit: (String) -> Void
     private let onDelete: () -> Void
@@ -1492,7 +1664,11 @@ private final class DiffReviewCommentRowView: NSView {
     private let separator = PhasmHairlineView(orientation: .horizontal)
     private let contentStack = NSStackView()
     private let displayView = NSView()
+    private var badgeLabel: NSTextField?
+    private var bodyLabel: NSTextField?
     private var editorView: DiffCommentComposerView?
+
+    var commentID: UUID { comment.id }
 
     init(
         comment: InlineReviewComment,
@@ -1542,8 +1718,28 @@ private final class DiffReviewCommentRowView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.mainBackground.resolvedCGColor(in: self)
+        badgeLabel?.textColor = PhasmColors.textSecondary
+        bodyLabel?.textColor = PhasmColors.textPrimary
+    }
+
+    func captureActiveEditDraft() -> ActiveEditDraft? {
+        guard let editorView else { return nil }
+        return ActiveEditDraft(
+            commentID: comment.id,
+            text: editorView.currentDraftText,
+            selectedRange: editorView.currentSelectedRange,
+            wasFocused: editorView.isEditingFocused
+        )
+    }
+
+    func restoreActiveEditDraft(_ draft: ActiveEditDraft) {
+        presentEditor(initialText: draft.text, selectedRange: draft.selectedRange, focus: draft.wasFocused)
     }
 
     private func setupDisplayView() {
@@ -1553,6 +1749,7 @@ private final class DiffReviewCommentRowView: NSView {
         badgeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         badgeLabel.textColor = PhasmColors.textSecondary
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        self.badgeLabel = badgeLabel
 
         let editButton = PhasmPillButton(
             title: "Edit",
@@ -1579,6 +1776,7 @@ private final class DiffReviewCommentRowView: NSView {
         bodyLabel.textColor = PhasmColors.textPrimary
         bodyLabel.isSelectable = true
         bodyLabel.translatesAutoresizingMaskIntoConstraints = false
+        self.bodyLabel = bodyLabel
 
         displayView.addSubview(badgeLabel)
         displayView.addSubview(editButton)
@@ -1605,10 +1803,15 @@ private final class DiffReviewCommentRowView: NSView {
 
     @objc private func editTapped() {
         guard editorView == nil else { return }
+        presentEditor(initialText: comment.body, selectedRange: nil, focus: true)
+    }
+
+    private func presentEditor(initialText: String, selectedRange: NSRange?, focus: Bool) {
+        closeEditor()
         displayView.isHidden = true
         let composer = DiffCommentComposerView(
             headerTitle: "Edit comment on \(comment.lineRangeLabel)",
-            initialText: comment.body,
+            initialText: initialText,
             submitTitle: "Save",
             onCancel: { [weak self] in
                 self?.closeEditor()
@@ -1623,7 +1826,11 @@ private final class DiffReviewCommentRowView: NSView {
         contentStack.addArrangedSubview(composer)
         composer.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         editorView = composer
-        composer.focusInput()
+        if let selectedRange {
+            composer.restoreSelection(selectedRange, focus: focus)
+        } else if focus {
+            composer.focusInput()
+        }
     }
 
     private func closeEditor() {
@@ -1641,14 +1848,19 @@ private final class DiffReviewCommentRowView: NSView {
 }
 
 @MainActor
-private final class DiffCommentComposerView: NSView {
+private final class DiffCommentComposerView: NSView, PhasmThemeRefreshable {
     private let onCancel: () -> Void
     private let onSubmit: (String) -> Void
 
     private let separator = PhasmHairlineView(orientation: .horizontal)
     private let titleLabel = NSTextField(labelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "⌘↩ to save · Esc to cancel")
     private let scrollView = NSScrollView()
     private let textView = DiffCommentInputTextView()
+
+    var currentDraftText: String { textView.string }
+    var currentSelectedRange: NSRange { textView.selectedRange() }
+    var isEditingFocused: Bool { window?.firstResponder === textView }
     private let cancelButton = PhasmPillButton(
         title: "Cancel",
         fontSize: 11,
@@ -1715,7 +1927,6 @@ private final class DiffCommentComposerView: NSView {
         submitButton.target = self
         submitButton.action = #selector(submitTapped)
 
-        let hintLabel = NSTextField(labelWithString: "⌘↩ to save · Esc to cancel")
         hintLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
         hintLabel.textColor = PhasmColors.textTertiary
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1765,12 +1976,29 @@ private final class DiffCommentComposerView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
     func focusInput() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.window?.makeFirstResponder(self.textView)
             let length = (self.textView.string as NSString).length
             self.textView.setSelectedRange(NSRange(location: length, length: 0))
+        }
+    }
+
+    func restoreSelection(_ range: NSRange, focus: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let length = (self.textView.string as NSString).length
+            let clampedLoc = range.location == NSNotFound ? length : max(0, min(range.location, length))
+            let clampedLen = max(0, min(range.length, length - clampedLoc))
+            if focus {
+                self.window?.makeFirstResponder(self.textView)
+            }
+            self.textView.setSelectedRange(NSRange(location: clampedLoc, length: clampedLen))
         }
     }
 
@@ -1781,6 +2009,10 @@ private final class DiffCommentComposerView: NSView {
         scrollView.contentView.backgroundColor = elevated
         scrollView.layer?.borderColor = PhasmColors.panelBorder.resolvedCGColor(in: scrollView)
         textView.backgroundColor = elevated
+        textView.textColor = PhasmColors.textPrimary
+        textView.insertionPointColor = PhasmColors.textPrimary
+        titleLabel.textColor = PhasmColors.textSecondary
+        hintLabel.textColor = PhasmColors.textTertiary
     }
 
     @objc private func cancelTapped() {
@@ -1814,9 +2046,11 @@ private final class DiffCommentInputTextView: NSTextView {
 }
 
 @MainActor
-private final class DiffUnmatchedCommentsCardView: NSView {
+private final class DiffUnmatchedCommentsCardView: NSView, PhasmThemeRefreshable {
     private let headerBar = NSView()
+    private let titleLabel = NSTextField(labelWithString: "Review Comments")
     private let rowsStack = NSStackView()
+    private var commentRows: [DiffReviewCommentRowView] = []
 
     init(
         comments: [InlineReviewComment],
@@ -1832,7 +2066,7 @@ private final class DiffUnmatchedCommentsCardView: NSView {
         headerBar.wantsLayer = true
         headerBar.translatesAutoresizingMaskIntoConstraints = false
 
-        let title = NSTextField(labelWithString: "Review Comments")
+        let title = titleLabel
         title.font = .systemFont(ofSize: 11.5, weight: .medium)
         title.textColor = PhasmColors.textSecondary
         title.translatesAutoresizingMaskIntoConstraints = false
@@ -1851,6 +2085,7 @@ private final class DiffUnmatchedCommentsCardView: NSView {
             )
             row.translatesAutoresizingMaskIntoConstraints = false
             rowsStack.addArrangedSubview(row)
+            commentRows.append(row)
             row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
         }
 
@@ -1885,9 +2120,27 @@ private final class DiffUnmatchedCommentsCardView: NSView {
         applyAppearance()
     }
 
+    func refreshTheme() {
+        applyAppearance()
+    }
+
+    func captureActiveEditDraft() -> DiffReviewCommentRowView.ActiveEditDraft? {
+        commentRows.compactMap { $0.captureActiveEditDraft() }.first
+    }
+
+    @discardableResult
+    func restoreActiveEditDraft(_ draft: DiffReviewCommentRowView.ActiveEditDraft) -> Bool {
+        for row in commentRows where row.commentID == draft.commentID {
+            row.restoreActiveEditDraft(draft)
+            return true
+        }
+        return false
+    }
+
     private func applyAppearance() {
         layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: self)
         layer?.borderColor = PhasmColors.hairline.resolvedCGColor(in: self)
         headerBar.layer?.backgroundColor = PhasmColors.elevatedSurface.resolvedCGColor(in: headerBar)
+        titleLabel.textColor = PhasmColors.textSecondary
     }
 }

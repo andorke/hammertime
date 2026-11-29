@@ -125,4 +125,44 @@ struct FileTreeOperationsTests {
         #expect(context.mainPaneRoot.tab(withID: treeTab.id) != nil)
         #expect(!context.recentFileURLs.contains(fileB.standardizedFileURL))
     }
+
+    @Test("resolvedPathForContainment handles non-existent files under symlinked roots and rejects escaping internal symlinks")
+    func resolvedPathForContainmentSymlinkedRootAndEscapingSymlink() throws {
+        let fm = FileManager.default
+        let baseDir = fm.temporaryDirectory
+            .appendingPathComponent("PhasmContainment-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: baseDir) }
+
+        let realRoot = baseDir.appendingPathComponent("real-root", isDirectory: true)
+        let outsideDir = baseDir.appendingPathComponent("outside", isDirectory: true)
+        let symlinkRoot = baseDir.appendingPathComponent("symlink-root", isDirectory: true)
+        try fm.createDirectory(at: realRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: symlinkRoot, withDestinationURL: realRoot)
+
+        let canonicalRealRoot = realRoot.standardizedFileURL.resolvingSymlinksInPath().path
+        let canonicalOutsideDir = outsideDir.standardizedFileURL.resolvingSymlinksInPath().path
+
+        // Non-existent nested file under symlinked root must resolve through the root symlink and be contained
+        let nonExistentUnderSymlinkRoot = symlinkRoot
+            .appendingPathComponent("NestedDir/NewFile.swift")
+        let resolvedValid = FileTreeOperations.resolvedPathForContainment(nonExistentUnderSymlinkRoot)
+        #expect(resolvedValid == "\(canonicalRealRoot)/NestedDir/NewFile.swift")
+        #expect(FileTreeOperations.isContained(nonExistentUnderSymlinkRoot, in: symlinkRoot))
+        #expect(FileTreeOperations.isContained(nonExistentUnderSymlinkRoot, in: realRoot))
+
+        // Internal symlink pointing outside root must resolve outside and be rejected for non-existent children
+        let escapingLink = realRoot.appendingPathComponent("escape-link")
+        try fm.createSymbolicLink(at: escapingLink, withDestinationURL: outsideDir)
+
+        let escapingNested = symlinkRoot.appendingPathComponent("escape-link/Sub/Evil.swift")
+        let resolvedEscaping = FileTreeOperations.resolvedPathForContainment(escapingNested)
+        #expect(resolvedEscaping == "\(canonicalOutsideDir)/Sub/Evil.swift")
+        #expect(!FileTreeOperations.isContained(escapingNested, in: symlinkRoot))
+        #expect(!FileTreeOperations.isContained(escapingNested, in: realRoot))
+
+        // Root itself is not strictly contained in root
+        #expect(!FileTreeOperations.isContained(symlinkRoot, in: symlinkRoot))
+    }
 }

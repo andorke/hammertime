@@ -488,6 +488,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
         inGroup groupID: UUID? = nil
     ) -> MainTabItem {
         let normalized = url.standardizedFileURL
+        let targetPath = normalized.resolvingSymlinksInPath().path
         recordRecentFile(normalized)
         let targetGroupID = resolvedGroupID(groupID)
         activeGroupID = targetGroupID
@@ -495,7 +496,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
         if let group = mainPaneRoot.group(for: targetGroupID),
            let existing = group.tabs.first(where: {
                if case .file = $0.kind {
-                   return $0.fileURL == normalized
+                   return $0.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == targetPath
                }
                return false
            }) {
@@ -523,12 +524,14 @@ public struct WorkspaceContext: Identifiable, Sendable {
         inGroup groupID: UUID? = nil
     ) -> MainTabItem {
         let normalized = url.standardizedFileURL
+        let targetPath = normalized.resolvingSymlinksInPath().path
         let targetGroupID = resolvedGroupID(groupID)
         activeGroupID = targetGroupID
 
         if let group = mainPaneRoot.group(for: targetGroupID),
            let existing = group.tabs.first(where: {
-               $0.fileURL == normalized && $0.kind == .diff(staged: staged)
+               $0.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == targetPath
+                   && $0.kind == .diff(staged: staged)
            }) {
             mainPaneRoot.selectTab(id: existing.id, in: targetGroupID)
             return existing
@@ -636,11 +639,11 @@ public struct WorkspaceContext: Identifiable, Sendable {
             return .suppressed
         }
 
-        let normalized = url.standardizedFileURL
+        let targetPath = url.standardizedFileURL.resolvingSymlinksInPath().path
         var firstAction: ExternalReloadAction = .noOpenTab
 
         for group in mainPaneRoot.allTabGroups {
-            for tab in group.tabs where tab.fileURL == normalized {
+            for tab in group.tabs where tab.fileURL?.standardizedFileURL.resolvingSymlinksInPath().path == targetPath {
                 guard case .file = tab.kind else { continue }
                 if tab.isDirty {
                     mainPaneRoot.updateTab(id: tab.id) { $0.hasExternalUpdate = true }

@@ -165,8 +165,27 @@ public enum PluginActionService {
         return parts.joined(separator: " ")
     }
 
+    private static func isValidShellEnvKey(_ key: String) -> Bool {
+        var scalars = key.unicodeScalars.makeIterator()
+        guard let first = scalars.next() else { return false }
+        let isFirstValid = (first >= "A" && first <= "Z")
+            || (first >= "a" && first <= "z")
+            || first == "_"
+        guard isFirstValid else { return false }
+        while let scalar = scalars.next() {
+            let isRestValid = (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "_"
+            if !isRestValid {
+                return false
+            }
+        }
+        return true
+    }
+
     public static func agentLaunchCommand(for agent: AgentPreset) -> String {
-        var env = agent.env
+        var env = agent.env.filter { isValidShellEnvKey($0.key) }
         if let pluginDir = agent.pluginDirectory, env["PHASM_PLUGIN_DIR"] == nil {
             env["PHASM_PLUGIN_DIR"] = pluginDir.standardizedFileURL.path
         }
@@ -244,31 +263,78 @@ public enum PluginActionService {
     private final class ProcessState: @unchecked Sendable {
         private let lock = NSLock()
         private var finished = false
+        private var cancelled = false
+        private var process: Process?
         private var timeoutWorkItem: DispatchWorkItem?
-        let process: Process
+        private var continuation: CheckedContinuation<PluginActionResult, Error>?
 
-        init(process: Process) {
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func setContinuation(_ continuation: CheckedContinuation<PluginActionResult, Error>) -> Bool {
+            lock.lock()
+            if cancelled || finished {
+                finished = true
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+                return false
+            }
+            self.continuation = continuation
+            lock.unlock()
+            return true
+        }
+
+        func attachProcess(_ process: Process) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !cancelled, !finished else { return false }
             self.process = process
+            return true
         }
 
         func setTimeoutWorkItem(_ workItem: DispatchWorkItem) {
             lock.lock()
             defer { lock.unlock() }
-            if finished {
+            if finished || cancelled {
                 workItem.cancel()
             } else {
                 timeoutWorkItem = workItem
             }
         }
 
-        func markFinished() -> Bool {
+        func takeContinuation() -> CheckedContinuation<PluginActionResult, Error>? {
             lock.lock()
             defer { lock.unlock() }
-            guard !finished else { return false }
+            guard !finished else { return nil }
             finished = true
             timeoutWorkItem?.cancel()
             timeoutWorkItem = nil
-            return true
+            let cont = continuation
+            continuation = nil
+            return cont
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let proc = process
+            var cont: CheckedContinuation<PluginActionResult, Error>?
+            if !finished {
+                finished = true
+                timeoutWorkItem?.cancel()
+                timeoutWorkItem = nil
+                cont = continuation
+                continuation = nil
+            }
+            lock.unlock()
+
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
+            cont?.resume(throwing: CancellationError())
         }
     }
 
@@ -283,86 +349,102 @@ public enum PluginActionService {
         environment: [String: String],
         timeoutSeconds: TimeInterval
     ) async throws -> PluginActionResult {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = executableURL
-                process.arguments = arguments
-                if let currentDirectoryURL {
-                    process.currentDirectoryURL = currentDirectoryURL
-                }
-                process.environment = environment
+        try Task.checkCancellation()
+        let state = ProcessState()
 
-                let stdoutPipe = Pipe()
-                let stderrPipe = Pipe()
-                process.standardOutput = stdoutPipe
-                process.standardError = stderrPipe
-                process.standardInput = FileHandle.nullDevice
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard state.setContinuation(continuation) else { return }
 
-                let state = ProcessState(process: process)
-                let stdoutBox = DataBox()
-                let stderrBox = DataBox()
-                let readGroup = DispatchGroup()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    process.executableURL = executableURL
+                    process.arguments = arguments
+                    if let currentDirectoryURL {
+                        process.currentDirectoryURL = currentDirectoryURL
+                    }
+                    process.environment = environment
 
-                process.terminationHandler = { terminatedProcess in
-                    readGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                        guard state.markFinished() else { return }
-                        let stdout = String(data: stdoutBox.data, encoding: .utf8) ?? ""
-                        let stderr = String(data: stderrBox.data, encoding: .utf8) ?? ""
-                        if terminatedProcess.terminationStatus == 0 {
-                            continuation.resume(returning: PluginActionResult(
-                                exitCode: 0,
-                                stdout: stdout,
-                                stderr: stderr
-                            ))
-                        } else {
-                            continuation.resume(throwing: PluginActionError.nonZeroExit(
-                                code: terminatedProcess.terminationStatus,
-                                stderr: stderr
-                            ))
+                    let stdoutPipe = Pipe()
+                    let stderrPipe = Pipe()
+                    process.standardOutput = stdoutPipe
+                    process.standardError = stderrPipe
+                    process.standardInput = FileHandle.nullDevice
+
+                    guard state.attachProcess(process) else { return }
+
+                    let stdoutBox = DataBox()
+                    let stderrBox = DataBox()
+                    let readGroup = DispatchGroup()
+
+                    process.terminationHandler = { terminatedProcess in
+                        readGroup.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
+                            guard let cont = state.takeContinuation() else { return }
+                            let stdout = String(data: stdoutBox.data, encoding: .utf8) ?? ""
+                            let stderr = String(data: stderrBox.data, encoding: .utf8) ?? ""
+                            if terminatedProcess.terminationStatus == 0 {
+                                cont.resume(returning: PluginActionResult(
+                                    exitCode: 0,
+                                    stdout: stdout,
+                                    stderr: stderr
+                                ))
+                            } else {
+                                cont.resume(throwing: PluginActionError.nonZeroExit(
+                                    code: terminatedProcess.terminationStatus,
+                                    stderr: stderr
+                                ))
+                            }
                         }
                     }
-                }
 
-                readGroup.enter()
-                readGroup.enter()
+                    readGroup.enter()
+                    readGroup.enter()
 
-                do {
-                    try process.run()
-                } catch {
-                    readGroup.leave()
-                    readGroup.leave()
-                    if state.markFinished() {
-                        continuation.resume(throwing: PluginActionError.launchFailed(error.localizedDescription))
+                    do {
+                        try process.run()
+                    } catch {
+                        readGroup.leave()
+                        readGroup.leave()
+                        if let cont = state.takeContinuation() {
+                            cont.resume(throwing: PluginActionError.launchFailed(error.localizedDescription))
+                        }
+                        return
                     }
-                    return
-                }
 
-                DispatchQueue.global(qos: .utility).async {
-                    stdoutBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    readGroup.leave()
-                }
-
-                DispatchQueue.global(qos: .utility).async {
-                    stderrBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    readGroup.leave()
-                }
-
-                if timeoutSeconds > 0 {
-                    let workItem = DispatchWorkItem {
-                        guard state.markFinished() else { return }
+                    if state.isCancelled {
                         if process.isRunning {
                             process.terminate()
                         }
-                        continuation.resume(throwing: PluginActionError.timedOut(seconds: timeoutSeconds))
                     }
-                    state.setTimeoutWorkItem(workItem)
-                    DispatchQueue.global(qos: .utility).asyncAfter(
-                        deadline: .now() + timeoutSeconds,
-                        execute: workItem
-                    )
+
+                    DispatchQueue.global(qos: .utility).async {
+                        stdoutBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        readGroup.leave()
+                    }
+
+                    DispatchQueue.global(qos: .utility).async {
+                        stderrBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        readGroup.leave()
+                    }
+
+                    if timeoutSeconds > 0 {
+                        let workItem = DispatchWorkItem {
+                            guard let cont = state.takeContinuation() else { return }
+                            if process.isRunning {
+                                process.terminate()
+                            }
+                            cont.resume(throwing: PluginActionError.timedOut(seconds: timeoutSeconds))
+                        }
+                        state.setTimeoutWorkItem(workItem)
+                        DispatchQueue.global(qos: .utility).asyncAfter(
+                            deadline: .now() + timeoutSeconds,
+                            execute: workItem
+                        )
+                    }
                 }
             }
+        } onCancel: {
+            state.cancel()
         }
     }
 }

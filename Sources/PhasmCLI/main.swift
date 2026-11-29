@@ -28,20 +28,6 @@ private func resolvedExecutablePath() -> String {
     return rawArg
 }
 
-private func resolvedSocketPath(environment: [String: String], allowDefaultFallback: Bool) -> String? {
-    if let envPath = environment["PHASM_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-       !envPath.isEmpty {
-        return envPath
-    }
-    if allowDefaultFallback {
-        let fallback = ControlSocketPath.symlinkURL().path
-        if FileManager.default.fileExists(atPath: fallback) {
-            return fallback
-        }
-    }
-    return nil
-}
-
 private func run() -> Int32 {
     let environment = ProcessInfo.processInfo.environment
     let args = Array(CommandLine.arguments.dropFirst())
@@ -60,7 +46,7 @@ private func run() -> Int32 {
         return 0
 
     case .event(let event):
-        guard let socketPath = resolvedSocketPath(environment: environment, allowDefaultFallback: false) else {
+        guard let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment) else {
             return 0
         }
         do {
@@ -75,8 +61,8 @@ private func run() -> Int32 {
         }
         return 0
 
-    case .hookClaude(let sessionID, let explicitSocketPath):
-        guard let socketPath = explicitSocketPath ?? resolvedSocketPath(environment: environment, allowDefaultFallback: false) else {
+    case .hookClaude(let sessionID, _):
+        guard let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment) else {
             return 0
         }
         let stdinData = FileHandle.standardInput.readDataToEndOfFile()
@@ -86,18 +72,18 @@ private func run() -> Int32 {
         _ = try? ControlSocketClient.send(.event(event), socketPath: socketPath, timeoutSeconds: 1.0)
         return 0
 
-    case .hookAgy(let sessionID, let explicitSocketPath):
+    case .hookAgy(let sessionID, _):
         let stdinData = FileHandle.standardInput.readDataToEndOfFile()
         let response = AgyHookMapper.stdoutResponse(for: stdinData)
-        if let socketPath = explicitSocketPath ?? resolvedSocketPath(environment: environment, allowDefaultFallback: false),
+        if let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment),
            let event = AgyHookMapper.mapHookPayload(stdinData, sessionID: sessionID) {
             _ = try? ControlSocketClient.send(.event(event), socketPath: socketPath, timeoutSeconds: 1.0)
         }
         print(response)
         return 0
 
-    case .hookCodex(let sessionID, let explicitSocketPath):
-        guard let socketPath = explicitSocketPath ?? resolvedSocketPath(environment: environment, allowDefaultFallback: true) else {
+    case .hookCodex(let sessionID, _):
+        guard let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment) else {
             return 0
         }
         let stdinData = FileHandle.standardInput.readDataToEndOfFile()
@@ -157,7 +143,7 @@ private func run() -> Int32 {
         }
 
     case .open(let path, let line, let column, let sessionID):
-        guard let socketPath = resolvedSocketPath(environment: environment, allowDefaultFallback: true) else {
+        guard let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment) else {
             fputs("phasm: Phasm control socket is not available\n", stderr)
             return 1
         }
@@ -178,7 +164,7 @@ private func run() -> Int32 {
         }
 
     case .diff(let path, let sessionID):
-        guard let socketPath = resolvedSocketPath(environment: environment, allowDefaultFallback: true) else {
+        guard let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment) else {
             fputs("phasm: Phasm control socket is not available\n", stderr)
             return 1
         }
@@ -199,7 +185,7 @@ private func run() -> Int32 {
         }
 
     case .notify(let sessionID, let title, let body):
-        guard let socketPath = resolvedSocketPath(environment: environment, allowDefaultFallback: true) else {
+        guard let socketPath = PhasmCLIParser.resolveSocketPath(for: command, environment: environment) else {
             fputs("phasm: Phasm control socket is not available\n", stderr)
             return 1
         }

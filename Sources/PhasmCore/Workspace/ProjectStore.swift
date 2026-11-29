@@ -157,15 +157,22 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
         self.id = workspace.id
         self.rootPath = workspace.rootURL.standardizedFileURL.path
         self.name = workspace.name
-        self.mainPaneRoot = SavedPaneNode(paneNode: workspace.mainPaneRoot)
-        self.activeGroupID = workspace.activeGroupID
+        let collapsedRoot = SavedPaneNode(paneNode: workspace.mainPaneRoot, fallbackGroupID: workspace.activeGroupID)
+        self.mainPaneRoot = collapsedRoot
+        self.activeGroupID = collapsedRoot.containsGroup(id: workspace.activeGroupID)
+            ? workspace.activeGroupID
+            : collapsedRoot.firstGroupID
         self.recentFilePaths = workspace.recentFileURLs.map { $0.standardizedFileURL.path }
     }
 
     public func toWorkspaceContext() -> WorkspaceContext {
         let safePath = rootPath.isEmpty ? FileManager.default.homeDirectoryForCurrentUser.path : rootPath
         let rootURL = URL(fileURLWithPath: safePath).standardizedFileURL
-        let restoredPaneRoot = mainPaneRoot.toMainPaneNode(workspaceRoot: rootURL)
+        let collapsedSavedRoot = mainPaneRoot.collapsingEmptyBranches(fallbackGroupID: activeGroupID)
+        let restoredPaneRoot = collapsedSavedRoot.toMainPaneNode(workspaceRoot: rootURL)
+        let resolvedActiveGroupID = collapsedSavedRoot.containsGroup(id: activeGroupID)
+            ? activeGroupID
+            : collapsedSavedRoot.firstGroupID
         let recentURLs = recentFilePaths
             .filter { !$0.isEmpty }
             .map { URL(fileURLWithPath: $0).standardizedFileURL }
@@ -175,7 +182,7 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
             rootURL: rootURL,
             name: name,
             mainPaneRoot: restoredPaneRoot,
-            activeGroupID: activeGroupID,
+            activeGroupID: resolvedActiveGroupID,
             recentFileURLs: recentURLs
         )
     }
@@ -186,21 +193,73 @@ public indirect enum SavedPaneNode: Codable, Equatable, Sendable {
     case split(axis: TerminalSplitAxis, ratio: Double, first: SavedPaneNode, second: SavedPaneNode)
 
     public init(paneNode: MainPaneNode) {
+        self.init(paneNode: paneNode, fallbackGroupID: nil)
+    }
+
+    init(paneNode: MainPaneNode, fallbackGroupID: UUID?) {
+        let raw = Self.makeRaw(paneNode: paneNode)
+        self = raw.collapsingEmptyBranches(fallbackGroupID: fallbackGroupID)
+    }
+
+    private static func makeRaw(paneNode: MainPaneNode) -> SavedPaneNode {
         switch paneNode {
         case .tabs(let group):
-            self = .tabs(SavedTabGroup(group: group))
+            return .tabs(SavedTabGroup(group: group))
         case .split(let axis, let ratio, let first, let second):
-            self = .split(
+            return .split(
                 axis: axis,
                 ratio: ratio,
-                first: SavedPaneNode(paneNode: first),
-                second: SavedPaneNode(paneNode: second)
+                first: makeRaw(paneNode: first),
+                second: makeRaw(paneNode: second)
             )
         }
     }
 
-    public func toMainPaneNode(workspaceRoot: URL) -> MainPaneNode {
+    var firstGroupID: UUID {
         switch self {
+        case .tabs(let group):
+            return group.id
+        case .split(_, _, let first, _):
+            return first.firstGroupID
+        }
+    }
+
+    func containsGroup(id: UUID) -> Bool {
+        switch self {
+        case .tabs(let group):
+            return group.id == id
+        case .split(_, _, let first, let second):
+            return first.containsGroup(id: id) || second.containsGroup(id: id)
+        }
+    }
+
+    func collapsingEmptyBranches(fallbackGroupID: UUID? = nil) -> SavedPaneNode {
+        if let pruned = prunedNonEmpty() {
+            return pruned
+        }
+        return .tabs(SavedTabGroup(id: fallbackGroupID ?? firstGroupID, tabs: [], activeTabID: nil))
+    }
+
+    private func prunedNonEmpty() -> SavedPaneNode? {
+        switch self {
+        case .tabs(let group):
+            return group.tabs.isEmpty ? nil : .tabs(group)
+        case .split(let axis, let ratio, let first, let second):
+            let prunedFirst = first.prunedNonEmpty()
+            let prunedSecond = second.prunedNonEmpty()
+            switch (prunedFirst, prunedSecond) {
+            case (.some(let lhs), .some(let rhs)):
+                return .split(axis: axis, ratio: ratio, first: lhs, second: rhs)
+            case (.some(let only), .none), (.none, .some(let only)):
+                return only
+            case (.none, .none):
+                return nil
+            }
+        }
+    }
+
+    public func toMainPaneNode(workspaceRoot: URL) -> MainPaneNode {
+        switch collapsingEmptyBranches() {
         case .tabs(let group):
             return .tabs(group.toMainTabGroup(workspaceRoot: workspaceRoot))
         case .split(let axis, let ratio, let first, let second):

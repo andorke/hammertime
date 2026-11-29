@@ -77,6 +77,11 @@ public struct PluginAction: Identifiable, Sendable, Equatable {
 }
 
 public struct PhasmPlugin: Identifiable, Sendable, Equatable {
+    struct FormatterMetadata: Sendable, Equatable {
+        var explicitID: String?
+        var explicitName: String?
+    }
+
     public let id: String
     public var name: String
     public var version: String?
@@ -88,6 +93,7 @@ public struct PhasmPlugin: Identifiable, Sendable, Equatable {
     public var agents: [AgentPreset]
     public var formatters: [FormatterPreset]
     public var actions: [PluginAction]
+    var formatterMetadata: [FormatterMetadata]
 
     public init(
         id: String,
@@ -102,6 +108,36 @@ public struct PhasmPlugin: Identifiable, Sendable, Equatable {
         formatters: [FormatterPreset] = [],
         actions: [PluginAction] = []
     ) {
+        self.init(
+            id: id,
+            name: name,
+            version: version,
+            description: description,
+            enabled: enabled,
+            directory: directory,
+            theme: theme,
+            themes: themes,
+            agents: agents,
+            formatters: formatters,
+            actions: actions,
+            formatterMetadata: []
+        )
+    }
+
+    init(
+        id: String,
+        name: String,
+        version: String? = nil,
+        description: String? = nil,
+        enabled: Bool = true,
+        directory: URL,
+        theme: PhasmTheme? = nil,
+        themes: [PhasmColorPalette] = [],
+        agents: [AgentPreset] = [],
+        formatters: [FormatterPreset] = [],
+        actions: [PluginAction] = [],
+        formatterMetadata: [FormatterMetadata]
+    ) {
         self.id = id
         self.name = name
         self.version = version
@@ -113,6 +149,21 @@ public struct PhasmPlugin: Identifiable, Sendable, Equatable {
         self.agents = agents
         self.formatters = formatters
         self.actions = actions
+        self.formatterMetadata = formatterMetadata
+    }
+
+    public static func == (lhs: PhasmPlugin, rhs: PhasmPlugin) -> Bool {
+        lhs.id == rhs.id
+            && lhs.name == rhs.name
+            && lhs.version == rhs.version
+            && lhs.description == rhs.description
+            && lhs.enabled == rhs.enabled
+            && lhs.directory == rhs.directory
+            && lhs.theme == rhs.theme
+            && lhs.themes == rhs.themes
+            && lhs.agents == rhs.agents
+            && lhs.formatters == rhs.formatters
+            && lhs.actions == rhs.actions
     }
 }
 
@@ -225,10 +276,14 @@ public enum PhasmPluginLoader {
             from: parsed.agentTables,
             pluginDirectory: standardizedDir
         )
-        let formatters = PhasmConfigLoader.buildFormatters(
+        let parsedFormatters = PhasmConfigLoader.buildFormatters(
             from: parsed.formatterTables,
             pluginDirectory: standardizedDir
-        ).map(\.preset)
+        )
+        let formatters = parsedFormatters.map(\.preset)
+        let formatterMetadata = parsedFormatters.map {
+            PhasmPlugin.FormatterMetadata(explicitID: $0.explicitID, explicitName: $0.explicitName)
+        }
         let actions = PhasmConfigLoader.buildActions(
             from: parsed.actionTables,
             pluginDirectory: standardizedDir
@@ -246,7 +301,8 @@ public enum PhasmPluginLoader {
             themes: themes,
             agents: agents,
             formatters: formatters,
-            actions: actions
+            actions: actions,
+            formatterMetadata: formatterMetadata
         )
     }
 
@@ -262,8 +318,14 @@ public enum PhasmPluginLoader {
         for agent in plugin.agents {
             PhasmConfigLoader.upsertAgent(agent, into: &config)
         }
-        for formatter in plugin.formatters {
-            PhasmConfigLoader.upsertFormatter(formatter, into: &config)
+        for (index, formatter) in plugin.formatters.enumerated() {
+            let metadata = index < plugin.formatterMetadata.count ? plugin.formatterMetadata[index] : nil
+            PhasmConfigLoader.upsertFormatter(
+                formatter,
+                explicitID: metadata?.explicitID,
+                explicitName: metadata?.explicitName,
+                into: &config
+            )
         }
         for action in plugin.actions {
             PhasmConfigLoader.upsertAction(action, into: &config)

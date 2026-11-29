@@ -105,25 +105,107 @@ struct ProjectStoreTests {
         #expect(g2.tabs[0].kind == .diff(staged: true))
         #expect(g2.activeTabID == diffTabA.id)
 
-        // Verify wsB split structure: terminal-only group is preserved as empty with activeTabID == nil
+        // Verify wsB split structure: terminal-only branch is collapsed so only the file-tab group remains
         let restoredWsB = restoredState.workspaces[1]
         #expect(restoredWsB.activeGroupID == splitGroupB)
-        guard case .split(let axisB, let ratioB, let firstB, let secondB) = restoredWsB.mainPaneRoot else {
-            Issue.record("Expected split root in restored wsB")
+        guard case .tabs(let bg) = restoredWsB.mainPaneRoot else {
+            Issue.record("Expected collapsed single tab group in restored wsB, got \(restoredWsB.mainPaneRoot)")
             return
         }
-        #expect(axisB == .horizontal)
-        #expect(ratioB == 0.65)
-        guard case .tabs(let bg1) = firstB, case .tabs(let bg2) = secondB else {
-            Issue.record("Expected leaf groups in restored wsB")
+        #expect(bg.id == splitGroupB)
+        #expect(bg.tabs.map(\.id) == [fileTabB.id])
+        #expect(bg.activeTabID == fileTabB.id)
+    }
+
+    @Test("PhasmProject collapses terminal-only split branch when saving and restoring layout")
+    func collapsesTerminalOnlySplitBranch() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PhasmProjectStoreCollapse-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let repoA = tempRoot.appendingPathComponent("repo-a", isDirectory: true)
+        let repoB = tempRoot.appendingPathComponent("repo-b", isDirectory: true)
+
+        // Workspace A: file tab on left, terminal-only split on right; activeGroupID is the terminal-only group
+        var wsA = WorkspaceContext(rootURL: repoA, name: "Repo A")
+        let leftGroupA = wsA.activeGroupID
+        let fileTabA = wsA.openFile(repoA.appendingPathComponent("App.swift"))
+        let termTabA = MainTabItem(
+            title: "zsh",
+            kind: .terminal(TerminalSession(title: "zsh", workingDirectory: repoA))
+        )
+        let rightTermGroupA = wsA.splitGroup(axis: .vertical, newTab: termTabA, ratio: 0.5)
+        #expect(wsA.activeGroupID == rightTermGroupA)
+
+        // Workspace B: terminal-only tabs in BOTH sides of a split -> should collapse to a single empty root group
+        var wsB = WorkspaceContext(rootURL: repoB, name: "Repo B")
+        wsB.openTerminal(TerminalSession(title: "zsh 1", workingDirectory: repoB))
+        let termTabB2 = MainTabItem(
+            title: "zsh 2",
+            kind: .terminal(TerminalSession(title: "zsh 2", workingDirectory: repoB))
+        )
+        wsB.splitGroup(axis: .horizontal, newTab: termTabB2, ratio: 0.5)
+
+        let state = AppWorkspaceState(workspaces: [wsA, wsB], activeWorkspaceID: wsA.id)
+        let project = PhasmProject.snapshot(
+            name: "Collapse Test",
+            appState: state,
+            sectionHeightRatios: [:]
+        )
+
+        // Saved snapshot itself must already be collapsed
+        guard case .tabs(let savedGroupA) = project.workspaces[0].mainPaneRoot else {
+            Issue.record("Expected collapsed saved root for wsA, got \(project.workspaces[0].mainPaneRoot)")
             return
         }
-        #expect(bg1.id == termOnlyGroupB)
-        #expect(bg1.tabs.isEmpty)
-        #expect(bg1.activeTabID == nil)
-        #expect(bg2.id == splitGroupB)
-        #expect(bg2.tabs.map(\.id) == [fileTabB.id])
-        #expect(bg2.activeTabID == fileTabB.id)
+        #expect(savedGroupA.id == leftGroupA)
+        #expect(savedGroupA.tabs.map(\.id) == [fileTabA.id])
+        #expect(project.workspaces[0].activeGroupID == leftGroupA)
+
+        guard case .tabs(let savedGroupB) = project.workspaces[1].mainPaneRoot else {
+            Issue.record("Expected single empty saved root group for wsB, got \(project.workspaces[1].mainPaneRoot)")
+            return
+        }
+        #expect(savedGroupB.tabs.isEmpty)
+        #expect(savedGroupB.activeTabID == nil)
+
+        // Restoring also produces collapsed layout
+        let restored = project.restoreAppState().appState
+        guard case .tabs(let restoredGroupA) = restored.workspaces[0].mainPaneRoot else {
+            Issue.record("Expected collapsed restored root for wsA")
+            return
+        }
+        #expect(restoredGroupA.id == leftGroupA)
+        #expect(restoredGroupA.tabs.map(\.id) == [fileTabA.id])
+        #expect(restored.workspaces[0].activeGroupID == leftGroupA)
+
+        guard case .tabs(let restoredGroupB) = restored.workspaces[1].mainPaneRoot else {
+            Issue.record("Expected single empty restored root group for wsB")
+            return
+        }
+        #expect(restoredGroupB.tabs.isEmpty)
+
+        // Legacy saved layout containing a split with an empty branch collapses on restore
+        let legacyEmptyGroup = SavedTabGroup(id: UUID(), tabs: [], activeTabID: nil)
+        let legacyFileGroup = SavedTabGroup(
+            id: UUID(),
+            tabs: [SavedTabItem(title: "Main.swift", kind: .file(path: repoA.appendingPathComponent("Main.swift").path))],
+            activeTabID: nil
+        )
+        let legacyWorkspace = SavedWorkspaceSnapshot(
+            id: UUID(),
+            rootPath: repoA.path,
+            name: "Legacy",
+            mainPaneRoot: .split(axis: .vertical, ratio: 0.5, first: .tabs(legacyEmptyGroup), second: .tabs(legacyFileGroup)),
+            activeGroupID: legacyEmptyGroup.id
+        )
+        let restoredLegacy = legacyWorkspace.toWorkspaceContext()
+        guard case .tabs(let restoredLegacyGroup) = restoredLegacy.mainPaneRoot else {
+            Issue.record("Expected legacy empty split branch to collapse on restore")
+            return
+        }
+        #expect(restoredLegacyGroup.id == legacyFileGroup.id)
+        #expect(restoredLegacy.activeGroupID == legacyFileGroup.id)
     }
 
     @Test("listProjects sorts by updatedAt descending, loadLastProject tracks session, and deleteProject removes project")
