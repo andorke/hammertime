@@ -1,0 +1,159 @@
+import AppKit
+import UniformTypeIdentifiers
+
+struct FileTypeGroup: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let extensions: [String]
+}
+
+enum FileAssociationError: LocalizedError {
+    case notAppBundle
+    case invalidExtension(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notAppBundle:
+            return "File associations require running the bundled Phasm.app."
+        case .invalidExtension(let ext):
+            return "Unable to resolve a file type for .\(ext)."
+        }
+    }
+}
+
+@MainActor
+enum FileAssociationService {
+    static let groups: [FileTypeGroup] = [
+        FileTypeGroup(
+            id: "markdown-text",
+            title: "Markdown & Text",
+            extensions: ["md", "txt", "log"]
+        ),
+        FileTypeGroup(
+            id: "config-data",
+            title: "Config & Data",
+            extensions: ["json", "yaml", "yml", "toml", "xml"]
+        ),
+        FileTypeGroup(
+            id: "web",
+            title: "Web",
+            extensions: ["html", "css", "js", "ts", "tsx", "jsx"]
+        ),
+        FileTypeGroup(
+            id: "systems-mobile",
+            title: "Systems & Mobile",
+            extensions: ["swift", "c", "h", "cpp", "rs", "go"]
+        ),
+        FileTypeGroup(
+            id: "scripting-shell",
+            title: "Scripting & Shell",
+            extensions: ["py", "rb", "sh", "zsh"]
+        ),
+    ]
+
+    static func normalizeExtension(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while value.hasPrefix(".") {
+            value.removeFirst()
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func resolveContentTypes(for extensions: [String]) -> [(ext: String, type: UTType)] {
+        var seen = Set<UTType>()
+        var result: [(ext: String, type: UTType)] = []
+
+        for raw in extensions {
+            let ext = normalizeExtension(raw)
+            guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { continue }
+            if seen.insert(type).inserted {
+                result.append((ext: ext, type: type))
+            }
+        }
+        return result
+    }
+
+    static func isPhasmAppBundle() -> Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+            && Bundle.main.bundleIdentifier != nil
+    }
+
+    static func currentDefaultAppName(for ext: String) -> String? {
+        let normalized = normalizeExtension(ext)
+        guard !normalized.isEmpty,
+              let type = UTType(filenameExtension: normalized),
+              let appURL = NSWorkspace.shared.urlForApplication(toOpen: type)
+        else {
+            return nil
+        }
+
+        if let bundle = Bundle(url: appURL) {
+            if let displayName = bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
+               !displayName.isEmpty
+            {
+                return stripAppSuffix(displayName)
+            }
+            if let name = bundle.object(forInfoDictionaryKey: "CFBundleName") as? String,
+               !name.isEmpty
+            {
+                return stripAppSuffix(name)
+            }
+        }
+        return appURL.deletingPathExtension().lastPathComponent
+    }
+
+    static func isPhasmDefault(for extensions: [String]) -> (matched: Int, total: Int) {
+        let normalized = extensions.map(normalizeExtension).filter { !$0.isEmpty }
+        guard let phasmBundleID = Bundle.main.bundleIdentifier else {
+            return (0, normalized.count)
+        }
+
+        var matched = 0
+        for ext in normalized {
+            guard let type = UTType(filenameExtension: ext),
+                  let appURL = NSWorkspace.shared.urlForApplication(toOpen: type),
+                  let appBundleID = Bundle(url: appURL)?.bundleIdentifier
+            else {
+                continue
+            }
+            if appBundleID == phasmBundleID {
+                matched += 1
+            }
+        }
+        return (matched, normalized.count)
+    }
+
+    static func setPhasmAsDefault(for extensions: [String]) async -> (succeeded: [String], failed: [(String, Error)]) {
+        let normalized = extensions.map(normalizeExtension).filter { !$0.isEmpty }
+        guard isPhasmAppBundle() else {
+            return ([], normalized.map { ($0, FileAssociationError.notAppBundle) })
+        }
+
+        var failed: [(String, Error)] = []
+        for ext in normalized where UTType(filenameExtension: ext) == nil {
+            failed.append((ext, FileAssociationError.invalidExtension(ext)))
+        }
+
+        let resolved = resolveContentTypes(for: normalized)
+        let appURL = Bundle.main.bundleURL
+        var succeeded: [String] = []
+
+        for entry in resolved {
+            do {
+                try await NSWorkspace.shared.setDefaultApplication(at: appURL, toOpen: entry.type)
+                succeeded.append(entry.ext)
+            } catch {
+                failed.append((entry.ext, error))
+            }
+        }
+
+        return (succeeded, failed)
+    }
+
+    private static func stripAppSuffix(_ name: String) -> String {
+        if name.lowercased().hasSuffix(".app") {
+            return String(name.dropLast(4))
+        }
+        return name
+    }
+}

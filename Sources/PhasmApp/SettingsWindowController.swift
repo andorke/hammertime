@@ -15,6 +15,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private enum Tab: Int {
         case general = 0
         case agentsAndHooks = 1
+        case fileTypes = 2
     }
 
     private static let commonMonospaceFonts: [String] = [
@@ -43,7 +44,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let settingsWindow: SettingsWindow
     private let rootView = SettingsRootView()
     private let tabSegment = NSSegmentedControl(
-        labels: ["General & Editor", "Agents & Hooks"],
+        labels: ["General & Editor", "Agents & Hooks", "File Types"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -85,6 +86,31 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     )
     private let hooksListStack = NSStackView()
     private let cliAgentsListStack = NSStackView()
+
+    // File Types controls
+    private let fileTypesStack = NSStackView()
+    private let setAllDefaultButton = PhasmPillButton(
+        title: "Set All as Default",
+        fontSize: 11.5,
+        weight: .medium,
+        horizontalPadding: 10,
+        verticalPadding: 4
+    )
+    private let bundleWarningBanner = SettingsWarningBannerView(
+        text: "File associations require running the bundled Phasm.app."
+    )
+    private let fileTypesListStack = NSStackView()
+    private let fileTypesFeedbackLabel = SettingsFeedbackLabel()
+    private let customExtensionField = NSTextField()
+    private let customExtensionButton = PhasmPillButton(
+        title: "Set Default",
+        fontSize: 11.5,
+        weight: .medium,
+        horizontalPadding: 10,
+        verticalPadding: 4
+    )
+    private let customExtensionFeedbackLabel = SettingsFeedbackLabel()
+    private var isUpdatingFileTypes = false
 
     // Footer controls
     private let globalConfigPathLabel = SettingsLabel(
@@ -232,12 +258,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
         setupGeneralTab()
         setupAgentsTab()
+        setupFileTypesTab()
         setupFooter()
 
         contentStack.addArrangedSubview(generalStack)
         contentStack.addArrangedSubview(agentsStack)
+        contentStack.addArrangedSubview(fileTypesStack)
         generalStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         agentsStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        fileTypesStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
         rootView.addSubview(tabSegment)
         rootView.addSubview(topDivider)
@@ -519,6 +548,109 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         cliCard.widthAnchor.constraint(equalTo: agentsStack.widthAnchor).isActive = true
     }
 
+    private func setupFileTypesTab() {
+        fileTypesStack.orientation = .vertical
+        fileTypesStack.alignment = .leading
+        fileTypesStack.spacing = 14
+        fileTypesStack.translatesAutoresizingMaskIntoConstraints = false
+
+        // Header row with title, subtitle, and Set All button
+        let headerRow = NSView()
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerTitle = SettingsSectionHeader(title: "Default File Associations")
+        let headerSubtitle = SettingsLabel(
+            text: "Open selected code and text files in Phasm when double-clicked in Finder.",
+            size: 11.5,
+            weight: .regular,
+            role: .secondary
+        )
+
+        let headerTextStack = NSStackView(views: [headerTitle, headerSubtitle])
+        headerTextStack.orientation = .vertical
+        headerTextStack.alignment = .leading
+        headerTextStack.spacing = 4
+        headerTextStack.translatesAutoresizingMaskIntoConstraints = false
+
+        setAllDefaultButton.target = self
+        setAllDefaultButton.action = #selector(setAllFileTypesTapped)
+        setAllDefaultButton.setContentHuggingPriority(.required, for: .horizontal)
+        setAllDefaultButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        headerRow.addSubview(headerTextStack)
+        headerRow.addSubview(setAllDefaultButton)
+
+        NSLayoutConstraint.activate([
+            headerTextStack.topAnchor.constraint(equalTo: headerRow.topAnchor),
+            headerTextStack.bottomAnchor.constraint(equalTo: headerRow.bottomAnchor),
+            headerTextStack.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor),
+            headerTextStack.trailingAnchor.constraint(lessThanOrEqualTo: setAllDefaultButton.leadingAnchor, constant: -12),
+
+            setAllDefaultButton.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            setAllDefaultButton.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor),
+        ])
+
+        fileTypesStack.addArrangedSubview(headerRow)
+        headerRow.widthAnchor.constraint(equalTo: fileTypesStack.widthAnchor).isActive = true
+
+        // Bundle warning banner (shown only when not running from .app bundle)
+        fileTypesStack.addArrangedSubview(bundleWarningBanner)
+        bundleWarningBanner.widthAnchor.constraint(equalTo: fileTypesStack.widthAnchor).isActive = true
+
+        // Curated file type groups card
+        let groupsCard = SettingsCardView()
+        fileTypesListStack.orientation = .vertical
+        fileTypesListStack.alignment = .leading
+        fileTypesListStack.spacing = 0
+        fileTypesListStack.translatesAutoresizingMaskIntoConstraints = false
+        groupsCard.addRow(fileTypesListStack)
+        fileTypesListStack.widthAnchor.constraint(equalTo: groupsCard.contentWidthAnchor).isActive = true
+
+        fileTypesStack.addArrangedSubview(groupsCard)
+        groupsCard.widthAnchor.constraint(equalTo: fileTypesStack.widthAnchor).isActive = true
+
+        fileTypesFeedbackLabel.isHidden = true
+        fileTypesStack.addArrangedSubview(fileTypesFeedbackLabel)
+        fileTypesFeedbackLabel.widthAnchor.constraint(equalTo: fileTypesStack.widthAnchor).isActive = true
+
+        // Custom Extension section
+        let customHeader = SettingsSectionHeader(title: "Custom Extension")
+        let customCard = SettingsCardView()
+
+        customExtensionField.placeholderString = ".sql"
+        customExtensionField.font = .monospacedSystemFont(ofSize: 12.5, weight: .regular)
+        customExtensionField.target = self
+        customExtensionField.action = #selector(setCustomExtensionTapped)
+        customExtensionField.translatesAutoresizingMaskIntoConstraints = false
+
+        customExtensionButton.target = self
+        customExtensionButton.action = #selector(setCustomExtensionTapped)
+        customExtensionButton.setContentHuggingPriority(.required, for: .horizontal)
+        customExtensionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let customRow = NSStackView(views: [customExtensionField, customExtensionButton])
+        customRow.orientation = .horizontal
+        customRow.alignment = .centerY
+        customRow.spacing = 10
+        customRow.translatesAutoresizingMaskIntoConstraints = false
+
+        customExtensionFeedbackLabel.isHidden = true
+
+        let customContentStack = NSStackView(views: [customRow, customExtensionFeedbackLabel])
+        customContentStack.orientation = .vertical
+        customContentStack.alignment = .leading
+        customContentStack.spacing = 6
+        customContentStack.translatesAutoresizingMaskIntoConstraints = false
+
+        customCard.addRow(customContentStack)
+        customRow.widthAnchor.constraint(equalTo: customContentStack.widthAnchor).isActive = true
+        customExtensionFeedbackLabel.widthAnchor.constraint(equalTo: customContentStack.widthAnchor).isActive = true
+
+        fileTypesStack.addArrangedSubview(customHeader)
+        fileTypesStack.addArrangedSubview(customCard)
+        customCard.widthAnchor.constraint(equalTo: fileTypesStack.widthAnchor).isActive = true
+    }
+
     private func setupFooter() {
         footerView.translatesAutoresizingMaskIntoConstraints = false
 
@@ -597,6 +729,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         // Hooks & CLI agents
         rebuildHooksList()
         rebuildCLIAgentsList()
+        rebuildFileTypesList()
 
         // Footer
         let hasProjectConfig = state.activeProjectConfigURL != nil
@@ -792,9 +925,76 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         }
     }
 
+    private func rebuildFileTypesList() {
+        for view in fileTypesListStack.arrangedSubviews {
+            fileTypesListStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        let isBundleAvailable = FileAssociationService.isPhasmAppBundle()
+        bundleWarningBanner.isHidden = isBundleAvailable
+        let disabledTip = "File associations require running the bundled Phasm.app"
+
+        var allGroupsDefault = true
+
+        for (index, group) in FileAssociationService.groups.enumerated() {
+            if index > 0 {
+                let divider = PhasmHairlineView()
+                fileTypesListStack.addArrangedSubview(divider)
+                divider.widthAnchor.constraint(equalTo: fileTypesListStack.widthAnchor).isActive = true
+            }
+
+            let status = FileAssociationService.isPhasmDefault(for: group.extensions)
+            let isAllDefault = status.total > 0 && status.matched == status.total
+            if !isAllDefault {
+                allGroupsDefault = false
+            }
+
+            let pillText: String
+            let pillStyle: SettingsStatusPillView.Style
+            if isAllDefault {
+                pillText = "Default"
+                pillStyle = .positive
+            } else if status.matched > 0 {
+                pillText = "Partial (\(status.matched)/\(status.total))"
+                pillStyle = .warning
+            } else {
+                let appNames = Set(group.extensions.compactMap { FileAssociationService.currentDefaultAppName(for: $0) })
+                pillText = appNames.count == 1 ? (appNames.first ?? "Other") : "Other"
+                pillStyle = .neutral
+            }
+
+            let extensionsText = group.extensions.map { ".\($0)" }.joined(separator: ", ")
+            let row = SettingsFileTypeRowView(
+                title: group.title,
+                extensionsSubtitle: extensionsText,
+                statusText: pillText,
+                statusStyle: pillStyle,
+                buttonTitle: isAllDefault ? "Default" : "Set Default",
+                isButtonEnabled: isBundleAvailable && !isAllDefault && !isUpdatingFileTypes,
+                disabledToolTip: isBundleAvailable ? nil : disabledTip,
+                onSetDefault: { [weak self] in
+                    self?.associateExtensions(group.extensions)
+                }
+            )
+            fileTypesListStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: fileTypesListStack.widthAnchor).isActive = true
+        }
+
+        setAllDefaultButton.isEnabled = isBundleAvailable && !allGroupsDefault && !isUpdatingFileTypes
+        setAllDefaultButton.toolTip = isBundleAvailable ? nil : disabledTip
+        customExtensionButton.isEnabled = isBundleAvailable && !isUpdatingFileTypes
+        customExtensionButton.toolTip = isBundleAvailable ? nil : disabledTip
+        customExtensionField.isEnabled = isBundleAvailable && !isUpdatingFileTypes
+    }
+
     private func updateVisibleTab() {
         generalStack.isHidden = currentTab != .general
         agentsStack.isHidden = currentTab != .agentsAndHooks
+        fileTypesStack.isHidden = currentTab != .fileTypes
+        if currentTab == .fileTypes {
+            rebuildFileTypesList()
+        }
         scrollView.contentView.scroll(to: .zero)
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
@@ -930,6 +1130,73 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     @objc private func openProjectConfigTapped() {
         onOpenProjectConfig?()
+    }
+
+    @objc private func setAllFileTypesTapped() {
+        let allExtensions = FileAssociationService.groups.flatMap(\.extensions)
+        associateExtensions(allExtensions)
+    }
+
+    @objc private func setCustomExtensionTapped() {
+        guard !isUpdatingFileTypes else { return }
+        let normalized = FileAssociationService.normalizeExtension(customExtensionField.stringValue)
+        guard !normalized.isEmpty else {
+            customExtensionFeedbackLabel.set(text: "Enter a file extension, e.g. .sql", style: .error)
+            customExtensionFeedbackLabel.isHidden = false
+            return
+        }
+
+        isUpdatingFileTypes = true
+        customExtensionFeedbackLabel.isHidden = true
+        rebuildFileTypesList()
+
+        Task { @MainActor [weak self] in
+            let result = await FileAssociationService.setPhasmAsDefault(for: [normalized])
+            guard let self else { return }
+            self.isUpdatingFileTypes = false
+            self.rebuildFileTypesList()
+
+            if let firstFailure = result.failed.first {
+                self.customExtensionFeedbackLabel.set(
+                    text: "Failed to associate .\(firstFailure.0): \(firstFailure.1.localizedDescription)",
+                    style: .error
+                )
+                self.customExtensionFeedbackLabel.isHidden = false
+            } else {
+                self.customExtensionField.stringValue = ""
+                self.customExtensionFeedbackLabel.set(
+                    text: "Associated .\(normalized) with Phasm",
+                    style: .positive
+                )
+                self.customExtensionFeedbackLabel.isHidden = false
+            }
+        }
+    }
+
+    private func associateExtensions(_ extensions: [String]) {
+        guard !isUpdatingFileTypes else { return }
+        isUpdatingFileTypes = true
+        fileTypesFeedbackLabel.isHidden = true
+        rebuildFileTypesList()
+
+        Task { @MainActor [weak self] in
+            let result = await FileAssociationService.setPhasmAsDefault(for: extensions)
+            guard let self else { return }
+            self.isUpdatingFileTypes = false
+            self.rebuildFileTypesList()
+
+            if !result.failed.isEmpty {
+                let failedList = result.failed.map { ".\($0.0)" }.joined(separator: ", ")
+                let detail = result.failed.first?.1.localizedDescription ?? "Unknown error"
+                self.fileTypesFeedbackLabel.set(
+                    text: "Failed for \(failedList): \(detail)",
+                    style: .error
+                )
+                self.fileTypesFeedbackLabel.isHidden = false
+            } else {
+                self.fileTypesFeedbackLabel.isHidden = true
+            }
+        }
     }
 
     private func emitSettingsUpdate() {
@@ -1248,11 +1515,21 @@ private final class SettingsCardView: NSView, PhasmThemeRefreshable {
 
 @MainActor
 private final class SettingsStatusPillView: NSView, PhasmThemeRefreshable {
-    private let label = NSTextField(labelWithString: "")
-    private let isPositive: Bool
+    enum Style {
+        case positive
+        case warning
+        case neutral
+    }
 
-    init(text: String, isPositive: Bool) {
-        self.isPositive = isPositive
+    private let label = NSTextField(labelWithString: "")
+    private let style: Style
+
+    convenience init(text: String, isPositive: Bool) {
+        self.init(text: text, style: isPositive ? .positive : .neutral)
+    }
+
+    init(text: String, style: Style) {
+        self.style = style
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
@@ -1290,16 +1567,207 @@ private final class SettingsStatusPillView: NSView, PhasmThemeRefreshable {
     }
 
     private func applyAppearance() {
-        if isPositive {
+        switch style {
+        case .positive:
             let green = PhasmColors.runningGreen
             label.textColor = green
             layer?.backgroundColor = green.withAlphaComponent(0.14).resolvedCGColor(in: self)
             layer?.borderColor = green.withAlphaComponent(0.35).resolvedCGColor(in: self)
-        } else {
+        case .warning:
+            let amber = PhasmColors.bellAmber
+            label.textColor = amber
+            layer?.backgroundColor = amber.withAlphaComponent(0.14).resolvedCGColor(in: self)
+            layer?.borderColor = amber.withAlphaComponent(0.35).resolvedCGColor(in: self)
+        case .neutral:
             label.textColor = PhasmColors.textSecondary
             layer?.backgroundColor = PhasmColors.pillFill.resolvedCGColor(in: self)
             layer?.borderColor = PhasmColors.pillBorder.resolvedCGColor(in: self)
         }
+    }
+}
+
+@MainActor
+private final class SettingsWarningBannerView: NSView, PhasmThemeRefreshable {
+    private let label = NSTextField(wrappingLabelWithString: "")
+
+    init(text: String) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = PhasmRadius.m
+        layer?.borderWidth = 1
+
+        label.stringValue = text
+        label.font = .systemFont(ofSize: 11.5, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func refreshTheme() {
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        let amber = PhasmColors.bellAmber
+        label.textColor = amber
+        layer?.backgroundColor = amber.withAlphaComponent(0.10).resolvedCGColor(in: self)
+        layer?.borderColor = amber.withAlphaComponent(0.30).resolvedCGColor(in: self)
+    }
+}
+
+@MainActor
+private final class SettingsFeedbackLabel: NSTextField, PhasmThemeRefreshable {
+    enum Style {
+        case positive
+        case error
+        case neutral
+    }
+
+    private var style: Style = .neutral
+
+    init() {
+        super.init(frame: .zero)
+        isEditable = false
+        isSelectable = false
+        isBezeled = false
+        drawsBackground = false
+        font = .systemFont(ofSize: 11.5, weight: .regular)
+        lineBreakMode = .byWordWrapping
+        maximumNumberOfLines = 0
+        translatesAutoresizingMaskIntoConstraints = false
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func set(text: String, style: Style) {
+        stringValue = text
+        self.style = style
+        applyAppearance()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    func refreshTheme() {
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        switch style {
+        case .positive:
+            textColor = PhasmColors.runningGreen
+        case .error:
+            textColor = PhasmColors.gitDeleted
+        case .neutral:
+            textColor = PhasmColors.textSecondary
+        }
+    }
+}
+
+@MainActor
+private final class SettingsFileTypeRowView: NSView {
+    private let onSetDefault: () -> Void
+
+    init(
+        title: String,
+        extensionsSubtitle: String,
+        statusText: String,
+        statusStyle: SettingsStatusPillView.Style,
+        buttonTitle: String,
+        isButtonEnabled: Bool,
+        disabledToolTip: String?,
+        onSetDefault: @escaping () -> Void
+    ) {
+        self.onSetDefault = onSetDefault
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLabel = SettingsLabel(text: title, size: 12.5, weight: .medium, role: .primary, wraps: false)
+        let extLabel = SettingsLabel(
+            text: extensionsSubtitle,
+            size: 11,
+            weight: .regular,
+            role: .tertiary,
+            wraps: false,
+            monospace: true
+        )
+
+        let textStack = NSStackView(views: [titleLabel, extLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 2
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let statusPill = SettingsStatusPillView(text: statusText, style: statusStyle)
+        statusPill.setContentHuggingPriority(.required, for: .horizontal)
+        statusPill.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let actionButton = PhasmPillButton(
+            title: buttonTitle,
+            fontSize: 11.5,
+            weight: .medium,
+            horizontalPadding: 10,
+            verticalPadding: 4,
+            toolTip: isButtonEnabled ? nil : disabledToolTip
+        )
+        actionButton.isEnabled = isButtonEnabled
+        actionButton.target = self
+        actionButton.action = #selector(actionTapped)
+        actionButton.setContentHuggingPriority(.required, for: .horizontal)
+        actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let trailingStack = NSStackView(views: [statusPill, actionButton])
+        trailingStack.orientation = .horizontal
+        trailingStack.alignment = .centerY
+        trailingStack.spacing = 8
+        trailingStack.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(textStack)
+        addSubview(trailingStack)
+
+        NSLayoutConstraint.activate([
+            textStack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            textStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            textStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -12),
+
+            trailingStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func actionTapped() {
+        onSetDefault()
     }
 }
 
