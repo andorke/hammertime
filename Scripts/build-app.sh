@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="release"
 INSTALL=1
 OUT_DIR="$REPO_ROOT/dist"
+USE_XCODEBUILD="${PHASM_USE_XCODEBUILD:-auto}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -26,6 +27,10 @@ while [[ $# -gt 0 ]]; do
             INSTALL=1
             shift
             ;;
+        --xcodebuild)
+            USE_XCODEBUILD=1
+            shift
+            ;;
         --out)
             if [[ $# -lt 2 ]]; then
                 echo "error: --out requires a directory argument" >&2
@@ -35,7 +40,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--debug|--release] [--install|--no-install] [--out <dir>]"
+            echo "Usage: $(basename "$0") [--debug|--release] [--install|--no-install] [--xcodebuild] [--out <dir>]"
             exit 0
             ;;
         *)
@@ -47,8 +52,54 @@ done
 
 cd "$REPO_ROOT"
 
-swift build -c "$CONFIG" --disable-sandbox
-BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path --disable-sandbox)"
+if [[ "$USE_XCODEBUILD" == "1" ]]; then
+    if ! xcodebuild -version >/dev/null 2>&1; then
+        echo "error: --xcodebuild requested, but full Xcode is not available" >&2
+        exit 1
+    fi
+    BUILD_TOOL="xcodebuild"
+elif [[ "$USE_XCODEBUILD" == "0" ]]; then
+    BUILD_TOOL="swift"
+else
+    if xcodebuild -version >/dev/null 2>&1; then
+        BUILD_TOOL="xcodebuild"
+    else
+        BUILD_TOOL="swift"
+        echo "note: full Xcode not found; falling back to swift build (resource bundles may not resolve on other Macs)"
+    fi
+fi
+
+if [[ "$BUILD_TOOL" == "xcodebuild" ]]; then
+    if [[ "$CONFIG" == "debug" ]]; then
+        XCODE_CONFIG="Debug"
+    else
+        XCODE_CONFIG="Release"
+    fi
+    DERIVED_DATA_DIR="$REPO_ROOT/.build/xcode-derived-data"
+    ARCH="$(uname -m)"
+    DESTINATION="platform=macOS,arch=$ARCH"
+
+    xcodebuild \
+        -scheme PhasmApp \
+        -configuration "$XCODE_CONFIG" \
+        -destination "$DESTINATION" \
+        -derivedDataPath "$DERIVED_DATA_DIR" \
+        CODE_SIGNING_ALLOWED=NO \
+        build
+
+    xcodebuild \
+        -scheme phasm \
+        -configuration "$XCODE_CONFIG" \
+        -destination "$DESTINATION" \
+        -derivedDataPath "$DERIVED_DATA_DIR" \
+        CODE_SIGNING_ALLOWED=NO \
+        build
+
+    BIN_DIR="$DERIVED_DATA_DIR/Build/Products/$XCODE_CONFIG"
+else
+    swift build -c "$CONFIG" --disable-sandbox
+    BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path --disable-sandbox)"
+fi
 
 APP_BUNDLE="$OUT_DIR/Phasm.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"

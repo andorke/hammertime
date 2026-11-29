@@ -18,13 +18,27 @@ jobs:
         run: swift test
 
       - name: Build app bundle
-        run: ./Scripts/build-app.sh --release --no-install
+        run: ./Scripts/build-app.sh --release --no-install --xcodebuild
+
+      - name: Verify bundle resources and accessors
+        run: |
+          test -d dist/Phasm.app/Contents/Resources/GhosttyKit_GhosttyTerminal.bundle
+          test -d dist/Phasm.app/Contents/Resources/Phasm_PhasmApp.bundle
+          ACCESSORS=$(find .build/xcode-derived-data -name 'resource_bundle_accessor.swift')
+          test -n "$ACCESSORS"
+          while IFS= read -r accessor; do
+            grep -q 'Bundle\.main\.resourceURL' "$accessor" || {
+              echo "error: $accessor does not use Bundle.main.resourceURL" >&2
+              exit 1
+            }
+          done <<< "$ACCESSORS"
 
       - name: Package archive & checksum
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/Phasm.app/Contents/Info.plist
           codesign --force --deep --sign - dist/Phasm.app
+          codesign --verify --deep --strict dist/Phasm.app
           ARCHIVE="Phasm-${VERSION}-arm64.zip"
           ditto -c -k --sequesterRsrc --keepParent dist/Phasm.app "dist/$ARCHIVE"
           (cd dist && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
