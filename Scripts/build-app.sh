@@ -83,6 +83,8 @@ else
     echo "note: no app icon found; place Packaging/AppIcon.png or Packaging/AppIcon.icns and rebuild to include an icon"
 fi
 
+chmod -R u+w "$APP_BUNDLE"
+xattr -cr "$APP_BUNDLE"
 codesign --force --deep --sign - "$APP_BUNDLE"
 echo "Built $APP_BUNDLE"
 

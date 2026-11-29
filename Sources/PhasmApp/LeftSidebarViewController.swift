@@ -61,7 +61,7 @@ final class LeftSidebarViewController: NSViewController {
     private let workspacesScrollView = NSScrollView()
     private let workspacesTableView = NSTableView()
 
-    private let terminalsSectionView = SidebarSectionContainerView(title: "Terminal Works")
+    private let terminalsSectionView = SidebarSectionContainerView(title: "Terminals")
     private let terminalsScrollView = NSScrollView()
     private let terminalsTableView = NSTableView()
     private let terminalsEmptyLabel = NSTextField(labelWithString: "No terminals running")

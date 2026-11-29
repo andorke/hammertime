@@ -12,6 +12,54 @@
   <img src="docs/assets/screenshot.png" alt="Phasm Screenshot">
 </p>
 
+## Highlights
+
+### Workspaces & Terminals
+
+Manage multiple repositories side by side in a single window and monitor every running terminal and AI agent task live from the sidebar, with quick jump (`⌘J`) to the next terminal needing attention.
+
+<p align="center">
+  <img src="Sources/PhasmApp/Resources/Onboarding/workspaces-terminal-works.png" width="360" alt="Workspaces & Terminals">
+</p>
+
+### Unified Tab Space
+
+Project files, Tree-sitter code editors, Git diffs, and terminals/agents all live in one unified tab bar — with flexible splits, drag-and-drop tab movement across panes, and automatic LRU cleanup of old unmodified tabs.
+
+<p align="center">
+  <img src="Sources/PhasmApp/Resources/Onboarding/unified-tabs.png" alt="Unified Tab Space">
+</p>
+
+### Terminals & Agent Hooks
+
+Track live agent activity across workspaces with native hook support for **Claude Code**, **Codex**, and **Antigravity**:
+
+- **Working** — agent is actively running a task
+- **Needs Input** — waiting for approval or reply (amber row; jump with `⌘J`)
+- **Done** — task finished
+- **Error** — command or hook reported an error
+- **Idle** — ready for the next prompt
+
+Right-click any editor selection, diff, file, or Git entry and choose **Send to Terminal** to insert `@path:L10` or `@path`, with live badges on agent-edited files.
+
+<p align="center">
+  <img src="Sources/PhasmApp/Resources/Onboarding/agent-hooks.png" width="360" alt="Terminals & Agent Hooks">
+</p>
+
+### Git & Inline Code Review
+
+Inspect diffs, stage or revert individual hunks, stash work, switch branches, and fetch/pull/push from the Git sidebar. Click any diff line to write an inline review comment and send it straight to an active agent terminal with exact file and line context.
+
+<p align="center">
+  <img src="Sources/PhasmApp/Resources/Onboarding/git-inline-review.png" alt="Git & Inline Code Review">
+</p>
+
+### Config, Plugins & Themes
+
+Customize global settings in `~/.config/phasm/config.toml` or per-project overrides in `.phasm.toml` to define custom CLI agents, formatters on save, declarative plugin actions, and built-in or custom themes (including live Ghostty theme sync).
+
+> View all keyboard shortcuts anytime in-app via **Help → Keyboard Shortcuts**.
+
 ## Requirements
 
 - macOS 15.0+ (Apple Silicon / `arm64`)
@@ -20,7 +68,7 @@
 
 ## Installation
 
-1. Download `Phasm-0.2.0-arm64.zip` from [GitHub Releases](../../releases).
+1. Download `Phasm-0.3.1-arm64.zip` from [GitHub Releases](../../releases).
 2. Unzip and drag `Phasm.app` into `/Applications`.
 3. Release builds are ad-hoc signed. If macOS Gatekeeper blocks the app on first launch, remove the quarantine attribute:
 
@@ -36,58 +84,6 @@ swift test
 ```
 
 Pass `--install` instead of `--no-install` (or omit the flag) to copy the built `dist/Phasm.app` directly to `/Applications/Phasm.app`.
-
-## Keyboard Shortcuts
-
-### File & Navigation
-
-| Shortcut | Action |
-| --- | --- |
-| `Cmd+N` | New File |
-| `Cmd+O` | Open Workspace / File |
-| `Cmd+Shift+O` | Quick Open |
-| `Cmd+E` | Recent & Agent Files |
-| `Cmd+S` | Save |
-| `Cmd+W` | Close Tab |
-| `Cmd+Q` | Quit Phasm |
-
-### Editing & Search
-
-| Shortcut | Action |
-| --- | --- |
-| `Cmd+Z` / `Cmd+Shift+Z` | Undo / Redo |
-| `Cmd+F` | Find |
-| `Cmd+Opt+F` | Find and Replace |
-| `Cmd+G` / `Cmd+Shift+G` | Find Next / Find Previous |
-| `Cmd+Shift+F` | Find in Files |
-| `Cmd+Click` / `Opt+Shift+Click` | Add Cursor (Multi-cursor) |
-
-### View & Layout
-
-| Shortcut | Action |
-| --- | --- |
-| `Cmd+1` | Project Files |
-| `Cmd+2` / `Opt+F12` | Toggle Terminal Works |
-| `Cmd+9` | Git Sidebar |
-| `Cmd+Shift+F12` | Toggle Workspace Sidebar |
-| `Cmd+\` | Split Pane Right |
-| `Cmd+Shift+\` | Split Pane Down |
-
-### Git
-
-| Shortcut | Action |
-| --- | --- |
-| `Cmd+K` | Commit |
-| `F7` | Next Change |
-| `Shift+F7` | Previous Change |
-
-### Terminal
-
-| Shortcut | Action |
-| --- | --- |
-| `Cmd+T` | New Terminal Tab |
-| `Cmd+D` | Split Vertically |
-| `Cmd+Shift+D` | Split Horizontally |
 
 ## Configuration
 

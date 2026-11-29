@@ -30,6 +30,11 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             controller.openDroppedURLs(launchURLs)
         }
         NSApp.activate(ignoringOtherApps: true)
+        if !OnboardingSheetController.hasCompletedOnboarding {
+            DispatchQueue.main.async { [weak controller] in
+                controller?.showOnboarding()
+            }
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -208,6 +213,14 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         windowController?.showCommandPalette()
     }
 
+    @objc private func showOnboarding(_ sender: Any?) {
+        windowController?.showOnboarding()
+    }
+
+    @objc private func showKeymaps(_ sender: Any?) {
+        windowController?.showKeymaps()
+    }
+
     @objc private func selectThemeMenuItem(_ sender: NSMenuItem) {
         guard let rawTheme = sender.representedObject as? String,
               let theme = PhasmTheme(rawValue: rawTheme) else { return }
@@ -362,7 +375,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         viewMenu.addItem(themeMenuItem)
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "Terminal Works", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: "Terminals", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
         viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Split Pane Right", action: #selector(splitMainPaneRight(_:)), keyEquivalent: "\\")
@@ -441,6 +454,14 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         self.terminalMenu = terminalMenu
         terminalMenuItem.submenu = terminalMenu
         mainMenu.addItem(terminalMenuItem)
+
+        let helpMenuItem = NSMenuItem()
+        let helpMenu = NSMenu(title: "Help")
+        helpMenu.addItem(withTitle: "Welcome Guide", action: #selector(showOnboarding(_:)), keyEquivalent: "")
+        helpMenu.addItem(withTitle: "Keyboard Shortcuts", action: #selector(showKeymaps(_:)), keyEquivalent: "")
+        helpMenuItem.submenu = helpMenu
+        mainMenu.addItem(helpMenuItem)
+        NSApp.helpMenu = helpMenu
 
         return mainMenu
     }
@@ -635,6 +656,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let quickOpenController = QuickOpenPanelController()
     private let findInFilesController = FindInFilesPanelController()
     private let commandPaletteController = CommandPalettePanelController()
+    private var onboardingController: OnboardingSheetController?
+    private var keymapsController: KeymapsWindowController?
 
     private lazy var leftItem: NSSplitViewItem = {
         let item = NSSplitViewItem(viewController: leftController)
@@ -915,6 +938,65 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         } catch {
             showErrorAlert(error)
+        }
+    }
+
+    func toggleAgentHookFromOnboarding(_ provider: OnboardingAgentHookProvider) -> Result<Bool, Error> {
+        if !isAgentControlEnabled {
+            globalConfig.enableAgentControl = true
+            syncAgentControlServices()
+        }
+
+        do {
+            switch provider {
+            case .claudeCode:
+                if ClaudeHooksInstaller.isInstalled() {
+                    try ClaudeHooksInstaller.uninstall()
+                    return .success(false)
+                }
+                guard let phasmPath = resolvePhasmCLIPath() else {
+                    return .failure(NSError(
+                        domain: "PhasmOnboardingHooks",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not locate the phasm CLI binary next to the app executable."]
+                    ))
+                }
+                try ClaudeHooksInstaller.install(phasmExecutablePath: phasmPath)
+                return .success(true)
+
+            case .codex:
+                let hooksURL = CodexHooksInstaller.defaultHooksURL
+                if CodexHooksInstaller.isInstalled(hooksURL: hooksURL) {
+                    try CodexHooksInstaller.uninstall(hooksURL: hooksURL)
+                    return .success(false)
+                }
+                guard let phasmPath = resolvePhasmCLIPath() else {
+                    return .failure(NSError(
+                        domain: "PhasmOnboardingHooks",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not locate the phasm CLI binary next to the app executable."]
+                    ))
+                }
+                try CodexHooksInstaller.install(hooksURL: hooksURL, phasmExecutablePath: phasmPath)
+                return .success(true)
+
+            case .antigravity:
+                if AgyHooksInstaller.isInstalled() {
+                    try AgyHooksInstaller.uninstall()
+                    return .success(false)
+                }
+                guard let phasmPath = resolvePhasmCLIPath() else {
+                    return .failure(NSError(
+                        domain: "PhasmOnboardingHooks",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not locate the phasm CLI binary next to the app executable."]
+                    ))
+                }
+                try AgyHooksInstaller.install(phasmExecutablePath: phasmPath)
+                return .success(true)
+            }
+        } catch {
+            return .failure(error)
         }
     }
 
@@ -1786,6 +1868,51 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         activeConfig.availableThemes()
     }
 
+    func showOnboarding() {
+        guard onboardingController == nil else {
+            onboardingController?.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = OnboardingSheetController(
+            currentTheme: currentTheme,
+            availablePalettes: availableThemePalettes
+        )
+        controller.onSelectTheme = { [weak self] theme in
+            self?.selectTheme(theme)
+        }
+        controller.onToggleAgentHook = { [weak self] provider in
+            guard let self else {
+                return .failure(NSError(
+                    domain: "PhasmOnboardingHooks",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Window controller is no longer available."]
+                ))
+            }
+            return self.toggleAgentHookFromOnboarding(provider)
+        }
+        controller.onOpenFolder = { [weak self] in
+            self?.promptOpenProject()
+        }
+        controller.onDismiss = { [weak self] in
+            self?.onboardingController = nil
+        }
+        onboardingController = controller
+        controller.present(relativeTo: window)
+    }
+
+    func showKeymaps() {
+        guard keymapsController == nil else {
+            keymapsController?.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = KeymapsWindowController()
+        controller.onDismiss = { [weak self] in
+            self?.keymapsController = nil
+        }
+        keymapsController = controller
+        controller.present(relativeTo: window)
+    }
+
     func selectTheme(_ theme: PhasmTheme) {
         globalConfig.theme = theme
         for workspaceID in Array(configs.keys) {
@@ -1822,6 +1949,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         mainAreaController.refreshTheme(theme: theme, palette: palette)
         refreshPhasmThemeHierarchy(in: window?.contentView)
+        onboardingController?.updateSelectedTheme(theme)
+        keymapsController?.refreshTheme()
     }
 
     private func applyConfiguredSidebarWidth() {

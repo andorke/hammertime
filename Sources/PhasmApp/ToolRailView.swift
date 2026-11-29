@@ -48,7 +48,7 @@ final class ToolRailView: NSView {
         pointSize: 14,
         weight: .regular,
         cornerRadius: PhasmRadius.s,
-        toolTip: "Terminal Works (Cmd+2 / Opt+F12)"
+        toolTip: "Terminals (Cmd+2 / Opt+F12)"
     )
     private let gitButton = PhasmHoverButton(
         symbolName: "arrow.triangle.branch",
