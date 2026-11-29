@@ -23,7 +23,7 @@ let package = Package(
         ),
     ],
     dependencies: [
-        .package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "1.6.20260929"),
+        .package(path: "Vendor/libghostty-spm"),
         .package(url: "https://github.com/krzyzanowskim/STTextView.git", from: "2.4.1"),
         .package(url: "https://github.com/krzyzanowskim/STTextView-Plugin-Neon.git", revision: "5a30db4ce7908a5414e7b499e2379bdc49991cd1"),
     ],

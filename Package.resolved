@@ -1,5 +1,5 @@
 {
-  "originHash" : "4f1fd6ff0b8f27773c0e2ee2b6ed529a21ecb3e8162be3f95264093b843d6484",
+  "originHash" : "8f026491828e8fa8b60f9e8f411feae7b56d4b8f90e3a0cd01debe62ea3ad833",
   "pins" : [
     {
       "identity" : "coretextswift",
@@ -8,15 +8,6 @@
       "state" : {
         "revision" : "833177201d6421e6322296f39fce6ff6ae52618a",
         "version" : "0.2.0"
-      }
-    },
-    {
-      "identity" : "libghostty-spm",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Lakr233/libghostty-spm.git",
-      "state" : {
-        "revision" : "37557cd6db4f8af3157f90cd3ad549d1107a9ab1",
-        "version" : "1.6.20260929"
       }
     },
     {

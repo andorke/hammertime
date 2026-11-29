@@ -71,6 +71,51 @@ struct PhasmCoreTests {
         #expect(links[1].column == nil)
     }
 
+    @Test("TerminalLinkDetector detects bare file paths, wrapped tokens, and line fragments")
+    func terminalLinkDetectorDetectsBarePaths() throws {
+        let relLine = "edited Sources/PhasmApp/TerminalTabContentView.swift successfully"
+        let relLink = try #require(TerminalLinkDetector.detectBarePath(in: relLine, atColumn: 15))
+        #expect(relLink.path == "Sources/PhasmApp/TerminalTabContentView.swift")
+        #expect(relLink.line == nil)
+        #expect(relLink.column == nil)
+
+        let backtickLine = "See `Package.swift` for targets."
+        let backtickLink = try #require(TerminalLinkDetector.detectBarePath(in: backtickLine, atColumn: 8))
+        #expect(backtickLink.path == "Package.swift")
+        #expect(backtickLink.line == nil)
+
+        let parenLine = "Notes (docs/TECH_DEBT.md), done"
+        let parenLink = try #require(TerminalLinkDetector.detectBarePath(in: parenLine, atColumn: 12))
+        #expect(parenLink.path == "docs/TECH_DEBT.md")
+
+        let tuiLine = "│ ./Package.swift │"
+        let tuiLink = try #require(TerminalLinkDetector.detectBarePath(in: tuiLine, atColumn: 6))
+        #expect(tuiLink.path == "./Package.swift")
+
+        let fragLine = "Check docs/TECH_DEBT.md#L10 and Sources/App.swift#L12C4 and Sources/App.swift#L12-L20"
+        let frag1 = try #require(TerminalLinkDetector.detectBarePath(in: fragLine, atColumn: 12))
+        #expect(frag1.path == "docs/TECH_DEBT.md")
+        #expect(frag1.line == 10)
+        #expect(frag1.column == nil)
+
+        let frag2 = try #require(TerminalLinkDetector.detectBarePath(in: fragLine, atColumn: 40))
+        #expect(frag2.path == "Sources/App.swift")
+        #expect(frag2.line == 12)
+        #expect(frag2.column == 4)
+
+        let frag3 = try #require(TerminalLinkDetector.detectBarePath(in: fragLine, atColumn: 68))
+        #expect(frag3.path == "Sources/App.swift")
+        #expect(frag3.line == 12)
+        #expect(frag3.column == nil)
+
+        let noiseLine = "visit https://example.com/foo.swift or say hello   world"
+        #expect(TerminalLinkDetector.detectBarePath(in: noiseLine, atColumn: 12) == nil)
+        #expect(TerminalLinkDetector.detectBarePath(in: noiseLine, atColumn: 45) == nil)
+        #expect(TerminalLinkDetector.detectBarePath(in: noiseLine, atColumn: 49) == nil)
+        #expect(TerminalLinkDetector.detectBarePath(in: noiseLine, atColumn: -1) == nil)
+        #expect(TerminalLinkDetector.detectBarePath(in: noiseLine, atColumn: noiseLine.count) == nil)
+    }
+
     @Test("TerminalFileLink resolves cwd first then repository root")
     func terminalLinkResolutionPrefersCwdThenRepoRoot() {
         let link = TerminalFileLink(

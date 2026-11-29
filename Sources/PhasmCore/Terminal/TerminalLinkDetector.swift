@@ -110,6 +110,76 @@ public enum TerminalLinkDetector {
         return bestLink
     }
 
+    public static func detectBarePath(in line: String, atColumn column: Int) -> TerminalFileLink? {
+        guard !line.isEmpty, column >= 0, column < line.count else { return nil }
+
+        let clickIndex = line.index(line.startIndex, offsetBy: column)
+        guard !line[clickIndex].isWhitespace else { return nil }
+
+        var tokenStart = clickIndex
+        while tokenStart > line.startIndex {
+            let prev = line.index(before: tokenStart)
+            if line[prev].isWhitespace {
+                break
+            }
+            tokenStart = prev
+        }
+
+        var tokenEnd = line.index(after: clickIndex)
+        while tokenEnd < line.endIndex && !line[tokenEnd].isWhitespace {
+            tokenEnd = line.index(after: tokenEnd)
+        }
+
+        let leadingTrimChars: Set<Character> = ["`", "'", "\"", "(", "[", "{", "<", "│", "┃", "|"]
+        let trailingTrimChars: Set<Character> = ["`", "'", "\"", ")", "]", "}", ">", ",", ";", ":", ".", "!", "?", "│", "┃", "|"]
+
+        var start = tokenStart
+        var end = tokenEnd
+        while start < end && leadingTrimChars.contains(line[start]) {
+            start = line.index(after: start)
+        }
+        while end > start && trailingTrimChars.contains(line[line.index(before: end)]) {
+            end = line.index(before: end)
+        }
+        guard start < end else { return nil }
+
+        let trimmedRange = start..<end
+        let trimmed = line[trimmedRange]
+        guard !trimmed.isEmpty, !trimmed.contains("://") else { return nil }
+
+        var pathString = String(trimmed)
+        var parsedLine: Int?
+        var parsedColumn: Int?
+
+        if let hashIndex = pathString.firstIndex(of: "#") {
+            let fragment = pathString[hashIndex...]
+            if let match = fragment.wholeMatch(of: /#L(\d+)(?:[C:](\d+))?(?:-L?\d+)?/) {
+                if let lineNumber = Int(match.output.1), lineNumber > 0 {
+                    parsedLine = lineNumber
+                    if let colSub = match.output.2, let colNumber = Int(colSub), colNumber > 0 {
+                        parsedColumn = colNumber
+                    }
+                }
+                pathString = String(pathString[..<hashIndex])
+            }
+        }
+
+        let hasExtensionPath = pathString.wholeMatch(
+            of: /(?:\/|\.\.?\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.[A-Za-z0-9]{1,16}/
+        ) != nil
+        let hasSlashPath = pathString.contains("/") && pathString.wholeMatch(
+            of: /(?:\/|\.\.?\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/
+        ) != nil
+        guard hasExtensionPath || hasSlashPath else { return nil }
+
+        return TerminalFileLink(
+            path: pathString,
+            line: parsedLine,
+            column: parsedColumn,
+            range: trimmedRange
+        )
+    }
+
     public static func parseFileURL(_ rawURL: String) -> (path: String, line: Int?, column: Int?)? {
         guard let url = URL(string: rawURL), url.isFileURL else {
             return nil

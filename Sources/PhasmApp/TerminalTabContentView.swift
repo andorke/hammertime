@@ -443,8 +443,9 @@ private final class TerminalLeafHost:
             return handled
         }
         terminalView.onDetectedFileLink = { [weak self] link in
-            guard let self, let resolved = self.resolveExistingLink(link) else { return }
+            guard let self, let resolved = self.resolveExistingLink(link) else { return false }
             self.onOpenFileLink?(resolved, link.line, link.column)
+            return true
         }
         terminalView.delegate = self
     }
@@ -535,7 +536,10 @@ private final class TerminalLeafHost:
             workingDirectory: workingDirectory,
             repositoryRoot: repositoryRoot
         )
-        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+        return candidates.first {
+            var isDir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: $0.path, isDirectory: &isDir) && !isDir.boolValue
+        }
     }
 }
 
@@ -545,11 +549,13 @@ final class PhasmTerminalSurfaceView: AppTerminalView {
     var gridMetrics: TerminalGridMetrics?
     var onPrepareCmdClick: (() -> Void)?
     var consumeHandledOpenURL: (() -> Bool)?
-    var onDetectedFileLink: ((TerminalFileLink) -> Void)?
+    var onDetectedFileLink: ((TerminalFileLink) -> Bool)?
+    private var suppressNextMouseUp = false
 
     override func mouseDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         guard mods == .command else {
+            suppressNextMouseUp = false
             super.mouseDown(with: event)
             return
         }
@@ -558,57 +564,83 @@ final class PhasmTerminalSurfaceView: AppTerminalView {
         super.mouseDown(with: event)
 
         if consumeHandledOpenURL?() == true {
+            releaseCmdClickState()
             return
         }
 
-        detectAndOpenPlainTextLink(with: event)
+        if detectAndOpenPlainTextLink(with: event) {
+            releaseCmdClickState()
+        }
     }
 
-    private func detectAndOpenPlainTextLink(with event: NSEvent) {
-        guard let surface = attachedSurface, !surface.isMouseCaptured else { return }
-        guard bounds.width > 1, bounds.height > 1 else { return }
+    override func mouseUp(with event: NSEvent) {
+        if suppressNextMouseUp {
+            suppressNextMouseUp = false
+            return
+        }
+        super.mouseUp(with: event)
+    }
+
+    private func detectAndOpenPlainTextLink(with event: NSEvent) -> Bool {
+        guard let surface = attachedSurface else { return false }
+        guard bounds.width > 1, bounds.height > 1 else { return false }
 
         let viewPoint = convert(event.locationInWindow, from: nil)
         let x = Double(viewPoint.x)
         let y = Double(bounds.height - viewPoint.y)
 
-        let column: Int
-        if let metrics = gridMetrics, metrics.columns > 0 {
-            let rawColumn = Int((CGFloat(x) / bounds.width) * CGFloat(metrics.columns))
-            column = max(0, min(Int(metrics.columns) - 1, rawColumn))
-        } else {
-            column = 0
-        }
-
-        let farX = x > Double(bounds.width) / 2.0 ? 1.0 : Double(bounds.width - 1)
-        let farY = y > Double(bounds.height) / 2.0 ? 1.0 : Double(bounds.height - 1)
-
-        sendLeftClick(on: surface, x: farX, y: farY)
-
-        for _ in 0..<3 {
-            sendLeftClick(on: surface, x: x, y: y)
-        }
-
-        let selectedText = surface.readSelection()
-
-        sendLeftClick(on: surface, x: farX, y: farY)
         surface.sendMousePos(x: x, y: y, modifiers: TerminalInputModifiers(from: event.modifierFlags))
 
-        guard var line = selectedText, !line.isEmpty else { return }
+        let row: UInt32
+        let column: UInt32
+        if let cell = surface.viewportCellAtCursor() {
+            row = cell.row
+            column = cell.column
+        } else if let metrics = surface.gridMetrics() ?? gridMetrics,
+                  metrics.columns > 0,
+                  metrics.rows > 0 {
+            let rawRow: Int
+            let rawColumn: Int
+            if metrics.cellWidthPixels > 0 && metrics.cellHeightPixels > 0 {
+                let scale = Double(window?.backingScaleFactor ?? 1.0)
+                let gridWidth = Double(metrics.columns) * Double(metrics.cellWidthPixels)
+                let gridHeight = Double(metrics.rows) * Double(metrics.cellHeightPixels)
+                let padX = max(0, (Double(metrics.widthPixels) - gridWidth) / 2.0)
+                let padY = max(0, (Double(metrics.heightPixels) - gridHeight) / 2.0)
+                rawColumn = Int((x * scale - padX) / Double(metrics.cellWidthPixels))
+                rawRow = Int((y * scale - padY) / Double(metrics.cellHeightPixels))
+            } else {
+                rawColumn = Int((x / Double(bounds.width)) * Double(metrics.columns))
+                rawRow = Int((y / Double(bounds.height)) * Double(metrics.rows))
+            }
+            row = UInt32(max(0, min(Int(metrics.rows) - 1, rawRow)))
+            column = UInt32(max(0, min(Int(metrics.columns) - 1, rawColumn)))
+        } else {
+            return false
+        }
+
+        guard var line = surface.readViewportRow(row), !line.isEmpty else { return false }
         while line.last?.isNewline == true {
             line.removeLast()
         }
-        guard !line.isEmpty else { return }
+        guard !line.isEmpty else { return false }
 
-        if let link = TerminalLinkDetector.detectLink(in: line, aroundColumn: column) {
-            onDetectedFileLink?(link)
+        if let link = TerminalLinkDetector.detectLink(in: line, aroundColumn: Int(column))
+            ?? TerminalLinkDetector.detectBarePath(in: line, atColumn: Int(column)) {
+            return onDetectedFileLink?(link) ?? false
         }
+        return false
     }
 
-    private func sendLeftClick(on surface: TerminalSurface, x: Double, y: Double) {
-        surface.sendMousePos(x: x, y: y, modifiers: [])
-        _ = surface.sendMouseButton(state: .init(rawValue: 1), button: .init(rawValue: 1), modifiers: [])
-        _ = surface.sendMouseButton(state: .init(rawValue: 0), button: .init(rawValue: 1), modifiers: [])
+    private func releaseCmdClickState() {
+        suppressNextMouseUp = true
+        guard let surface = attachedSurface else { return }
+        _ = surface.sendMouseButton(
+            state: .init(rawValue: 0),
+            button: .init(rawValue: 1),
+            modifiers: []
+        )
+        surface.sendMousePos(x: -1, y: -1, modifiers: [])
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

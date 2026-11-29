@@ -2,11 +2,13 @@
 
 ## 1. Terminal `Cmd+Click` Plain-Text Link Navigation
 
-- **Status**: Open (workaround in place, unreliable)
+- **Status**: Resolved
 - **Location**: `PhasmTerminalSurfaceView.detectAndOpenPlainTextLink(with:)` in `Sources/PhasmApp/TerminalTabContentView.swift`
-- **Issue**: `Cmd+Click` on plain-text `path:line[:col]` output in the terminal does not trigger link navigation reliably. (Explicit OSC 8 / Ghostty `openURL` callbacks are handled separately.)
-- **Root Cause**: `GhosttyTerminal` (`Lakr233/libghostty-spm` pinned at `1.6.20260929` in `Package.swift`) declares `AppTerminalView.surface`, `TerminalSurface.rawValue` (`ghostty_surface_t`), and `TerminalSurface.quicklookWord()` as `internal`. Without direct access to the underlying surface or text-read helpers, the current implementation sends synthetic triple-clicks via `sendLeftClick(on:x:y:)` and reads `surface.readSelection()`, which does not reliably extract the clicked row.
-- **Resolution Options**:
-  1. **Direct `GhosttyKit` integration**: Build `Vendor/GhosttyKit.xcframework` (`Xcode.app` + `zig`) or import `GhosttyKit` directly so `PhasmApp` can invoke `ghostty_surface_read_text` over the clicked row's viewport `ghostty_selection_s`.
-  2. **Upstream / Fork `Lakr233/libghostty-spm`**: Fork/PR `Lakr233/libghostty-spm` (or upgrade to Swift 6.2 + a newer upstream tag if exposed) to make `readLine(atPoint:)` / `quicklookWord(at:)` public.
+- **Resolution**: Vendored the `libghostty-spm` Swift wrapper into `Vendor/libghostty-spm` and exposed `TerminalSurface.gridMetrics()`, `TerminalSurface.viewportCellAtCursor()`, and `TerminalSurface.readViewportRow(_:)` backed directly by `ghostty_surface_read_text`. Replaced the synthetic triple-click workaround with direct viewport row reads at the clicked cell.
 
+
+
+## 2. Keymaps and README
+- No keymaps in readme
+- Add ktymaps screen
+- Add onbording to readme
