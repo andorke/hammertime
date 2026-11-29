@@ -527,6 +527,13 @@ struct PhasmCoreTests {
                 defer { lock.unlock() }
                 return (gitEventCount, fileURLs)
             }
+
+            func reset() {
+                lock.lock()
+                gitEventCount = 0
+                fileURLs.removeAll()
+                lock.unlock()
+            }
         }
 
         let capture = GitEventCapture()
@@ -543,7 +550,10 @@ struct PhasmCoreTests {
         watcher.start()
         defer { watcher.stop() }
 
-        try await Task.sleep(for: .milliseconds(100))
+        // Drain any delayed FSEvents from initial directory setup before testing writes.
+        try await Task.sleep(for: .milliseconds(350))
+        capture.reset()
+
         try Data("lock".utf8).write(to: gitDir.appendingPathComponent("index.lock"))
         try Data("obj".utf8).write(to: gitDir.appendingPathComponent("objects/ab/1234"))
         try await Task.sleep(for: .milliseconds(250))
