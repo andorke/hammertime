@@ -54,9 +54,12 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             --notes "### Installation
-          Download \`${ARCHIVE}\`, unzip it, and move \`Phasm.app\` to \`/Applications\`.
+          Install via terminal (no Gatekeeper quarantine):
+          \`\`\`bash
+          curl -fsSL https://yushman.github.io/phasm/install.sh | bash
+          \`\`\`
 
-          Because this build is ad-hoc signed, clear the quarantine attribute before first launch:
+          Or download \`${ARCHIVE}\` manually, unzip it, move \`Phasm.app\` to \`/Applications\`, and clear the quarantine attribute:
           \`\`\`bash
           xattr -cr /Applications/Phasm.app
           \`\`\`"

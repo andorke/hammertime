@@ -89,6 +89,16 @@ Customize global settings in `~/.config/phasm/config.toml` or per-project overri
 
 ## Installation
 
+### Quick Install (recommended)
+
+```bash
+curl -fsSL https://yushman.github.io/phasm/install.sh | bash
+```
+
+Downloads the latest release, verifies its SHA-256 checksum, and installs `Phasm.app` into `/Applications` without Gatekeeper quarantine.
+
+### Manual Download
+
 1. Download `Phasm-0.4.3-arm64.zip` from [GitHub Releases](../../releases).
 2. Unzip and drag `Phasm.app` into `/Applications`.
 3. Release builds are ad-hoc signed. If macOS Gatekeeper blocks the app on first launch, remove the quarantine attribute:

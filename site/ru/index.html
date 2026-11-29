@@ -272,18 +272,18 @@
         <div class="install-steps">
           <div class="step-card">
             <div class="step-num">1</div>
-            <h3>Скачайте релиз</h3>
-            <p>Загрузите <code class="inline-code">Phasm-0.4.3-arm64.zip</code> со страницы <a href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a>.</p>
+            <h3>Запустите скрипт</h3>
+            <p>Установка последнего релиза одной командой — с проверкой SHA-256 и без карантина Gatekeeper.</p>
           </div>
           <div class="step-card">
             <div class="step-num">2</div>
-            <h3>Перенесите в Applications</h3>
-            <p>Распакуйте архив и перетащите <code class="inline-code">Phasm.app</code> в <code class="inline-code">/Applications</code>.</p>
+            <h3>Или скачайте архив</h3>
+            <p>Загрузите <code class="inline-code">Phasm-0.4.3-arm64.zip</code> со страницы <a href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a> и перенесите в <code class="inline-code">/Applications</code>.</p>
           </div>
           <div class="step-card">
             <div class="step-num">3</div>
-            <h3>Снимите карантин</h3>
-            <p>Релизы подписаны ad-hoc. Если Gatekeeper заблокирует первый запуск, выполните команду <code class="inline-code">xattr</code> ниже.</p>
+            <h3>Откройте Phasm</h3>
+            <p>Запустите <code class="inline-code">Phasm.app</code> из Applications и подключите CLI-агентов в онбординге.</p>
           </div>
         </div>
 
@@ -291,10 +291,10 @@
           <div class="code-stack">
             <div class="code-panel">
               <div class="code-panel-header">
-                <span>Gatekeeper (ad-hoc подпись)</span>
-                <button class="copy-btn" type="button" data-copy-target="cmd-xattr" data-label="Копировать" data-copied-label="Скопировано">Копировать</button>
+                <span>Быстрая установка (рекомендуется)</span>
+                <button class="copy-btn" type="button" data-copy-target="cmd-install" data-label="Копировать" data-copied-label="Скопировано">Копировать</button>
               </div>
-              <pre><code id="cmd-xattr">xattr -cr /Applications/Phasm.app</code></pre>
+              <pre><code id="cmd-install">curl -fsSL https://yushman.github.io/phasm/install.sh | bash</code></pre>
             </div>
 
             <div class="code-panel">
