@@ -2143,20 +2143,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             agentTouchedURLs: workspace.agentTracker.agentTouchedURLs,
             isIndexing: true
         )
-        quickOpenIndexTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let entries = ProjectFileIndex.collectFiles(
-                in: rootURL,
-                ignoredNames: ignoredNames
-            )
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                guard let self, !Task.isCancelled else { return }
-                self.quickOpenController.updateProjectEntries(
-                    entries,
-                    for: rootURL,
-                    isIndexing: false
+        quickOpenIndexTask = Task { [weak self] in
+            let entries = await Task.detached(priority: .userInitiated) {
+                ProjectFileIndex.collectFiles(
+                    in: rootURL,
+                    ignoredNames: ignoredNames
                 )
-            }
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.quickOpenController.updateProjectEntries(
+                entries,
+                for: rootURL,
+                isIndexing: false
+            )
         }
     }
 
