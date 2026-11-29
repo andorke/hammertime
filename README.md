@@ -21,7 +21,7 @@
 - **Lightweight & Native** — 100% native macOS 15+ AppKit & Swift with zero Electron or WebView bloat. Instant startup, GPU-accelerated embedded Ghostty terminal, STTextView with Tree-sitter syntax highlighting, and automatic LRU cleanup of unmodified tabs.
 - **Fast, Effortless Navigation** — Built for a keyboard-first workflow: Quick Open (`⌘⇧O`), Recent & Agent Files (`⌘E`), ripgrep-powered Find in Files (`⌘⇧F`), Command Palette (`⌘⇧P`), unified tabs with flexible splits (`⌘\`, `⌘⇧\`) and drag-and-drop across panes, sidebar toggles (`⌘1` Files, `⌘2` Terminals, `⌘9` Git), and instant jump (`⌘J`) to the next terminal needing attention.
 - **Multiple Workspaces** — Open and work across multiple repositories side by side in a single window, monitor all terminals and agent tasks live across workspaces, and apply per-workspace `.phasm.toml` overrides.
-- **Deep CLI AI Agent Integration** — Native hook support for **Claude Code**, **Codex**, and **Antigravity**, built-in presets for **Gemini CLI** and **OpenCode**, custom CLI agents via config, live activity states (`Working`, `Needs Input`, `Done`, `Error`, `Idle`), `⌘⇧L` / **Send to Terminal** (`@path:L10` or `@path`), inline Git diff review comments sent straight to an active agent terminal, and live badges on agent-edited files.
+- **Deep CLI AI Agent Integration** — Native hook support for **Claude Code**, **Codex**, and **Antigravity**, built-in preset for **OpenCode**, custom CLI agents via config, live activity states (`Working`, `Needs Input`, `Done`, `Error`, `Idle`), `⌘⇧L` / **Send to Terminal** (`@path:L10` or `@path`), inline Git diff review comments sent straight to an active agent terminal, and live badges on agent-edited files.
 
 ## Highlights
 
@@ -53,7 +53,7 @@ Project files, Tree-sitter code editors, Git diffs, and terminals/agents share o
 
 ### CLI AI Agents & Live Hooks
 
-Monitor live agent activity across workspaces with native hook support for **Claude Code**, **Codex**, and **Antigravity**, plus built-in presets for **Gemini CLI** and **OpenCode** (or configure any custom CLI agent):
+Monitor live agent activity across workspaces with native hook support for **Claude Code**, **Codex**, and **Antigravity**, plus a built-in preset for **OpenCode** (or configure any custom CLI agent):
 
 - **Working** — agent is actively running a task
 - **Needs Input** — waiting for approval or reply (amber row; jump with `⌘J`)
@@ -129,7 +129,7 @@ name = "Codex"
 command = "codex"
 ```
 
-Default built-in agent presets: `Claude Code` (`claude`), `Codex` (`codex`), `Gemini CLI` (`gemini`), and `OpenCode` (`opencode`).
+Default built-in agent presets: `Claude Code` (`claude`), `Codex` (`codex`), `Antigravity` (`agy`), and `OpenCode` (`opencode`).
 
 ## License
 

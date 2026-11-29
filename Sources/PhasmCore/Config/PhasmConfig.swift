@@ -122,7 +122,7 @@ public struct PhasmConfig: Sendable, Equatable {
     public static let defaultAgents: [AgentPreset] = [
         AgentPreset(id: "claude-code", name: "Claude Code", command: "claude"),
         AgentPreset(id: "codex", name: "Codex", command: "codex"),
-        AgentPreset(id: "gemini-cli", name: "Gemini CLI", command: "gemini"),
+        AgentPreset(id: "antigravity", name: "Antigravity", command: "agy"),
         AgentPreset(id: "opencode", name: "OpenCode", command: "opencode"),
     ]
 

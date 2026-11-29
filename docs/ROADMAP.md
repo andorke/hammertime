@@ -12,7 +12,7 @@ Foundation layer for agent observability, notifications, and lightweight extensi
   - Local Unix domain socket started by Phasm; every spawned terminal receives `PHASM_SOCKET` and `PHASM_SESSION_ID` in its environment.
   - CLI entrypoint (`phasm open <path[:line]>`, `phasm diff <path>`, `phasm status`, `phasm notify`) for scripts, hooks, and agents.
 - **Agent Event Reporting**:
-  - Lightweight hook/event adapters for CLI agents (Claude Code hooks, Codex, Gemini CLI, OpenCode) pushing structured events (`task_started`, `subagent_spawned`, `subagent_finished`, `needs_approval`, `idle`, `error`, usage/duration).
+  - Lightweight hook/event adapters for CLI agents (Claude Code hooks, Codex, Antigravity, OpenCode) pushing structured events (`task_started`, `subagent_spawned`, `subagent_finished`, `needs_approval`, `idle`, `error`, usage/duration).
 - **Rich `Terminal Works` UI**:
   - Expandable subagent tree and active task summary under each terminal row.
   - Explicit attention states (`working`, `needs input`, `done`, `error`).

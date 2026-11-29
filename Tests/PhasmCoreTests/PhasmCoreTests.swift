@@ -872,8 +872,8 @@ struct PhasmCoreTests {
     @Test("PhasmConfigLoader provides default agents and overrides or extends via [[agents]]")
     func phasmConfigLoaderAgentsParsing() {
         let defaults = PhasmConfig()
-        #expect(defaults.agents.map(\.name) == ["Claude Code", "Codex", "Gemini CLI", "OpenCode"])
-        #expect(defaults.agents.map(\.command) == ["claude", "codex", "gemini", "opencode"])
+        #expect(defaults.agents.map(\.name) == ["Claude Code", "Codex", "Antigravity", "OpenCode"])
+        #expect(defaults.agents.map(\.command) == ["claude", "codex", "agy", "opencode"])
 
         let toml = """
         theme = "dark"

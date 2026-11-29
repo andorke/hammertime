@@ -4,7 +4,7 @@
 
 **Phasm** is a lightweight, open-source, macOS-first **AIDE (Agentic Integrated Development Environment)** licensed under **MIT / Apache-2.0**.
 
-It is designed around **CLI AI agents** (e.g., Claude Code, Codex CLI, Gemini CLI, custom agent runners) while preserving **JetBrains IDEA-like ergonomics** for fast file navigation, diff review, and Git operations—without the memory overhead or startup latency of heavy LSP indexing.
+It is designed around **CLI AI agents** (e.g., Claude Code, Codex CLI, Antigravity, custom agent runners) while preserving **JetBrains IDEA-like ergonomics** for fast file navigation, diff review, and Git operations—without the memory overhead or startup latency of heavy LSP indexing.
 
 Core principles:
 - **Terminal-first, editor-assisted**: CLI agents live in first-class GPU-accelerated terminal sessions (`libghostty`); the editor and diff views react instantaneously to agent edits.
@@ -56,7 +56,7 @@ Because external package fetches and `GhosttyKit.xcframework` builds require net
 1. **ToolRail**:
    - Far-left icon strip providing instant toggles and focus jumps to `Workspace Sidebar` sections (**Workspaces**, **Terminals**, **Git**).
 2. **Collapsible `Workspace Sidebar`**:
-   - **`+ Add ▾` Bar**: Quick entrypoint to add a workspace folder or launch a terminal / configured `AgentPreset` (`Claude Code`, `Codex`, `Gemini CLI`, `OpenCode`).
+   - **`+ Add ▾` Bar**: Quick entrypoint to add a workspace folder or launch a terminal / configured `AgentPreset` (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`).
    - **`WorkSpaces List`**: Multi-workspace switcher showing all open project roots.
    - **`Terminal Works`**: Cross-workspace list of active `.terminal` tabs with live activity, last command duration, and exit status; clicking a row switches to that workspace and focuses the corresponding terminal tab.
    - **`GitInfo`**: Branch metadata, staged/unstaged/untracked changes, commit, and branch switching scoped to the active workspace.
@@ -158,7 +158,7 @@ Core types in `Sources/PhasmCore/Workspace/AppWorkspaceState.swift` (with `Termi
 ### 8.1 Configuration Files
 - **Terminal config**: Inherits `~/.config/ghostty/config` directly via `libghostty` config loading (fonts, colors, keybinds, shell).
 - **Phasm config**: `~/.config/phasm/config.toml` (global defaults & theme sync) + optional per-project `.phasm.toml` at workspace root.
-- **Agent presets (`[[agents]]`)**: Built-in defaults (`Claude Code` -> `claude`, `Codex` -> `codex`, `Gemini CLI` -> `gemini`, `OpenCode` -> `opencode`) can be overridden by name or extended with custom entries via `[[agents]]` tables (`name = "..."`, `command = "..."`).
+- **Agent presets (`[[agents]]`)**: Built-in defaults (`Claude Code` -> `claude`, `Codex` -> `codex`, `Antigravity` -> `agy`, `OpenCode` -> `opencode`) can be overridden by name or extended with custom entries via `[[agents]]` tables (`name = "..."`, `command = "..."`).
 
 ### 8.2 DiffView
 - **Modes**: `Unified` (default) with one-click toggle to `Side-by-Side`.
