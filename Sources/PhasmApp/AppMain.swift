@@ -13,6 +13,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private var hasSavedSessionForTermination = false
     private var pendingSessionSaveWorkItem: DispatchWorkItem?
     private var themeMenu: NSMenu?
+    private var newWindowMenu: NSMenu?
 
     private var globalConfig: PhasmConfig = PhasmConfigLoader.load()
     private var controlServer: ControlSocketServer?
@@ -54,7 +55,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if let saved = projectStore.loadMultiWindow(), !saved.windows.isEmpty {
             for snapshot in saved.windows {
                 let project = projectStore.loadProject(id: snapshot.projectID)
-                    ?? makeFreshProject(id: snapshot.projectID, includeDefaultHomeWorkspace: false)
+                    ?? makeFreshProject(id: snapshot.projectID, initialDirectory: nil)
                 let controller = makeWindowController(
                     windowID: snapshot.id,
                     project: project,
@@ -68,12 +69,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             lastActiveWindowController = targetActive
             targetActive?.window?.makeKeyAndOrderFront(nil)
         } else {
-            let initialProject: PhasmProject
-            if let existing = projectStore.listProjects().first {
-                initialProject = existing
-            } else {
-                initialProject = makeFreshProject(includeDefaultHomeWorkspace: true)
-            }
+            let initialProject = defaultProjectForNewWindow()
             let controller = makeWindowController(
                 windowID: UUID(),
                 project: initialProject,
@@ -154,7 +150,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
                 existing.showWindow(nil)
                 existing.window?.makeKeyAndOrderFront(nil)
             } else {
-                _ = createNewWindow()
+                _ = openWindow(for: defaultProjectForNewWindow())
             }
         } else {
             activeWindowController?.window?.makeKeyAndOrderFront(nil)
@@ -230,9 +226,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     // MARK: - Window Management
 
     @discardableResult
-    func createNewWindow(initialURLs: [URL] = []) -> MainWindowController {
+    private func openWindow(for project: PhasmProject) -> MainWindowController {
         let anchorWindow = activeWindowController?.window
-        let project = makeFreshProject(includeDefaultHomeWorkspace: false)
         let controller = makeWindowController(
             windowID: UUID(),
             project: project,
@@ -243,10 +238,6 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         controller.window?.makeKeyAndOrderFront(nil)
         lastActiveWindowController = controller
 
-        if !initialURLs.isEmpty {
-            controller.openDroppedURLs(initialURLs)
-        }
-
         syncAgentControlServer()
         saveMultiWindowSession()
         return controller
@@ -256,12 +247,17 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if let existing = activeWindowController {
             return existing
         }
-        return createNewWindow()
+        return openWindow(for: defaultProjectForNewWindow())
+    }
+
+    private func defaultProjectForNewWindow() -> PhasmProject {
+        projectStore.listProjects().first
+            ?? makeFreshProject(initialDirectory: FileManager.default.homeDirectoryForCurrentUser)
     }
 
     private func makeFreshProject(
         id: UUID = UUID(),
-        includeDefaultHomeWorkspace: Bool
+        initialDirectory: URL?
     ) -> PhasmProject {
         let defaultRatios: [SidebarSection: Double] = [
             .workspaces: 0.27,
@@ -270,11 +266,10 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         ]
         let initialState: AppWorkspaceState
         let projectName: String
-        if includeDefaultHomeWorkspace {
-            let defaultDirectory = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-            let folderName = defaultDirectory.lastPathComponent
+        if let directory = initialDirectory?.standardizedFileURL {
+            let folderName = directory.lastPathComponent
             projectName = folderName.isEmpty ? "Phasm" : folderName
-            let initialWorkspace = WorkspaceContext(rootURL: defaultDirectory)
+            let initialWorkspace = WorkspaceContext(rootURL: directory)
             initialState = AppWorkspaceState(
                 workspaces: [initialWorkspace],
                 activeWorkspaceID: initialWorkspace.id,
@@ -345,7 +340,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             self?.refreshSettingsWindow()
         }
         controller.onRequestNewWindow = { [weak self] in
-            _ = self?.createNewWindow()
+            self?.newWindow(nil)
         }
         controller.onRequestShowSettings = { [weak self] in
             self?.showSettings(nil)
@@ -925,7 +920,29 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     // MARK: - Menu Actions
 
     @objc private func newWindow(_ sender: Any?) {
-        _ = createNewWindow()
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Open"
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let project = makeFreshProject(initialDirectory: url)
+        _ = openWindow(for: project)
+    }
+
+    @objc private func openProjectInNewWindowMenuItem(_ sender: NSMenuItem) {
+        guard let projectID = sender.representedObject as? UUID else { return }
+        if let existing = windowControllers.first(where: { $0.projectID == projectID }) {
+            existing.showWindow(nil)
+            existing.window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let project = projectStore.loadProject(id: projectID) else { return }
+        _ = openWindow(for: project)
     }
 
     @objc private func newFile(_ sender: Any?) {
@@ -1180,8 +1197,13 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let fileMenuItem = NSMenuItem()
         let fileMenu = NSMenu(title: "File")
         fileMenu.addItem(withTitle: "New File...", action: #selector(newFile(_:)), keyEquivalent: "n")
-        let newWindowItem = fileMenu.addItem(withTitle: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "n")
-        newWindowItem.keyEquivalentModifierMask = [.command, .shift]
+        let newWindowItem = NSMenuItem(title: "New Window", action: nil, keyEquivalent: "")
+        let newWindowMenu = NSMenu(title: "New Window")
+        newWindowMenu.delegate = self
+        self.newWindowMenu = newWindowMenu
+        populateNewWindowMenu(newWindowMenu)
+        newWindowItem.submenu = newWindowMenu
+        fileMenu.addItem(newWindowItem)
         fileMenu.addItem(withTitle: "Open...", action: #selector(openProject(_:)), keyEquivalent: "o")
         let quickOpenItem = fileMenu.addItem(withTitle: "Quick Open...", action: #selector(quickOpen(_:)), keyEquivalent: "o")
         quickOpenItem.keyEquivalentModifierMask = [.command, .shift]
@@ -1413,7 +1435,40 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === themeMenu {
             populateThemeMenu(menu)
+        } else if menu === newWindowMenu {
+            populateNewWindowMenu(menu)
         }
+    }
+
+    private func populateNewWindowMenu(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let projects = projectStore.listProjects().prefix(10)
+        let openProjectIDs = Set(windowControllers.map(\.projectID))
+
+        for project in projects {
+            let item = NSMenuItem(
+                title: project.name,
+                action: #selector(openProjectInNewWindowMenuItem(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = project.id
+            item.state = openProjectIDs.contains(project.id) ? .on : .off
+            menu.addItem(item)
+        }
+
+        if !projects.isEmpty {
+            menu.addItem(.separator())
+        }
+
+        let openFolderItem = NSMenuItem(
+            title: "Open Folder...",
+            action: #selector(newWindow(_:)),
+            keyEquivalent: "n"
+        )
+        openFolderItem.keyEquivalentModifierMask = [.command, .shift]
+        openFolderItem.target = self
+        menu.addItem(openFolderItem)
     }
 
     private func populateThemeMenu(_ menu: NSMenu) {
@@ -2071,6 +2126,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.canCreateDirectories = true
         panel.prompt = "Open"
 
         guard panel.runModal() == .OK, let url = panel.url else { return }

@@ -938,7 +938,14 @@ final class LeftSidebarViewController: NSViewController {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
-        for project in projects {
+        var displayedProjects = Array(projects.prefix(10))
+        if let activeProjectID,
+           !displayedProjects.contains(where: { $0.id == activeProjectID }),
+           let activeProject = projects.first(where: { $0.id == activeProjectID }) {
+            displayedProjects[displayedProjects.count - 1] = activeProject
+        }
+
+        for project in displayedProjects {
             let item = NSMenuItem(
                 title: project.name,
                 action: #selector(projectMenuSelected(_:)),
