@@ -150,10 +150,11 @@ public actor GitService {
         _ = try await runGit(["pull"], in: repoURL, logOutput: true)
     }
 
-    public func push(in repoURL: URL) async throws {
+    public func push(in repoURL: URL, forceWithLease: Bool = false) async throws {
         let hasUpstream = (try? await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], in: repoURL)) != nil
         if hasUpstream {
-            _ = try await runGit(["push"], in: repoURL, logOutput: true)
+            let args = forceWithLease ? ["push", "--force-with-lease"] : ["push"]
+            _ = try await runGit(args, in: repoURL, logOutput: true)
             return
         }
 
@@ -172,7 +173,10 @@ public actor GitService {
             throw GitServiceError.invalidOutput("No Git remote is configured for this repository.")
         }
 
-        _ = try await runGit(["push", "-u", remote, branch], in: repoURL, logOutput: true)
+        let args = forceWithLease
+            ? ["push", "--force-with-lease", "-u", remote, branch]
+            : ["push", "-u", remote, branch]
+        _ = try await runGit(args, in: repoURL, logOutput: true)
     }
 
     public func applyPatch(
@@ -192,8 +196,16 @@ public actor GitService {
         _ = try await runGit(args, in: repoURL, stdinData: Data(patch.utf8), logOutput: true)
     }
 
-    public func commit(in repoURL: URL, message: String) async throws {
+    public func commit(in repoURL: URL, message: String, amend: Bool = false) async throws {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if amend {
+            if trimmed.isEmpty {
+                _ = try await runGit(["commit", "--amend", "--no-edit"], in: repoURL, logOutput: true)
+            } else {
+                _ = try await runGit(["commit", "--amend", "-m", trimmed], in: repoURL, logOutput: true)
+            }
+            return
+        }
         guard !trimmed.isEmpty else {
             throw GitServiceError.emptyCommitMessage
         }

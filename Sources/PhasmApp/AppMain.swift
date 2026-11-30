@@ -4,7 +4,27 @@ import PhasmCore
 @main
 @MainActor
 final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
-    private let projectStore = PhasmProjectStore()
+    static let isDevMode: Bool = {
+        if CommandLine.arguments.contains("--dev") {
+            return true
+        }
+        if let env = ProcessInfo.processInfo.environment["PHASM_DEV"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           env == "1" || env == "true" {
+            return true
+        }
+        return Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true
+    }()
+
+    private let projectStore: PhasmProjectStore = {
+        guard PhasmAppDelegate.isDevMode else {
+            return PhasmProjectStore()
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return PhasmProjectStore(baseDirectory: appSupport.appendingPathComponent("Phasm-Dev", isDirectory: true))
+    }()
     private var windowControllers: [MainWindowController] = []
     private weak var lastActiveWindowController: MainWindowController?
     private var pendingOpenURLs: [URL] = []
@@ -434,7 +454,18 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         notificationManager.activateIfSupported()
 
         guard controlServer == nil else { return }
-        let server = ControlSocketServer { [weak self] request in
+        let socketURL: URL
+        let symlinkURL: URL?
+        if Self.isDevMode {
+            let devCacheDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Caches/Phasm-Dev", isDirectory: true)
+            socketURL = ControlSocketPath.socketURL(directory: devCacheDir)
+            symlinkURL = nil
+        } else {
+            socketURL = ControlSocketPath.socketURL()
+            symlinkURL = ControlSocketPath.symlinkURL()
+        }
+        let server = ControlSocketServer(socketURL: socketURL, symlinkURL: symlinkURL) { [weak self] request in
             await MainActor.run {
                 guard let self else {
                     return ControlResponse.failure("app shutting down")
@@ -892,6 +923,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     }
 
     private func refreshInstalledHooksIfNeeded() {
+        guard !Self.isDevMode else { return }
         guard let phasmPath = Self.resolvePhasmCLIPath() else { return }
         _ = try? ClaudeHooksInstaller.refreshIfInstalled(phasmExecutablePath: phasmPath)
         _ = try? AgyHooksInstaller.refreshIfInstalled(phasmExecutablePath: phasmPath)
@@ -1008,6 +1040,10 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         activeWindowController?.commitFromShortcut()
     }
 
+    @objc private func gitAmendLastCommit(_ sender: Any?) {
+        activeWindowController?.focusCommitInput(amend: true)
+    }
+
     @objc private func gitFetch(_ sender: Any?) {
         activeWindowController?.gitFetch()
     }
@@ -1018,6 +1054,10 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     @objc private func gitPush(_ sender: Any?) {
         activeWindowController?.gitPush()
+    }
+
+    @objc private func gitForcePush(_ sender: Any?) {
+        activeWindowController?.gitForcePush()
     }
 
     @objc private func gitStageAll(_ sender: Any?) {
@@ -1184,13 +1224,15 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     @objc private func showAbout(_ sender: Any?) {
         let info = Bundle.main.infoDictionary
+        let appName = (info?["CFBundleDisplayName"] as? String)
+            ?? (Self.isDevMode ? "Phasm Dev" : "Phasm")
         let shortVersion = (info?["CFBundleShortVersionString"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? "Dev"
         let buildVersion = (info?["CFBundleVersion"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? ""
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationName: "Phasm",
+            .applicationName: appName,
             .applicationVersion: shortVersion,
             .version: buildVersion,
         ])
@@ -1363,10 +1405,12 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let gitMenuItem = NSMenuItem()
         let gitMenu = NSMenu(title: "Git")
         gitMenu.addItem(withTitle: "Commit", action: #selector(commitChanges(_:)), keyEquivalent: "k")
+        gitMenu.addItem(withTitle: "Amend Last Commit", action: #selector(gitAmendLastCommit(_:)), keyEquivalent: "")
         gitMenu.addItem(.separator())
         gitMenu.addItem(withTitle: "Fetch", action: #selector(gitFetch(_:)), keyEquivalent: "")
         gitMenu.addItem(withTitle: "Pull", action: #selector(gitPull(_:)), keyEquivalent: "")
         gitMenu.addItem(withTitle: "Push", action: #selector(gitPush(_:)), keyEquivalent: "")
+        gitMenu.addItem(withTitle: "Force Push...", action: #selector(gitForcePush(_:)), keyEquivalent: "")
         gitMenu.addItem(.separator())
         gitMenu.addItem(withTitle: "Stage All", action: #selector(gitStageAll(_:)), keyEquivalent: "")
         gitMenu.addItem(withTitle: "Unstage All", action: #selector(gitUnstageAll(_:)), keyEquivalent: "")
@@ -1454,7 +1498,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         }
         if menuItem.action == #selector(gitFetch(_:))
             || menuItem.action == #selector(gitPull(_:))
-            || menuItem.action == #selector(gitPush(_:)) {
+            || menuItem.action == #selector(gitPush(_:))
+            || menuItem.action == #selector(gitForcePush(_:)) {
             return activeWindowController?.canRunGitRemoteOperation ?? false
         }
         if menuItem.action == #selector(gitStageAll(_:)) {
@@ -1469,7 +1514,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if menuItem.action == #selector(gitPopLatestStash(_:)) {
             return activeWindowController?.canPopGitStash ?? false
         }
-        if menuItem.action == #selector(gitNewBranch(_:)) {
+        if menuItem.action == #selector(gitNewBranch(_:))
+            || menuItem.action == #selector(gitAmendLastCommit(_:)) {
             return activeWindowController?.hasActiveGitRepository ?? false
         }
         return true
@@ -2495,6 +2541,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         leftController.submitCommitFromShortcut()
     }
 
+    func focusCommitInput(amend: Bool = false) {
+        guard appState.activeWorkspace != nil else { return }
+        if !appState.isSidebarVisible || !appState.visibleSections.contains(.git) {
+            appState.isSidebarVisible = true
+            appState.visibleSections.insert(.git)
+            appState.focusedSection = .git
+            syncUI()
+        }
+        leftController.focusCommitInput(amend: amend)
+    }
+
     var canSendSelectionToAgent: Bool {
         guard let workspace = appState.activeWorkspace else { return false }
         return !mainAreaController.isTerminalFirstResponder && mainAreaController.canSendEditorSelection(in: workspace)
@@ -3271,8 +3328,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 try await service.discard(in: repoURL, path: path, isUntracked: isUntracked)
             }
         }
-        leftController.onCommit = { [weak self] message in
-            self?.performCommit(message: message)
+        leftController.onCommit = { [weak self] message, amend in
+            self?.performCommit(message: message, amend: amend)
         }
         leftController.onSwitchBranch = { [weak self] branch in
             self?.runGitMutation(failureTitle: "Switch Branch Failed") { repoURL, service in
@@ -3290,6 +3347,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         leftController.onPush = { [weak self] in
             self?.gitPush()
+        }
+        leftController.onForcePush = { [weak self] in
+            self?.gitForcePush()
         }
         leftController.onStageAll = { [weak self] in
             self?.gitStageAll()
@@ -3802,6 +3862,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    func gitForcePush() {
+        guard let workspace = appState.activeWorkspace,
+              let status = gitStatuses[workspace.id],
+              !busyGitRemoteWorkspaces.contains(workspace.id)
+        else { return }
+
+        let branchText = status.branch.head.map { "branch \"\($0)\"" } ?? "the current branch"
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Force push \(branchText)?"
+        alert.informativeText = "Running git push --force-with-lease will rewrite remote history if no new upstream commits were pushed."
+        let forceButton = alert.addButton(withTitle: "Force Push")
+        forceButton.hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
+        alert.hideAppIcon()
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        runGitMutation(failureTitle: "Force Push Failed", isRemote: true) { repoURL, service in
+            try await service.push(in: repoURL, forceWithLease: true)
+        }
+    }
+
     func gitStageAll() {
         runGitMutation(failureTitle: "Stage All Failed") { repoURL, service in
             try await service.stageAll(in: repoURL)
@@ -3872,14 +3954,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func performCommit(message: String) {
+    private func performCommit(message: String, amend: Bool = false) {
         guard let workspace = appState.activeWorkspace else { return }
         let wsID = workspace.id
         let rootURL = workspace.rootURL
         let service = gitService
         Task { [weak self] in
             do {
-                try await service.commit(in: rootURL, message: message)
+                try await service.commit(in: rootURL, message: message, amend: amend)
                 await MainActor.run {
                     guard let self else { return }
                     self.leftController.clearCommitMessage()
@@ -3891,7 +3973,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             } catch {
                 await MainActor.run {
                     self?.showAlert(
-                        title: "Commit Failed",
+                        title: amend ? "Amend Failed" : "Commit Failed",
                         message: error.localizedDescription,
                         style: .warning
                     )

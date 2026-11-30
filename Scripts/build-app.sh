@@ -5,7 +5,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 CONFIG="release"
+DEV=0
 INSTALL=1
+INSTALL_EXPLICIT=0
 OUT_DIR="$REPO_ROOT/dist"
 USE_XCODEBUILD="${PHASM_USE_XCODEBUILD:-auto}"
 
@@ -19,12 +21,18 @@ while [[ $# -gt 0 ]]; do
             CONFIG="release"
             shift
             ;;
+        --dev)
+            DEV=1
+            shift
+            ;;
         --no-install)
             INSTALL=0
+            INSTALL_EXPLICIT=1
             shift
             ;;
         --install)
             INSTALL=1
+            INSTALL_EXPLICIT=1
             shift
             ;;
         --xcodebuild)
@@ -40,7 +48,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--debug|--release] [--install|--no-install] [--xcodebuild] [--out <dir>]"
+            echo "Usage: $(basename "$0") [--debug|--release] [--dev] [--install|--no-install] [--xcodebuild] [--out <dir>]"
             exit 0
             ;;
         *)
@@ -49,6 +57,10 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "$DEV" -eq 1 && "$INSTALL_EXPLICIT" -eq 0 ]]; then
+    INSTALL=0
+fi
 
 cd "$REPO_ROOT"
 
@@ -101,7 +113,13 @@ else
     BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path --disable-sandbox)"
 fi
 
-APP_BUNDLE="$OUT_DIR/Phasm.app"
+if [[ "$DEV" -eq 1 ]]; then
+    APP_NAME="Phasm-Dev.app"
+else
+    APP_NAME="Phasm.app"
+fi
+
+APP_BUNDLE="$OUT_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -112,6 +130,11 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_DIR/PhasmApp" "$MACOS_DIR/PhasmApp"
 cp "$BIN_DIR/phasm" "$MACOS_DIR/phasm"
 cp "$REPO_ROOT/Packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
+if [[ "$DEV" -eq 1 ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.phasm.app.dev" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Phasm Dev" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName Phasm Dev" "$CONTENTS_DIR/Info.plist"
+fi
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
 shopt -s nullglob
@@ -140,8 +163,8 @@ codesign --force --deep --sign - "$APP_BUNDLE"
 echo "Built $APP_BUNDLE"
 
 if [[ "$INSTALL" -eq 1 ]]; then
-    rm -rf "/Applications/Phasm.app"
-    ditto "$APP_BUNDLE" "/Applications/Phasm.app"
-    touch "/Applications/Phasm.app"
-    echo "Installed /Applications/Phasm.app"
+    rm -rf "/Applications/$APP_NAME"
+    ditto "$APP_BUNDLE" "/Applications/$APP_NAME"
+    touch "/Applications/$APP_NAME"
+    echo "Installed /Applications/$APP_NAME"
 fi

@@ -503,4 +503,72 @@ struct GitOperationsTests {
         #expect(entries[2].exitCode != 0)
         #expect(!entries[2].stderr.isEmpty)
     }
+
+    @Test("commit with amend replaces message or preserves it with --no-edit without adding commits")
+    func commitAmend() async throws {
+        let repo = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: repo) }
+        try initRepo(at: repo, withInitialCommit: true)
+
+        let readmeURL = repo.appendingPathComponent("README.md")
+        try "v1\n".write(to: readmeURL, atomically: true, encoding: .utf8)
+        try await service.stageAll(in: repo)
+        try await service.commit(in: repo, message: "original message")
+
+        let countBefore = try runGit(["rev-list", "--count", "HEAD"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(countBefore == "2")
+
+        // Message-only amend with a new message
+        try await service.commit(in: repo, message: "amended message", amend: true)
+        let countAfterRename = try runGit(["rev-list", "--count", "HEAD"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+        let subjectAfterRename = try runGit(["log", "-1", "--format=%s"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(countAfterRename == "2")
+        #expect(subjectAfterRename == "amended message")
+
+        // Fold staged changes with empty message (--no-edit)
+        try "v2\n".write(to: readmeURL, atomically: true, encoding: .utf8)
+        try await service.stageAll(in: repo)
+        try await service.commit(in: repo, message: "   ", amend: true)
+
+        let countAfterNoEdit = try runGit(["rev-list", "--count", "HEAD"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+        let subjectAfterNoEdit = try runGit(["log", "-1", "--format=%s"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+        let committedContent = try runGit(["show", "HEAD:README.md"], in: repo)
+        #expect(countAfterNoEdit == "2")
+        #expect(subjectAfterNoEdit == "amended message")
+        #expect(committedContent == "v2\n")
+    }
+
+    @Test("push with forceWithLease succeeds after amending an already-pushed commit")
+    func forcePushWithLeaseAfterAmend() async throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let bareRemote = root.appendingPathComponent("remote.git", isDirectory: true)
+        let repo = root.appendingPathComponent("repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: bareRemote, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+
+        try runGit(["init", "--bare", "-b", "main"], in: bareRemote)
+        try initRepo(at: repo, withInitialCommit: true)
+        try runGit(["remote", "add", "origin", bareRemote.path], in: repo)
+
+        // Initial push establishes upstream
+        try await service.push(in: repo)
+
+        // Amend pushed commit
+        try "amended\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try await service.stageAll(in: repo)
+        try await service.commit(in: repo, message: "amended initial", amend: true)
+
+        // Regular push must fail due to non-fast-forward
+        await #expect(throws: GitServiceError.self) {
+            try await service.push(in: repo)
+        }
+
+        // Force push with lease must succeed and update remote HEAD
+        try await service.push(in: repo, forceWithLease: true)
+        let localHead = try runGit(["rev-parse", "HEAD"], in: repo).trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteHead = try runGit(["rev-parse", "refs/heads/main"], in: bareRemote).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(localHead == remoteHead)
+    }
 }

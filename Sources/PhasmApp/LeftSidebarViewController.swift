@@ -24,12 +24,13 @@ final class LeftSidebarViewController: NSViewController {
     var onStagePath: ((String) -> Void)?
     var onUnstagePath: ((String) -> Void)?
     var onDiscardPath: ((String, Bool) -> Void)?
-    var onCommit: ((String) -> Void)?
+    var onCommit: ((String, Bool) -> Void)?
     var onSwitchBranch: ((String) -> Void)?
     var onNewBranch: (() -> Void)?
     var onFetch: (() -> Void)?
     var onPull: (() -> Void)?
     var onPush: (() -> Void)?
+    var onForcePush: (() -> Void)?
     var onStageAll: (() -> Void)?
     var onUnstageAll: (() -> Void)?
     var onStashChanges: (() -> Void)?
@@ -107,6 +108,7 @@ final class LeftSidebarViewController: NSViewController {
         verticalPadding: 3,
         toolTip: "Commit Staged Changes (Cmd+K)"
     )
+    private let amendCheckbox = NSButton(checkboxWithTitle: "Amend", target: nil, action: nil)
     private let gitEmptyLabel = NSTextField(wrappingLabelWithString: "No Git repository")
     private let gitScrollView = NSScrollView()
     private let gitTableView = NSTableView()
@@ -329,26 +331,33 @@ final class LeftSidebarViewController: NSViewController {
         isReloadingTables = false
     }
 
-    func focusCommitInput() {
+    func focusCommitInput(amend: Bool = false) {
         loadViewIfNeeded()
+        if amend {
+            amendCheckbox.state = .on
+            updateCommitControls()
+        }
         view.window?.makeFirstResponder(commitField)
     }
 
     func submitCommitFromShortcut() {
-        guard let gitStatus = currentGitStatus, !gitStatus.stagedEntries.isEmpty else {
+        let amend = amendCheckbox.state == .on
+        guard let gitStatus = currentGitStatus, amend || !gitStatus.stagedEntries.isEmpty else {
             NSSound.beep()
             return
         }
         let message = commitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty else {
+        if !amend && message.isEmpty {
             focusCommitInput()
             return
         }
-        onCommit?(message)
+        onCommit?(message, amend)
     }
 
     func clearCommitMessage() {
         commitField.stringValue = ""
+        amendCheckbox.state = .off
+        updateCommitControls()
     }
 
     func applySectionHeightRatios(_ ratios: [SidebarSection: Double]) {
@@ -711,6 +720,7 @@ final class LeftSidebarViewController: NSViewController {
         gitSectionView.onRefreshTheme = { [weak self] in
             guard let self else { return }
             self.commitField.textColor = PhasmColors.textPrimary
+            self.applyAmendCheckboxAppearance()
             self.gitEmptyLabel.textColor = PhasmColors.textTertiary
             let ahead = self.currentGitStatus?.branch.ahead ?? 0
             let behind = self.currentGitStatus?.branch.behind ?? 0
@@ -752,6 +762,13 @@ final class LeftSidebarViewController: NSViewController {
         commitButton.action = #selector(commitTapped)
         commitButton.setContentHuggingPriority(.required, for: .horizontal)
 
+        amendCheckbox.target = self
+        amendCheckbox.action = #selector(amendCheckboxToggled)
+        amendCheckbox.controlSize = .small
+        amendCheckbox.font = .systemFont(ofSize: 11)
+        amendCheckbox.translatesAutoresizingMaskIntoConstraints = false
+        applyAmendCheckboxAppearance()
+
         configureSidebarTable(
             gitTableView,
             scrollView: gitScrollView,
@@ -776,6 +793,7 @@ final class LeftSidebarViewController: NSViewController {
         body.addSubview(gitMoreButton)
         body.addSubview(commitFieldContainer)
         body.addSubview(commitButton)
+        body.addSubview(amendCheckbox)
         body.addSubview(gitScrollView)
         body.addSubview(gitEmptyLabel)
 
@@ -813,7 +831,10 @@ final class LeftSidebarViewController: NSViewController {
             commitButton.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -PhasmSpacing.sm),
             commitButton.heightAnchor.constraint(equalToConstant: 26),
 
-            gitScrollView.topAnchor.constraint(equalTo: commitFieldContainer.bottomAnchor, constant: 6),
+            amendCheckbox.topAnchor.constraint(equalTo: commitFieldContainer.bottomAnchor, constant: 4),
+            amendCheckbox.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: PhasmSpacing.sm),
+
+            gitScrollView.topAnchor.constraint(equalTo: amendCheckbox.bottomAnchor, constant: 4),
             gitScrollView.leadingAnchor.constraint(equalTo: body.leadingAnchor),
             gitScrollView.trailingAnchor.constraint(equalTo: body.trailingAnchor),
             gitScrollView.bottomAnchor.constraint(equalTo: body.bottomAnchor),
@@ -870,6 +891,7 @@ final class LeftSidebarViewController: NSViewController {
         gitMoreButton.isHidden = !hasRepo
         commitFieldContainer.isHidden = !hasRepo
         commitButton.isHidden = !hasRepo
+        amendCheckbox.isHidden = !hasRepo
         gitScrollView.isHidden = !hasRepo
         gitEmptyLabel.isHidden = hasRepo
 
@@ -927,7 +949,7 @@ final class LeftSidebarViewController: NSViewController {
 
         let rowsChanged = gitRows != rows
         gitRows = rows
-        commitButton.isEnabled = !staged.isEmpty
+        updateCommitControls()
         if rowsChanged {
             isReloadingTables = true
             gitTableView.reloadData()
@@ -1081,12 +1103,42 @@ final class LeftSidebarViewController: NSViewController {
         onOpenDiff?(fileURL, staged)
     }
 
+    private func applyAmendCheckboxAppearance() {
+        amendCheckbox.attributedTitle = NSAttributedString(
+            string: "Amend",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11),
+                .foregroundColor: PhasmColors.textSecondary,
+            ]
+        )
+    }
+
+    private func updateCommitControls() {
+        let amend = amendCheckbox.state == .on
+        commitField.placeholderString = amend ? "New message (empty keeps previous)" : "Commit message (Cmd+K)"
+        let title = amend ? "Amend" : "Commit"
+        if commitButton.title != title {
+            commitButton.title = title
+            commitButton.refreshTheme()
+            commitButton.invalidateIntrinsicContentSize()
+        }
+        commitButton.toolTip = amend ? "Amend Last Commit (Cmd+K)" : "Commit Staged Changes (Cmd+K)"
+        let hasStaged = !(currentGitStatus?.stagedEntries.isEmpty ?? true)
+        commitButton.isEnabled = amend || hasStaged
+    }
+
+    @objc private func amendCheckboxToggled() {
+        onFocusSection?(.git)
+        updateCommitControls()
+    }
+
     @objc private func commitTapped() {
         onFocusSection?(.git)
-        guard let gitStatus = currentGitStatus, !gitStatus.stagedEntries.isEmpty else { return }
+        let amend = amendCheckbox.state == .on
+        guard let gitStatus = currentGitStatus, amend || !gitStatus.stagedEntries.isEmpty else { return }
         let message = commitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty else { return }
-        onCommit?(message)
+        if !amend && message.isEmpty { return }
+        onCommit?(message, amend)
     }
 
     @objc private func branchButtonTapped() {
@@ -1149,6 +1201,11 @@ final class LeftSidebarViewController: NSViewController {
         fetchItem.isEnabled = !isGitRemoteBusy
         menu.addItem(fetchItem)
 
+        let forcePushItem = NSMenuItem(title: "Force Push...", action: #selector(gitForcePushMenuTapped), keyEquivalent: "")
+        forcePushItem.target = self
+        forcePushItem.isEnabled = !isGitRemoteBusy
+        menu.addItem(forcePushItem)
+
         menu.addItem(.separator())
 
         let stageAllItem = NSMenuItem(title: "Stage All", action: #selector(gitStageAllMenuTapped), keyEquivalent: "")
@@ -1190,6 +1247,10 @@ final class LeftSidebarViewController: NSViewController {
 
     @objc private func gitFetchMenuTapped() {
         onFetch?()
+    }
+
+    @objc private func gitForcePushMenuTapped() {
+        onForcePush?()
     }
 
     @objc private func gitStageAllMenuTapped() {
