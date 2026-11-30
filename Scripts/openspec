@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cli="$HOME"/.local/share/project-kit/openspec-2.2.0/node_modules/.bin/openspec
+if [ ! -x "$cli" ]; then
+  echo "Нет локального OpenSpec 2.2.0; установка описана в README.md" >&2
+  exit 1
+fi
+exec "$cli" "$@"

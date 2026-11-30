@@ -1,0 +1,50 @@
+{
+  "files": {
+    ".gitignore": "33fdcd0b595148953156f2684d376785666b39ced14f76ecb46289b1f746a8fb",
+    "AGENTS.md": "143c84749e7b18d674808a5ea16d29f8f3c894a0007c29840e67840c1a535df2",
+    "ARCHITECTURE.md": "0d34f111bea6033d9b4c9980268b1e1b3a9fb90b8241c51d2fbee2f4784ab686",
+    "scripts/openspec": "06c89a37e4897f1a3da5afca4fe31693bfee69d7bc1130537e69bce0a00374fe"
+  },
+  "openspec": {
+    "files": {
+      ".agents/skills/openspec-apply-change/SKILL.md": "a8933b263ab01b4ce0a04ac805bd5321cadab78c84b6717b8617fea7eb2dc7dc",
+      ".agents/skills/openspec-archive-change/SKILL.md": "8ea5eb23ac050a781616c7b951228c9763f62fccb7e0a6537f286679f1c01a08",
+      ".agents/skills/openspec-bulk-archive-change/SKILL.md": "ecdd713771651c50970c4ccf8167d5ecb0e2dbdffecc3f471f18123db31ab35c",
+      ".agents/skills/openspec-continue-change/SKILL.md": "66c2eba5d06c3650719bc2813e0a54c85761a1a08aea358bd0dbe0052fe7d7a6",
+      ".agents/skills/openspec-explore/SKILL.md": "8eb7074d34277cf09e630ebd189a127154b8007d48445824b2c4c676806d501a",
+      ".agents/skills/openspec-ff-change/SKILL.md": "78a8fa3e1524cfe166ac67ec36954095d09fa2f6c0ee26400390d84c2656f022",
+      ".agents/skills/openspec-new-change/SKILL.md": "fb538f6c146e3eb703c2418d0fa09b062afef61319f4230b79471f5b40f025de",
+      ".agents/skills/openspec-onboard/SKILL.md": "cfca0c17fdcc439ef4c18c97916c8b6e4302affe02d5b6d1e212ace4dbea44aa",
+      ".agents/skills/openspec-propose/SKILL.md": "e353e74472fdef44af4af2c646348085b5b87df60efe06949ca401ff00c972e6",
+      ".agents/skills/openspec-sync-specs/SKILL.md": "75556d2ca69892525698a0c681e0c3deead1e25f3b7b9be5449eaaf1621f026b",
+      ".agents/skills/openspec-update-change/SKILL.md": "ca7ef061078b2260be47c2654e7df29b4c81ac1173dc73cbd565c3ea40879e87",
+      ".agents/skills/openspec-verify-change/SKILL.md": "3b86fbb9734fdb6b942dd12d0afa4247457aa7f212bb48832eae133f5e66880a",
+      ".claude/skills/openspec-apply-change/SKILL.md": "a8933b263ab01b4ce0a04ac805bd5321cadab78c84b6717b8617fea7eb2dc7dc",
+      ".claude/skills/openspec-archive-change/SKILL.md": "8ea5eb23ac050a781616c7b951228c9763f62fccb7e0a6537f286679f1c01a08",
+      ".claude/skills/openspec-bulk-archive-change/SKILL.md": "ecdd713771651c50970c4ccf8167d5ecb0e2dbdffecc3f471f18123db31ab35c",
+      ".claude/skills/openspec-continue-change/SKILL.md": "66c2eba5d06c3650719bc2813e0a54c85761a1a08aea358bd0dbe0052fe7d7a6",
+      ".claude/skills/openspec-explore/SKILL.md": "8eb7074d34277cf09e630ebd189a127154b8007d48445824b2c4c676806d501a",
+      ".claude/skills/openspec-ff-change/SKILL.md": "78a8fa3e1524cfe166ac67ec36954095d09fa2f6c0ee26400390d84c2656f022",
+      ".claude/skills/openspec-new-change/SKILL.md": "fb538f6c146e3eb703c2418d0fa09b062afef61319f4230b79471f5b40f025de",
+      ".claude/skills/openspec-onboard/SKILL.md": "cfca0c17fdcc439ef4c18c97916c8b6e4302affe02d5b6d1e212ace4dbea44aa",
+      ".claude/skills/openspec-propose/SKILL.md": "e353e74472fdef44af4af2c646348085b5b87df60efe06949ca401ff00c972e6",
+      ".claude/skills/openspec-sync-specs/SKILL.md": "75556d2ca69892525698a0c681e0c3deead1e25f3b7b9be5449eaaf1621f026b",
+      ".claude/skills/openspec-update-change/SKILL.md": "ca7ef061078b2260be47c2654e7df29b4c81ac1173dc73cbd565c3ea40879e87",
+      ".claude/skills/openspec-verify-change/SKILL.md": "3b86fbb9734fdb6b942dd12d0afa4247457aa7f212bb48832eae133f5e66880a"
+    },
+    "scope": "project",
+    "tools": [
+      "claude",
+      "codex"
+    ],
+    "version": "2.2.0"
+  },
+  "preset": "base",
+  "rules_sha256": "33dfef84bc8e8bc65c56caedfde7598420afe47302634f0f84be519d5c59fc90",
+  "schema_version": 1,
+  "skills": {},
+  "tools": [
+    "claude",
+    "codex"
+  ]
+}
