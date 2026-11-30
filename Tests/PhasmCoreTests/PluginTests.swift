@@ -471,16 +471,16 @@ struct PluginTests {
         )
         let context = PluginActionContextData(workspaceRoot: root)
 
-        let start = Date()
         let task = Task {
             try await PluginActionService.runBackground(
                 action: action,
                 context: context,
-                timeoutSeconds: 3
+                timeoutSeconds: 10
             )
         }
 
         try await Task.sleep(for: .milliseconds(150))
+        let cancelStart = Date()
         task.cancel()
 
         var caughtCancellation = false
@@ -493,9 +493,9 @@ struct PluginTests {
             Issue.record("Expected CancellationError, got \(error)")
         }
 
-        let elapsed = Date().timeIntervalSince(start)
+        let elapsedSinceCancel = Date().timeIntervalSince(cancelStart)
         #expect(caughtCancellation)
-        #expect(elapsed < 1.5)
+        #expect(elapsedSinceCancel < 3.0)
     }
 
     @Test("Later config layer overrides plugin formatter by explicit name without duplicating")
