@@ -73,6 +73,7 @@ final class ProjectTreeViewController: NSViewController {
     private var ignoredNames: Set<String> = FileTreeScanner.defaultIgnoredNames
     private var agentTouchedPaths: Set<String> = []
     private var statusByRelativePath: [String: GitStatusEntry] = [:]
+    private var directoryStatusByRelativePath: [String: GitFileChangeKind] = [:]
     private var cutURLs: [URL] = []
     private var activeContextNodes: [ProjectOutlineNode] = []
 
@@ -116,9 +117,13 @@ final class ProjectTreeViewController: NSViewController {
         pathBar.addSubview(pathActionsStack)
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("ProjectTreeColumn"))
+        column.minWidth = 80
+        column.maxWidth = .greatestFiniteMagnitude
         column.resizingMask = .autoresizingMask
         outlineView.addTableColumn(column)
         outlineView.outlineTableColumn = column
+        outlineView.autoresizesOutlineColumn = false
+        outlineView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         outlineView.headerView = nil
         outlineView.rowHeight = 24
         outlineView.indentationPerLevel = 14
@@ -167,6 +172,7 @@ final class ProjectTreeViewController: NSViewController {
 
         scrollView.documentView = outlineView
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
         scrollView.drawsBackground = false
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -216,6 +222,16 @@ final class ProjectTreeViewController: NSViewController {
         ])
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        let contentWidth = scrollView.contentSize.width
+        guard contentWidth > 0, let column = outlineView.outlineTableColumn else { return }
+        let targetWidth = max(column.minWidth, contentWidth - outlineView.intercellSpacing.width)
+        if abs(column.width - targetWidth) > 0.5 || abs(outlineView.frame.width - max(column.minWidth + outlineView.intercellSpacing.width, contentWidth)) > 0.5 {
+            outlineView.sizeLastColumnToFit()
+        }
+    }
+
     func update(
         rootURL: URL?,
         gitStatus: GitRepositoryStatus?,
@@ -246,14 +262,18 @@ final class ProjectTreeViewController: NSViewController {
         refreshButton.isEnabled = hasRoot
 
         let newAgentTouchedPaths = Set(agentTouchedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
+        let entries = gitStatus?.entries ?? []
         let newStatusByRelativePath = Dictionary(
-            (gitStatus?.entries ?? []).map { ($0.path, $0) },
+            entries.map { ($0.path, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        let newDirectoryStatusByRelativePath = computeDirectoryStatuses(from: entries)
         let metadataChanged = agentTouchedPaths != newAgentTouchedPaths
             || statusByRelativePath != newStatusByRelativePath
+            || directoryStatusByRelativePath != newDirectoryStatusByRelativePath
         agentTouchedPaths = newAgentTouchedPaths
         statusByRelativePath = newStatusByRelativePath
+        directoryStatusByRelativePath = newDirectoryStatusByRelativePath
 
         if rootChanged || ignoredChanged || forceTreeReload {
             reloadProjectTree(preserveExpansion: !rootChanged)
@@ -1000,26 +1020,76 @@ final class ProjectTreeViewController: NSViewController {
         return String(itemPath.dropFirst(prefix.count))
     }
 
+    private func computeDirectoryStatuses(from entries: [GitStatusEntry]) -> [String: GitFileChangeKind] {
+        var result: [String: GitFileChangeKind] = [:]
+        for entry in entries {
+            guard let kind = entry.unstagedStatus ?? entry.stagedStatus else { continue }
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: true)
+            guard parts.count > 1 else { continue }
+            var current = ""
+            for part in parts.dropLast() {
+                current = current.isEmpty ? String(part) : "\(current)/\(part)"
+                if let existing = result[current] {
+                    if statusPriority(kind) > statusPriority(existing) {
+                        result[current] = kind
+                    }
+                } else {
+                    result[current] = kind
+                }
+            }
+        }
+        return result
+    }
+
+    private func statusPriority(_ kind: GitFileChangeKind) -> Int {
+        switch kind {
+        case .unmerged: return 5
+        case .modified, .typeChanged: return 4
+        case .deleted: return 3
+        case .renamed, .copied: return 2
+        case .added, .untracked: return 1
+        }
+    }
+
+    private func gitStatusColor(for kind: GitFileChangeKind) -> NSColor {
+        switch kind {
+        case .modified, .typeChanged: return PhasmColors.gitModified
+        case .added, .untracked: return PhasmColors.gitAdded
+        case .deleted, .unmerged: return PhasmColors.gitDeleted
+        case .renamed, .copied: return PhasmColors.accentBlue
+        }
+    }
+
     private func gitBadge(for node: ProjectOutlineNode) -> (text: String, color: NSColor)? {
-        guard !node.node.isDirectory,
-              let relPath = relativePath(forResolvedPath: node.resolvedPath),
-              let entry = statusByRelativePath[relPath]
+        guard let relPath = relativePath(forResolvedPath: node.resolvedPath) else {
+            return nil
+        }
+
+        if node.node.isDirectory {
+            guard let kind = directoryStatusByRelativePath[relPath] else {
+                return nil
+            }
+            return ("•", gitStatusColor(for: kind))
+        }
+
+        guard let entry = statusByRelativePath[relPath],
+              let kind = entry.unstagedStatus ?? entry.stagedStatus
         else {
             return nil
         }
 
-        let kind = entry.unstagedStatus ?? entry.stagedStatus
+        let letter: String
         switch kind {
-        case .modified: return ("M", PhasmColors.gitModified)
-        case .added: return ("A", PhasmColors.gitAdded)
-        case .deleted: return ("D", PhasmColors.gitDeleted)
-        case .renamed: return ("R", PhasmColors.accentBlue)
-        case .copied: return ("C", PhasmColors.accentBlue)
-        case .typeChanged: return ("T", PhasmColors.gitModified)
-        case .unmerged: return ("U", PhasmColors.gitDeleted)
-        case .untracked: return ("?", PhasmColors.gitAdded)
-        case nil: return nil
+        case .modified: letter = "M"
+        case .added: letter = "A"
+        case .deleted: letter = "D"
+        case .renamed: letter = "R"
+        case .copied: letter = "C"
+        case .typeChanged: letter = "T"
+        case .unmerged: letter = "U"
+        case .untracked: letter = "?"
         }
+        return (letter, gitStatusColor(for: kind))
     }
 }
 
@@ -1452,6 +1522,7 @@ private final class ProjectTreeCellView: NSView {
         nameLabel.textColor = PhasmColors.textPrimary
         nameLabel.lineBreakMode = .byTruncatingTail
         nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         agentDot.wantsLayer = true
@@ -1463,6 +1534,7 @@ private final class ProjectTreeCellView: NSView {
         statusLabel.alignment = .right
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         addSubview(iconView)
         addSubview(nameLabel)
@@ -1513,7 +1585,7 @@ private final class ProjectTreeCellView: NSView {
         refreshIcon()
 
         nameLabel.stringValue = name
-        nameLabel.textColor = PhasmColors.textPrimary
+        nameLabel.textColor = isDirectory ? PhasmColors.textPrimary : (gitBadge?.color ?? PhasmColors.textPrimary)
         agentDot.isHidden = !isAgentTouched
         agentDot.layer?.backgroundColor = PhasmColors.accentBlue.resolvedCGColor(in: self)
 
