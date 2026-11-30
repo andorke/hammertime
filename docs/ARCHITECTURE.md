@@ -1,218 +1,195 @@
 # Phasm Architecture Specification
 
+> Current baseline: **v0.4.6** (`Package.swift` / `Packaging/Info.plist`).
+> For detailed per-module invariants and behavioral contracts, see:
+> [Sources/PhasmCore/AGENTS.md](../Sources/PhasmCore/AGENTS.md),
+> [Sources/PhasmApp/AGENTS.md](../Sources/PhasmApp/AGENTS.md),
+> [Sources/PhasmCLI/AGENTS.md](../Sources/PhasmCLI/AGENTS.md).
+
 ## 1. Purpose & Positioning
 
-**Phasm** is a lightweight, open-source, macOS-first **AIDE (Agentic Integrated Development Environment)** licensed under **MIT / Apache-2.0**.
+**Phasm** is a lightweight, open-source, native macOS 15+ **AIDE (Agentic Integrated Development Environment)** licensed under **MIT**.
 
-It is designed around **CLI AI agents** (e.g., Claude Code, Codex CLI, Antigravity, custom agent runners) while preserving **JetBrains IDEA-like ergonomics** for fast file navigation, diff review, and Git operations—without the memory overhead or startup latency of heavy LSP indexing.
+It is designed around **CLI AI agents** (Claude Code, Codex, Antigravity, OpenCode, and custom CLI runners) while preserving **JetBrains IDEA-like ergonomics** for keyboard navigation, file operations, Git workflows, and inline diff review—without Electron, WebViews, or heavy LSP indexing.
 
 Core principles:
-- **Terminal-first, editor-assisted**: CLI agents live in first-class GPU-accelerated terminal sessions (`libghostty`); the editor and diff views react instantaneously to agent edits.
-- **Zero-LSP responsiveness**: Syntax highlighting and structural navigation via `SwiftTreeSitter` + `ripgrep` instead of language servers.
-- **Native macOS performance**: Swift 6 and AppKit core with Metal-backed terminal rendering and TextKit 2 editing.
+- **Terminal-first, editor-assisted**: CLI agents run inside GPU-accelerated embedded Ghostty terminals (`libghostty`); the file tree, editor, gutter markers, and diff views react immediately to disk and agent events.
+- **Zero-LSP responsiveness**: Syntax highlighting via `STPluginNeon` (`SwiftTreeSitter`), search via `ripgrep` (`rg --json` with `git grep` and native Swift fallbacks), and formatting via user-configured external CLI formatters.
+- **Native macOS performance**: Swift 6 strict concurrency and AppKit core with Metal-backed terminal rendering, TextKit 2 editing, and `FSEvents` watching.
 
 ---
 
-## 2. Verified Local Environment
+## 2. Targets, Dependencies & Packaging
 
-Recorded on target development host:
-- **OS / Target**: macOS (`arm64-apple-macosx15.0`)
-- **Installed**:
-  - `Apple Swift version 6.1.2` (CommandLineTools)
-  - `/usr/bin/git`
-  - `/Applications/Ghostty.app`
-- **Missing (required for later milestones)**:
-  - `Xcode.app` (required for `xcodebuild` / `GhosttyKit.xcframework` packaging)
-  - `zig` (required to compile `libghostty` from Ghostty source)
-  - `rg` (`ripgrep`, required for project-wide `Find in Files`)
-  - `xcodegen` (optional for `.xcodeproj` generation if needed alongside SwiftPM)
+`Package.swift` (`swift-tools-version: 6.0`, platform `.macOS(.v15)`) defines three production targets and one test target:
 
-Because external package fetches and `GhosttyKit.xcframework` builds require network access and missing tools, the initial SwiftPM skeleton compiles offline using only Apple SDKs (`AppKit`, `Foundation`).
+| Target | Product | Responsibility | Dependencies |
+| --- | --- | --- | --- |
+| `PhasmCore` | Library `PhasmCore` | Pure Swift/Foundation domain state, Git, search, config/plugins/themes, control socket protocol, hook parsers, file operations | Apple Foundation/Darwin only |
+| `PhasmApp` | Executable `PhasmApp` | AppKit UI, windows/panes/HUD panels, embedded Ghostty terminal, `STTextView` editor, macOS notifications & LaunchServices | `PhasmCore`, `GhosttyTerminal`, `STTextView`, `STTextView-Plugin-Neon` |
+| `PhasmCLI` | Executable `phasm` | CLI bridge for agent lifecycle events, hook adapters (`claude`, `agy`, `codex`), hook installers, and workspace commands (`open`, `diff`, `notify`) | `PhasmCore` |
+| `PhasmCoreTests` | Test target | Unit and integration tests on Swift Testing (`import Testing`, 13 suites) | `PhasmCore` |
+
+All external dependencies are scoped strictly to `PhasmApp`, keeping `PhasmCore` and `PhasmCLI` free of AppKit and third-party packages:
+- **`Vendor/libghostty-spm`** (vendored local SwiftPM wrapper exposing `GhosttyTerminal`, `GhosttyKit`, `ShellCraftKit`, `GhosttyTheme`): wraps the `GhosttyKit.xcframework` binary (`upstream.0538f7535be0`) and `MSDisplayLink` (`2.2.1`), exposing direct viewport text reads (`ghostty_surface_read_text`) for `Cmd+Click` link detection.
+- **`STTextView`** (`2.4.1`, with `STTextKitPlus 0.3.1` and `CoreTextSwift 0.2.0`): TextKit 2 code editor with gutter markers, current-line highlight, and `NSTextFinder`.
+- **`STTextView-Plugin-Neon`** (revision `5a30db4`, with `Neon ce8d252`, `SwiftTreeSitter 0.25.0`, `tree-sitter 0.25.10`, `Rearrange 1.8.1`): incremental Tree-sitter syntax highlighting.
+
+Packaging and CI:
+- `./Scripts/build-app.sh` builds both `PhasmApp` and `phasm`, bundles them into `dist/Phasm.app` (or isolated `dist/Phasm-Dev.app` with `--dev`), copies resource bundles and `AppIcon.icns`, strips quarantine attributes, and ad-hoc signs the bundle.
+- `.github/workflows/ci.yml` runs `swift build` and `swift test` on `macos-15` with `permissions: contents: read`; `release.yml` packages tagged `v*` releases.
 
 ---
 
-## 3. V2 Workspace-Centric Layout Model
+## 3. Workspace-Centric Layout Model
 
 ```
 +-------------------------------------------------------------------------------+
 | T |  Workspace Sidebar       |  Unified Splittable Main Area                  |
 | o |  [ + Add ▾ ]             |  +---------------------+---------------------+ |
 | o |                          |  | Files | Code | Diff  | Terminal (Agent)    | |
-| l |  WorkSpaces List         |  +---------------------+---------------------+ |
+| l |  WorkSpaces              |  +---------------------+---------------------+ |
 | R |   > phasm                |  |                     |                     | |
 | a |     api-server           |  | STTextView /        | libghostty Metal    | |
 | i |                          |  | DiffView /          | NSView              | |
-| l |  Terminal Works          |  | File Tree           |                     | |
-|   |   ● claude (phasm)       |  |                     |                     | |
-|   |   ✓ codex (api-server)   |  | (Arbitrary H/V      | (Split via          | |
-|   |                          |  |  MainPaneNode       |  MainPaneNode)      | |
-|   |  GitInfo                 |  |  tab groups)        |                     | |
-|   |   main · 3 changes       |  +---------------------+---------------------+ |
+| l |  Terminal Works          |  | Project Tree        |                     | |
+|   |   ● Fix auth bug         |  |                     |                     | |
+|   |     claude · phasm       |  | (Arbitrary H/V      | (Split via          | |
+|   |   ? Approve tool call    |  |  MainPaneNode       |  MainPaneNode)      | |
+|   |     codex · api-server   |  |  tab groups)        |                     | |
+|   |                          |  +---------------------+---------------------+ |
+|   |  GitInfo                 |                                                |
+|   |   main ↑1 ↓0 [↓][↑][⋯]   |                                                |
+|   |   Changes / Stashes      |                                                |
 +---+--------------------------+------------------------------------------------+
 | workspace · branch (+a/-b) · changes | cursor · encoding · lang / cwd · proc  |
 +-------------------------------------------------------------------------------+
 ```
 
-1. **ToolRail**:
-   - Far-left icon strip providing instant toggles and focus jumps to `Workspace Sidebar` sections (**Workspaces**, **Terminals**, **Git**).
-2. **Collapsible `Workspace Sidebar`**:
-   - **`+ Add ▾` Bar**: Quick entrypoint to add a workspace folder or launch a terminal / configured `AgentPreset` (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`).
-   - **`WorkSpaces List`**: Multi-workspace switcher showing all open project roots.
-   - **`Terminal Works`**: Cross-workspace list of active `.terminal` tabs with live activity, last command duration, and exit status; clicking a row switches to that workspace and focuses the corresponding terminal tab.
-   - **`GitInfo`**: Branch metadata, staged/unstaged/untracked changes, commit, and branch switching scoped to the active workspace.
-3. **Unified Splittable `Main Area`**:
-   - Recursive binary layout (`MainPaneNode`) of `MainTabGroup` panes.
-   - Any `MainTabGroup` can host any tab kind side-by-side: **`Files`** (`.projectTree`), **`Code`** (`.file`), **`Diff`** (`.diff`), and **`Terminal`** (`.terminal`).
-   - Closing the last tab in a split branch automatically collapses that branch while keeping at least one root `MainTabGroup`.
-4. **Bottom 2-Segment `Statusbar`**:
-   - **Left**: Active workspace name, current Git branch, ahead/behind counts, and working tree change count.
-   - **Right**: Contextual active-tab details—cursor position (`Ln, Col`), file encoding, detected language, and `[Agent]` badge for code/diff tabs; or `cwd`, foreground process, command duration, and exit code for terminal tabs.
+1. **ToolRail (`ToolRailView`)**: Far-left icon strip toggling `Workspace Sidebar` sections (**Workspaces**, **Terminals**, **Git**).
+2. **Collapsible `Workspace Sidebar` (`LeftSidebarViewController`)**:
+   - **`+ Add ▾` Bar**: Open workspace folder or launch a shell / configured `AgentPreset` (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, or custom/plugin agents).
+   - **`WorkSpaces`**: Multi-repository switcher inside one window (plus multi-window saved `PhasmProject` support).
+   - **`Terminal Works`**: Cross-workspace live list of `.terminal` sessions with agent status badges (`working`, `needsInput`, `done`, `error`, `idle`), task-promoted 2-line rows when active, subagent tracking, command duration, and exit status.
+   - **`GitInfo`**: Branch switcher + `New Branch...`, ahead/behind counts, `Pull`/`Push`/`Fetch`/`Stage All`/`Unstage All`, commit input (with amend), staged/unstaged/untracked lists, and `Stashes` section with pop/apply/drop.
+3. **Unified Splittable `Main Area` (`MainAreaViewController`)**:
+   - Recursive binary tree (`MainPaneNode`) of `MainTabGroup` leaves hosting `.projectTree` (`Files`), `.file` (`Code` / image preview), `.diff` (`Unified` / `Side-by-Side` + inline review comments), and `.terminal` tabs side-by-side.
+   - Supports drag-and-drop across panes, automatic empty-branch collapse, and LRU cleanup of unmodified tabs.
+4. **Floating HUD Panels & Secondary Windows**:
+   - `QuickOpenPanelController` (`⌘⇧O`), `FindInFilesPanelController` (`⌘⇧F`), `CommandPalettePanelController` (`⌘⇧P`, plugin actions + live theme switching), `SettingsWindowController` (`⌘,`), `KeymapsWindowController`, `GitConsoleWindowController`, and `OnboardingWindowController`.
+5. **Bottom 2-Segment `Statusbar`**:
+   - Left: active workspace, Git branch, ahead/behind, and change counts.
+   - Right: active editor cursor (`Ln, Col`), encoding, language, and `[Agent]` badge; or terminal `cwd`, foreground process, duration, and exit code.
 
 ---
 
-## 4. Tech Stack & Planned Dependencies
+## 4. Module Map
 
-| Layer | Technology | Notes |
-| --- | --- | --- |
-| Language & Concurrency | **Swift 6** | Strict concurrency (`Sendable`, `@MainActor` UI isolation) |
-| UI Framework | **AppKit** (+ selective **SwiftUI**) | AppKit for windows, `NSSplitViewController`, tabs, custom views; SwiftUI selectively for Preferences / modals |
-| Terminal Engine | **`libghostty` (`Lakr233/libghostty-spm`)** | Embedded via `GhosttyTerminal` (`AppTerminalView`) & `TerminalController` (pinned `1.6.20260929` for Swift 6.1.2 compatibility) |
-| Code Editor | **`STTextView` (`krzyzanowskim/STTextView`)** | TextKit 2 code editor with line-number gutter, current-line highlight, and `NSTextFinder` find bar (pinned `from: "2.4.1"` in `PhasmApp`) |
-| Syntax Highlighting | **`STPluginNeon` (`krzyzanowskim/STTextView-Plugin-Neon`)** | Tree-sitter + `Neon` incremental syntax highlighting (`SwiftTreeSitter` + 20 bundled language grammars, pinned to `0.8.1` in `PhasmApp`) |
-| Version Control | **Async `git` CLI** | `git status --porcelain=v2 --branch`, `diff`, `add`, `commit`, `switch` |
-| File Watching | **`FSEvents`** | Low-overhead recursive directory monitoring |
-| Project Search | **`ripgrep` (`rg --json`)** | Streaming structured search results for `Find in Files` |
+### `Sources/PhasmCore/` (pure Swift/Foundation)
+- **`Workspace/`**: `AppWorkspaceState` (multi-workspace state, `MainPaneNode`, `MainTabGroup`, `MainTabItem`), `AgentSessionState` (lifecycle states & subagents), `AgentChangeTracker` (500ms editor-save suppression), `FileWatcher` (`FSEvents`), `FileTreeNode`, `FileTreeOperations` (symlink-safe containment, unique copy names, path formatting), `ProjectFileIndex` & `FuzzyMatcher`, `FileContentClassifier` (large/binary/image checks), `EditorEditing` (auto-close, smart newline, comments, move lines, bracket matching), `InlineReview` (diff review comments & prompt/reference formatting), `ProjectStore` (multi-window project persistence), `CloseConfirmation`.
+- **`Control/`**: `ControlProtocol` (`ControlRequest`, `ControlAgentEvent`, `ControlResponse`), `ControlSocketServer` / `ControlSocketClient` (Unix domain socket IPC), `PhasmCLIParser`, `HookCommandSupport`, and native agent hook mappers/installers: `ClaudeHookSupport`, `AgyHookSupport`, `CodexHookSupport`.
+- **`Git/`**: `GitService` (async `git` runner: status, diff, hunk patch apply, stage/unstage, discard, commit/amend, fetch/pull/push, branch switch/create, stash CRUD), `GitStatusParser` (`--porcelain=v2`, C-escaped path unquoting), `GitDiffParser`, `GitGutterDiff`, `GitModels`, `GitDiagnostics`.
+- **`Config/`**: `PhasmConfig`, `PhasmConfigWriter`, `PhasmPlugin` (`PhasmPluginLoader`, `PluginAction`), `PluginActionService` (background/terminal/hook execution), `CLIFormatterService` (stdin/stdout external formatters), `PhasmTheme` (`PhasmColorPalette`, `PhasmThemePresets`, `GhosttyThemeParser`).
+- **`Search/`**: `RipgrepSearchService` (`rg --json` streaming parser with `git grep` and native Swift search fallbacks).
+- **`Terminal/`**: `TerminalLinkDetector` (`path:line[:col]` extraction).
 
-External SwiftPM packages (all scoped strictly to `PhasmApp`, keeping `PhasmCore` pure Swift/Foundation):
-- `Lakr233/libghostty-spm` (pinned `1.6.20260929` for Swift 6.1.2 compatibility)
-- `krzyzanowskim/STTextView` (`from: "2.4.1"`)
-- `krzyzanowskim/STTextView-Plugin-Neon` (pinned `0.8.1` commit `5a30db4` due to its revision-pinned `Neon` dependency)
+### `Sources/PhasmApp/` (AppKit UI & macOS integration)
+- **`AppMain.swift`**: `PhasmAppDelegate`, menu bar, `MainWindowController` (window orchestration, save/format pipeline, git & watcher coordination, agent control server lifecycle, plugin execution, theme application).
+- **Layout & Views**: `ToolRailView`, `LeftSidebarViewController`, `MainAreaViewController`, `ProjectTreeViewController`, `EditorDocumentViewController`, `EditorLanguage`, `EditorNonTextViews`, `DiffContentView`, `TerminalTabContentView`.
+- **Panels & System Services**: `QuickOpenPanelController`, `FindInFilesPanelController`, `CommandPalettePanelController`, `SettingsWindowController`, `OnboardingWindowController`, `KeymapsWindowController`, `GitConsoleWindowController`, `PhasmNamePrompt`, `AgentNotificationManager`, `FileAssociationService`, `DesignTokens`, `PhasmIcons`.
 
----
-
-## 5. Module Map
-
-All domain logic lives in `PhasmCore` (UI-agnostic, testable with Swift Testing); `PhasmApp` binds `PhasmCore` to AppKit.
-
-- **`App`**: `NSApplication` lifecycle, menu bar, `MainWindowController`, global/contextual key dispatch, workspace open entrypoints.
-- **`Workspace`**: `AppWorkspaceState`, `WorkspaceContext`, multi-workspace management, `FSEvents` integration, `AgentChangeTracker`, recent/agent-touched file lists.
-- **`Layout`**: `MainPaneNode`, `MainTabGroup`, `ToolRail` + collapsible `Workspace Sidebar` + unified splittable `Main Area` coordination, pane collapse/restore, maximize/restore (`Cmd+Shift+F12`).
-- **`Sidebar`**: `SidebarSection` (`.workspaces`, `.terminals`, `.git`), `+ Add ▾` launcher (`AgentPreset`), `WorkSpaces List`, cross-workspace `Terminal Works`, and `GitInfo` (status list, commit/branch actions).
-- **`Editor & Files`**: `MainTabItem` (`.file`, `.diff`, `.projectTree`), lazy directory tree (`Files` tab), `STTextView` wrapper, `STPluginNeon` (`Neon` + `SwiftTreeSitter`) highlighter (`EditorLanguage`), `>1–2 MB` plain-text fallback, `DiffView` (`Unified` / `Side-by-Side`, hunk stage/revert, `F7`/`Shift+F7`).
-- **`Terminal`**: `MainTabKind.terminal(TerminalSession)`, `TerminalSplitNode`, `GhosttyKit` Metal `NSView` host, `TerminalLinkDetector` + OSC 8 handling, command duration/exit metadata for `Terminal Works`.
-- **`Config`**: `PhasmConfig`, `AgentPreset`, `PhasmConfigLoader` (`~/.config/phasm/config.toml` + `.phasm.toml`, including `[[agents]]`).
-- **`Git`**: Async `git` process runner, `GitStatusParser` (`--porcelain=v2`), unified/side-by-side diff parser, patch application for `Stage Hunk` / `Revert Hunk`.
+### `Sources/PhasmCLI/`
+- **`main.swift`**: `phasm` CLI dispatching `event`, `hook <claude|agy|codex>`, `install-hooks <claude|agy|codex> [--uninstall]`, `open`, `diff`, and `notify`.
 
 ---
 
-## 6. State Model
+## 5. Core State Model
 
-Core types in `Sources/PhasmCore/Workspace/AppWorkspaceState.swift` (with `TerminalSession`, `TerminalSplitNode`, and `AgentChangeTracker` in `WorkspaceState.swift` and `AgentPreset` in `Sources/PhasmCore/Config/PhasmConfig.swift`):
-
-- **`AppWorkspaceState`**: Top-level multi-workspace state holding `workspaces: [WorkspaceContext]`, `activeWorkspaceID`, `isSidebarVisible`, `focusedSection: SidebarSection?` (`.workspaces` | `.terminals` | `.git`), and `sidebarWidth`.
-- **`WorkspaceContext`**: Per-project context holding `id`, `rootURL`, `name`, `mainPaneRoot: MainPaneNode`, `activeGroupID`, `recentFileURLs`, and `agentTracker: AgentChangeTracker`.
-- **`MainPaneNode`**: Recursive binary tree (`.tabs(MainTabGroup)` | `.split(axis:ratio:first:second:)`) representing the unified splittable `Main Area`, with pure helpers for opening, selecting, closing (auto-collapsing empty branches), and splitting tab groups.
-- **`MainTabGroup`**: Tab container (`id`, `tabs: [MainTabItem]`, `activeTabID`).
-- **`MainTabItem` / `MainTabKind`**: Unified tab representation (`id`, `title`, `fileURL`, `kind: .file(line:column:) | .diff(staged:) | .projectTree | .terminal(TerminalSession)`, `isDirty`, `hasExternalUpdate`, `isPinned`).
-- **`TerminalWorkItem`**: Cross-workspace projection (`workspaceID`, `workspaceName`, `tabID`, `groupID`, `session`, `lastCommandDurationNanos`, `lastExitCode`) powering `Terminal Works`.
-- **`TerminalSession` / `TerminalSplitNode`**: Terminal session metadata (`id`, `title`, `workingDirectory`, `foregroundProcess`, `activity: .idle | .running | .bell`, `splitRoot`, `lastCommandDurationNanos`, `lastExitCode`) and optional internal split tree.
-- **`AgentPreset`**: Configured CLI agent runner (`id`, `name`, `command`) loaded from `PhasmConfig.defaultAgents` and `[[agents]]` TOML overrides/extensions.
-- **`AgentChangeTracker`**: Distinguishes local editor writes from external agent edits using a **500ms editor-save suppression window** (with an injectable clock for deterministic tests) and records agent-touched URLs per workspace for badges and `Cmd+E` recents.
+- **`AppWorkspaceState`**: Multi-workspace root state holding `workspaces: [WorkspaceContext]`, `activeWorkspaceID`, `isSidebarVisible`, `visibleSections`, and `sidebarWidth`.
+- **`WorkspaceContext`**: Per-repository state (`id`, `rootURL`, `name`, `mainPaneRoot: MainPaneNode`, `activeGroupID`, `recentFileURLs`, `agentTracker: AgentChangeTracker`, in-memory `reviewComments: [InlineReviewComment]`, `lastFocusedTerminalTabID`).
+- **`MainPaneNode` / `MainTabGroup` / `MainTabItem`**: Binary split layout of tab groups tracking `tabAccessOrder` (for LRU eviction) and unified `MainTabKind` (`.file`, `.diff`, `.projectTree`, `.terminal`).
+- **`TerminalSession` / `TerminalWorkItem` / `AgentSessionState`**: Terminal metadata (`workingDirectory`, `foregroundProcess`, `activity`, `lastCommandDurationNanos`, `lastExitCode`) paired with `AgentSessionState` (`status: .idle | .working | .needsInput | .done | .error`, `currentTask`, `attentionReason`, `subagents: [AgentSubagentState]`).
+- **`PhasmProject` / `SavedWorkspaceSnapshot`**: Serializable multi-workspace window snapshots persisted by `PhasmProjectStore` (stripping live terminals and collapsing empty split branches on save/restore).
+- **`PhasmConfig`**: Effective merged configuration containing UI/editor settings, `theme` + `themes: [PhasmColorPalette]`, `agents: [AgentPreset]`, `formatOnSave` + `formatters: [FormatterPreset]`, `actions: [PluginAction]`, and loaded `plugins: [PhasmPlugin]`.
 
 ---
 
-## 7. Key Data Flows
+## 6. Key Data Flows
 
-### 7.1 Agent File Edit -> Watcher -> UI Sync
-1. CLI agent modifies a file on disk inside a `WorkspaceContext.rootURL`.
-2. `FSEvents` emits file events, debounced over **150ms** to coalesce bursts.
-3. `WorkspaceContext.applyExternalFileChange(at:)` delegates to `AgentChangeTracker`:
-   - If saved by Phasm within the **500ms suppression window**: ignored (`.suppressed`).
-   - If external: recorded as an **agent change**.
-4. The workspace refreshes open **`Files`** (`.projectTree`) tabs and triggers async `git status --porcelain=v2 --branch` for `GitInfo`.
-5. For open tabs matching the path across all `MainTabGroup`s in that workspace:
-   - Clean `Code` tab (`isDirty == false`): reloads content automatically and shows the agent-edit badge.
-   - Dirty `Code` tab (`isDirty == true`): preserves unsaved buffer, sets `hasExternalUpdate = true`, and shows a non-destructive **Reload / Keep** banner.
-   - Open `Diff` tab: re-runs `git diff` and live-updates hunks.
+### 6.1 Agent Hooks & Control Socket
+1. When `enable_agent_control` is enabled, `MainWindowController` runs `ControlSocketServer` on a per-process Unix domain socket (plus default symlink for non-hook CLI commands) in `0o700` directories, accepting only peers whose `getpeereid` UID matches `geteuid()`.
+2. Every spawned terminal receives `PHASM_SOCKET` and `PHASM_SESSION_ID` in its environment.
+3. Global hooks for **Claude Code** (`~/.claude/settings.json`), **Codex** (`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`), **Antigravity** (`~/.gemini/config/hooks.json`), or custom plugin agents invoke `phasm hook <agent>` (or `phasm event`).
+4. `PhasmCLI` maps the hook payload to `ControlAgentEvent` and sends it over `PHASM_SOCKET` (1.0s timeout; hook commands never fall back to the default socket symlink).
+5. `AppWorkspaceState` updates `AgentSessionState`, refreshes `Terminal Works`, triggers `AgentNotificationManager` on attention events for unfocused sessions, and exposes waiting sessions to `Cmd+J`.
 
-### 7.2 Terminal Link Navigation (`Cmd+Click` / OSC 8)
-1. User `Cmd+Click`s a line in a terminal tab or clicks an OSC 8 hyperlink.
-2. `TerminalLinkDetector` extracts `path:line[:col]` candidates from the line text (filtering out URLs like `https://...` and timestamps like `12:34:56`).
-3. Phasm resolves relative paths against the terminal session's `cwd` first, then falls back to `WorkspaceContext.rootURL`.
-4. `WorkspaceContext.openFile(_:line:column:inGroup:)` opens or focuses the `.file` tab in the target `MainTabGroup` and scrolls to `line`/`column`.
+### 6.2 Agent File Edit → Watcher → UI Sync
+1. External edits inside `WorkspaceContext.rootURL` trigger `FSEvents` in `FileWatcher` (debounced with a bounded `1.0s` `maxCoalesceInterval`, delivering callbacks on a dedicated serial queue).
+2. `AgentChangeTracker` suppresses Phasm's own saves within a **500ms window**; external writes are recorded as agent-touched files for badges and `Cmd+E`.
+3. The workspace refreshes project trees, Git status/stashes, editor Git gutter markers (`git diff --no-color HEAD`), open `Diff` tabs, and open `Code` tabs (auto-reloading clean buffers or displaying a non-destructive **Reload / Keep** banner on dirty buffers).
 
-### 7.3 Multi-Workspace & Cross-Workspace `Terminal Works`
-1. Opening a folder calls `AppWorkspaceState.addOrSelectWorkspace(rootURL:)`, creating or focusing a `WorkspaceContext`.
-2. Launching an agent from `+ Add ▾` uses a configured `AgentPreset` (`command`) to open a `.terminal` tab in the active `WorkspaceContext`.
-3. `AppWorkspaceState.allTerminalWorks()` aggregates every `.terminal` tab across all open `WorkspaceContext`s into `Terminal Works` with activity state, duration, and exit code.
-4. Clicking an entry in `Terminal Works` invokes `AppWorkspaceState.focusTerminal(tabID:in:)`, switching `activeWorkspaceID` and focusing the owning `MainTabGroup` and tab.
+### 6.3 Editor Context & Inline Diff Review → Agent Terminal
+1. Pressing `Cmd+Shift+L` (or right-click **Send to Terminal ▸**) formats the active editor/diff selection via `InlineReviewFormatter.formatEditorReference` as `@relative/path:Lstart-Lend ` (reference-only, no snippet bloat).
+2. In `DiffContentView`, users attach `InlineReviewComment` notes to hunks or selected lines (unified or side-by-side `.old`/`.new`). Clicking **Send Review → Agent** formats all pending workspace comments via `InlineReviewFormatter.formatReviewPrompt`.
+3. Text is injected directly into the target terminal PTY via Ghostty bracketed paste (`AppTerminalView.paste(text:)`) without touching the system clipboard or auto-submitting premature newlines.
 
-### 7.4 Unified `Main Area` Splitting
-1. Splitting a pane calls `MainPaneNode.splitGroup(id:axis:newTab:ratio:)`, replacing a `.tabs(MainTabGroup)` leaf with `.split(axis:ratio:first:second:)` containing any tab kind (`Files`, `Code`, `Diff`, or `Terminal`).
-2. Closing a tab via `MainPaneNode.closeTab(id:in:)` removes empty split branches automatically, collapsing back toward the remaining sibling while preserving at least one root `MainTabGroup`.
+### 6.4 Terminal Link Navigation (`Cmd+Click` / OSC 8)
+1. `Cmd+Click` in `PhasmTerminalSurfaceView` reads the clicked viewport row directly from `libghostty` via `TerminalSurface.viewportCellAtCursor()` and `readViewportRow(_:)` (`ghostty_surface_read_text`).
+2. `TerminalLinkDetector` extracts `path:line[:col]` (ignoring URLs and timestamps), resolves relative paths against terminal `cwd` then `WorkspaceContext.rootURL`, and opens or focuses the `.file` tab at the target line/column.
+
+### 6.5 Save & CLI Formatting Pipeline
+1. On `Cmd+S` (`saveTab`) or `Opt+Shift+F` (`formatActiveDocument`), `CLIFormatterService` runs the matching `[[formatters]]` command over stdin/stdout off the main actor with a 10s timeout and placeholder expansion (`{file}`, `{path}`, `{relative_path}`, `{root}`).
+2. If the buffer stays unchanged while formatting is in flight, formatted text replaces the buffer while preserving cursor and scroll position and writes cleanly with `AgentChangeTracker` suppression; concurrent edits or formatter errors never discard user input.
 
 ---
 
-## 8. Configuration & UX Specification
+## 7. Configuration, Plugins & Themes
 
-### 8.1 Configuration Files
-- **Terminal config**: Inherits `~/.config/ghostty/config` directly via `libghostty` config loading (fonts, colors, keybinds, shell).
-- **Phasm config**: `~/.config/phasm/config.toml` (global defaults & theme sync) + optional per-project `.phasm.toml` at workspace root.
-- **Agent presets (`[[agents]]`)**: Built-in defaults (`Claude Code` -> `claude`, `Codex` -> `codex`, `Antigravity` -> `agy`, `OpenCode` -> `opencode`) can be overridden by name or extended with custom entries via `[[agents]]` tables (`name = "..."`, `command = "..."`).
+Configuration layers merge in ascending precedence:
+1. Built-in defaults (`PhasmConfig.defaultAgents`, 7 built-in theme presets)
+2. Global plugins (`~/.config/phasm/plugins/*/plugin.toml`)
+3. Global config (`~/.config/phasm/config.toml`)
+4. Project plugins (`<workspace>/.phasm/plugins/*/plugin.toml`)
+5. Project config (`<workspace>/.phasm.toml`)
 
-### 8.2 DiffView
-- **Modes**: `Unified` (default) with one-click toggle to `Side-by-Side`.
-- **Hunk Actions**: `Stage Hunk` (`git apply --cached`) and `Revert Hunk` (`git checkout` / reverse patch on worktree).
-- **Navigation**: `F7` (next change/hunk) and `Shift+F7` (previous change/hunk).
+- **Declarative Plugins (`plugin.toml`)**: Zero-runtime manifests (no JS/WASM VM) contributing `[[themes]]`, `[[agents]]` (with `env`, `install_hooks`, `uninstall_hooks`), `[[formatters]]`, and `[[actions]]` scoped to `.editor`, `.fileTree`, or `.global` (executed in background or terminal with `PHASM_FILE`, `PHASM_LINE`, `PHASM_SELECTION`, `PHASM_WORKSPACE`, `PHASM_SOCKET`, `PHASM_PLUGIN_DIR`).
+- **Themes**: `.system`, `.dark`, `.light`, `.ghostty` (parsed from `~/.config/ghostty/config` with symlink-safe theme lookup), 7 built-in presets (`ayu-dark`, `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `solarized-light`), and custom `[[themes]]` applied live across AppKit chrome, `STPluginNeon` syntax, and Ghostty terminals.
+- **Terminal Config**: `~/.config/ghostty/config` is inherited directly by `libghostty` when `.ghostty` theme is active.
 
-### 8.3 Context-Aware IDEA Keybindings
+---
+
+## 8. Keybindings & Entrypoints
+
+Entrypoints:
+- **GUI**: `File -> Open...` (`⌘O`), `+ Add ▾` in sidebar, Recent Projects / saved `PhasmProject`, folder/file Drag & Drop, and macOS document/folder handlers (`Info.plist`).
+- **CLI**: `phasm open <path[:line[:col]]>`, `phasm diff <path>`, `phasm notify`, `phasm event`, `phasm hook <claude|agy|codex>`, `phasm install-hooks <claude|agy|codex> [--uninstall]`.
+
+Key shortcuts (full searchable reference in-app via **Help → Keyboard Shortcuts**):
 
 | Shortcut | Scope | Action |
 | --- | --- | --- |
-| `Cmd+1` | Global | Toggle / focus `Workspace Sidebar` (`Workspaces` / `Files`) |
-| `Cmd+9` | Global | Toggle / focus `Workspace Sidebar` (`GitInfo`) |
-| `Opt+F12` / `Cmd+2` | Global | Toggle / focus `Terminal Works` or open/focus active `Terminal` tab |
-| `Cmd+Shift+F12` | Global | Maximize active `MainTabGroup` / restore unified split layout |
-| `Cmd+Shift+O` | Global | Quick Open file picker (scoped to active `WorkspaceContext`) |
-| `Cmd+Shift+F` | Global | Find in Files (`rg --json` in active `WorkspaceContext`) |
-| `Cmd+E` | Global | Recent & Agent-touched files switcher |
-| `Cmd+K` | Contextual (`firstResponder`) | In Git/Editor: Commit dialog; in Terminal: Clear scrollback |
-| `Cmd+W` | Contextual (`firstResponder`) | Close active tab in focused `MainTabGroup` (or active terminal split leaf) |
-| `Esc`, `Ctrl+*` | Terminal focused | Always passed directly to the PTY (never intercepted by IDE chrome) |
-
-### 8.4 Entrypoint (MVP)
-- **GUI-only for MVP**: `File -> Open...` (`Cmd+O`), `+ Add ▾` in `Workspace Sidebar`, Recent Projects menu, and folder Drag & Drop onto the app window/dock icon.
-- **Post-MVP**: CLI launcher `phasm .` via installed helper binary / URL scheme.
+| `⌘1` / `⌘2` (`⌥F12`) / `⌘9` | Global | Toggle / focus Workspaces, Terminal Works, or Git sidebar |
+| `⌘⇧O` / `⌘E` / `⌘⇧F` | Global | Quick Open / Recent & Agent Files / Find in Files (`rg`) |
+| `⌘⇧P` | Global | Command Palette (plugin actions & live theme switcher) |
+| `⌘J` | Global | Jump to next terminal needing attention |
+| `⌘⇧L` | Editor / Diff | Send selection reference (`@path:Lstart-Lend`) to agent terminal |
+| `⌘\` / `⌘⇧\` / `⌘⇧F12` | Main Area | Split pane right / down / maximize or restore tab group |
+| `⌘/` / `⌥↑` / `⌥↓` / `⌥⇧F` | Editor | Toggle comment / move lines / format document |
+| `F7` / `⇧F7` | Diff | Next / previous hunk |
+| `⌘K` / `⌘W` | Contextual | Commit (Git) or Clear scrollback (Terminal) / Close tab or leaf |
+| `⌘,` | Global (incl. Terminal) | Open Settings |
+| `Esc`, `Ctrl+*` | Terminal focused | Always passed directly to PTY (never intercepted by IDE chrome) |
 
 ---
 
-## 9. Technical Risks & Mitigations
+## 9. Invariants, Technical Risks & Known Backlog
 
-1. **`GHOSTTY_RESOURCES_DIR` discovery**:
-   - `libghostty` requires shell integration scripts and terminfo resources (`GHOSTTY_RESOURCES_DIR`).
-   - *Mitigation*: Bundle resources inside `Phasm.app/Contents/Resources/ghostty` and set/pass `GHOSTTY_RESOURCES_DIR` explicitly before initializing `ghostty_app_t`, with fallback to `/Applications/Ghostty.app/Contents/Resources/ghostty` during local development.
-2. **Synchronous `INITIAL_SIZE` / `CELL_SIZE` on surface creation**:
-   - Creating a Ghostty surface before the `NSView` has non-zero bounds or backing scale factor can produce `0x0` grid geometry or broken PTY `TIOCSWINSZ`.
-   - *Mitigation*: Defer `ghostty_surface_new` until the host `NSView` has valid `bounds.size > 0` and `window?.backingScaleFactor` (or update size synchronously in `viewDidMoveToWindow` / `layout`).
-3. **`ghostty.h` hit-test & text-read C API verification**:
-   - `Cmd+Click` link detection requires mapping mouse coordinates to terminal grid coordinates and reading the logical line text (or wrapped line) from `libghostty`.
-   - *Mitigation*: Audit exact `ghostty.h` surface inspection APIs (`ghostty_surface_mouse_pos`, selection/text read callbacks, OSC 8 action callbacks) when integrating `GhosttyKit.xcframework`.
-   - *Current Tech Debt*: With `Lakr233/libghostty-spm` (`1.6.20260929`), plain-text `Cmd+Click` link extraction uses an unreliable synthetic triple-click workaround because surface text-read APIs are `internal`. Tracked in [TECH_DEBT.md](./TECH_DEBT.md).
-4. **Large file performance (`>1–2 MB`)**:
-   - Running `SwiftTreeSitter` + TextKit 2 styling on multi-megabyte generated/minified files can stall the main thread.
-   - *Mitigation*: Enforce a `1–2 MB` size threshold above which files open in plain-text mode (syntax highlighting and word-wrap disabled) with an explicit banner.
+Key architectural invariants:
+- **Strict target isolation**: `PhasmCore` stays pure Swift/Foundation; all UI work runs on `@MainActor`; `git`, `rg`, formatters, plugin background actions, and file indexing execute off the main actor.
+- **Filesystem & IPC safety**: All workspace file operations enforce symlink-resolved containment inside `rootURL` (`FileTreeOperations`); shell commands/arguments use strict POSIX quoting; `ControlSocketServer` enforces same-UID peers (`getpeereid`), `0o700` directories, and bounded concurrency (`maxConcurrentConnections = 16`).
+- **Large-file responsiveness**: Files exceeding `large_file_threshold_bytes` (default `1 MB`) open in plain-text mode without Tree-sitter highlighting or bracket matching.
+- **Ghostty surface lifecycle**: `GHOSTTY_RESOURCES_DIR` resolves bundled resources (falling back to `/Applications/Ghostty.app/Contents/Resources/ghostty` in dev), and surface creation defers until the host `NSView` has non-zero bounds and scale factor.
 
----
-
-## 10. MVP Milestones
-
-1. **M0 — Offline Skeleton (Current)**:
-   - Architecture spec, SwiftPM package (`PhasmCore`, `PhasmApp`, `PhasmCoreTests`), core value types (`WorkspaceState`, `GitStatusParser`, `TerminalLinkDetector`, `AgentChangeTracker`), and 3-column AppKit shell.
-2. **M1 — `GhosttyKit` Terminal Integration**:
-   - Build `Vendor/GhosttyKit.xcframework` (`zig` + `Xcode.app`), embed Metal `NSView`, wire `~/.config/ghostty/config`, terminal tabs rail, and `TerminalSplitNode` splits.
-3. **M2 — Editor & Tree-Sitter**:
-   - Integrate `STTextView` + `SwiftTreeSitter`, `Project Tree` (`FSEvents`), `Cmd+Shift+O` Quick Open, `Cmd+Shift+F` (`rg --json`), and `>1–2 MB` plain-text fallback.
-4. **M3 — Agent Reactivity & Git Diff**:
-   - Wire `FSEvents` (150ms debounce) -> `AgentChangeTracker` (500ms suppression) -> auto-reload / Reload-Keep banner, `Git` sidebar, `DiffView` (`Unified` / `Side-by-Side`, `Stage Hunk` / `Revert Hunk`, `F7`/`Shift+F7`).
-5. **M4 — Link Navigation & Polish**:
-   - `Cmd+Click` / OSC 8 terminal-to-editor navigation, `Cmd+E` Recent/Agent-touched popup, `~/.config/phasm/config.toml` + `.phasm.toml`, packaging & notarization.
+Tracked technical debt and future direction:
+- **Known tech debt**: God-file decomposition backlog (`AppMain.swift`, `LeftSidebarViewController.swift`, `SettingsWindowController.swift`, `OnboardingWindowController.swift`) and low-severity code review items (`L1–L15`) are tracked in [TECH_DEBT.md](./TECH_DEBT.md).
+- **Roadmap**: Remaining planned milestones (notably **Worktree Orchestrator** `1 Agent = 1 Git Worktree` and expanded Tree-sitter grammar coverage) are tracked in [ROADMAP.md](./ROADMAP.md).
