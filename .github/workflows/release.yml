@@ -48,12 +48,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            "dist/${ARCHIVE}" \
-            "dist/${ARCHIVE}.sha256" \
-            --title "$GITHUB_REF_NAME" \
-            --generate-notes \
-            --notes "### Installation
+          VERSION="${GITHUB_REF_NAME#v}"
+          INSTALL_NOTES="### Installation
           Install via terminal (no Gatekeeper quarantine):
           \`\`\`bash
           curl -fsSL https://yushman.github.io/phasm/install.sh | bash
@@ -63,3 +59,36 @@ jobs:
           \`\`\`bash
           xattr -cr /Applications/Phasm.app
           \`\`\`"
+
+          CHANGELOG_BODY=""
+          if [ -f CHANGELOG.md ]; then
+            CHANGELOG_BODY=$(awk -v ver="$VERSION" '
+              BEGIN { prefix = "## [" ver "]" }
+              in_section && /^## \[/ { exit }
+              in_section { lines[++n] = $0; next }
+              index($0, prefix) == 1 { in_section = 1 }
+              END {
+                start = 1
+                while (start <= n && lines[start] ~ /^[[:space:]]*$/) start++
+                end = n
+                while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
+                for (i = start; i <= end; i++) print lines[i]
+              }
+            ' CHANGELOG.md)
+          fi
+
+          if [ -n "$CHANGELOG_BODY" ]; then
+            printf '%s\n\n%s\n' "$CHANGELOG_BODY" "$INSTALL_NOTES" > dist/release-notes.md
+            gh release create "$GITHUB_REF_NAME" \
+              "dist/${ARCHIVE}" \
+              "dist/${ARCHIVE}.sha256" \
+              --title "$GITHUB_REF_NAME" \
+              --notes-file dist/release-notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              "dist/${ARCHIVE}" \
+              "dist/${ARCHIVE}.sha256" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              --notes "$INSTALL_NOTES"
+          fi

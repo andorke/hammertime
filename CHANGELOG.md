@@ -1,0 +1,96 @@
+# Changelog
+
+All notable changes to Phasm will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+## [0.4.6] - 2026-11-30
+
+### Added
+- Git status highlighting in the file tree.
+- Git amend, force push, and isolated dev mode.
+- `git grep` and pure-Swift search fallbacks when `ripgrep` is not installed.
+- Git console window with error diagnostics.
+- Recent projects menu for opening new windows and an enhanced folder picker.
+- About menu item.
+
+### Fixed
+- Column overflow in the file tree.
+- Preserve agent hooks across app updates.
+
+## [0.4.5] - 2026-11-30
+
+### Changed
+- Updated app icon.
+
+## [0.4.4] - 2026-11-30
+
+### Added
+- Terminal `curl` install script that installs without Gatekeeper quarantine.
+
+### Fixed
+- Avoid retaining window state in detached Quick Open indexing tasks.
+
+## [0.4.3] - 2026-11-30
+
+### Changed
+- Updated app icon.
+
+### Fixed
+- Read terminal viewport directly for `Cmd+Click` file links.
+- Resolved concurrency, security, and UI issues across the app.
+
+## [0.4.2] - 2026-11-29
+
+### Fixed
+- Built release app bundle with `xcodebuild` so bundled resources resolve reliably at runtime.
+
+## [0.4.1] - 2026-11-29
+
+### Added
+- Default file associations tab in Settings.
+
+## [0.4.0] - 2026-11-29
+
+### Added
+- Image preview and binary file fallback in the editor.
+- Native Settings window and multi-window support.
+- Russian README and bilingual GitHub Pages site.
+
+### Changed
+- Replaced the Gemini CLI preset with Antigravity.
+
+## [0.3.1] - 2026-11-29
+
+### Added
+- Onboarding wizard and keymaps reference screen.
+
+### Changed
+- Updated app icon.
+
+## [0.3.0] - 2026-11-29
+
+### Added
+- Editor tab reordering, LRU tab limit, horizontal scrolling, and file send/reveal actions.
+- Git push, pull, fetch, stash, discard, and branch creation actions.
+- Theme presets, Ghostty theme synchronization, and live theme switcher.
+- Lightweight declarative plugin system.
+- CLI formatters, editor gutter git diff indicators, and editor ergonomics improvements.
+- Inline diff review comments and sending editor context to agents.
+- Confirmation dialogs when closing terminals and workspaces.
+- `agy` and `codex` agent hooks.
+- Local control API and enhanced Terminal Works.
+
+### Changed
+- Promoted task actions in Terminal Works and cleaned up the diff context menu.
+- Automatically refresh Git state on `.git` metadata changes.
+
+### Fixed
+- Hover state and file watcher reliability issues.
+
+## [0.2.0] - 2026-11-28
+
+### Added
+- Initial release of Phasm.
