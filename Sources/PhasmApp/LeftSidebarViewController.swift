@@ -36,6 +36,7 @@ final class LeftSidebarViewController: NSViewController {
     var onPopStash: ((String?) -> Void)?
     var onApplyStash: ((String) -> Void)?
     var onDropStash: ((String) -> Void)?
+    var onOpenGitConsole: (() -> Void)?
 
     private let headerBar = PhasmTitlebarDragView()
     private let projectTitleLabel = SidebarHeaderTitleLabel(labelText: "Phasm")
@@ -1172,8 +1173,19 @@ final class LeftSidebarViewController: NSViewController {
         popStashItem.isEnabled = !gitStashes.isEmpty
         menu.addItem(popStashItem)
 
+        menu.addItem(.separator())
+
+        let consoleItem = NSMenuItem(title: "Git Console...", action: #selector(gitConsoleMenuTapped), keyEquivalent: "")
+        consoleItem.target = self
+        consoleItem.isEnabled = true
+        menu.addItem(consoleItem)
+
         let anchor = NSPoint(x: 0, y: gitMoreButton.bounds.height + 4)
         menu.popUp(positioning: nil, at: anchor, in: gitMoreButton)
+    }
+
+    @objc private func gitConsoleMenuTapped() {
+        onOpenGitConsole?()
     }
 
     @objc private func gitFetchMenuTapped() {

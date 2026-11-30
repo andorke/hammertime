@@ -2,18 +2,27 @@ import Darwin
 import Foundation
 
 public enum GitServiceError: Error, LocalizedError, Sendable, Equatable {
-    case commandFailed(arguments: [String], exitCode: Int32, stderr: String)
+    case commandFailed(arguments: [String], exitCode: Int32, stderr: String, stdout: String = "")
     case invalidOutput(String)
     case emptyCommitMessage
 
     public var errorDescription: String? {
         switch self {
-        case .commandFailed(let arguments, let exitCode, let stderr):
-            let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                return "git \(arguments.joined(separator: " ")) failed with exit code \(exitCode)"
+        case .commandFailed(let arguments, let exitCode, let stderr, let stdout):
+            let command = "git \(arguments.joined(separator: " "))"
+            let trimmedStderr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedStdout = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            var parts: [String] = ["\(command) failed (exit \(exitCode))"]
+            if !trimmedStderr.isEmpty {
+                parts.append(trimmedStderr)
             }
-            return trimmed
+            if !trimmedStdout.isEmpty && trimmedStdout != trimmedStderr {
+                parts.append(trimmedStdout)
+            }
+            if let hint = GitErrorDiagnostics.hint(stderr: stderr, stdout: stdout) {
+                parts.append("Hint: \(hint)")
+            }
+            return parts.joined(separator: "\n\n")
         case .invalidOutput(let message):
             return message
         case .emptyCommitMessage:
@@ -24,9 +33,14 @@ public enum GitServiceError: Error, LocalizedError, Sendable, Equatable {
 
 public actor GitService {
     public let gitExecutableURL: URL
+    private let onCommandExecuted: (@Sendable (GitCommandLogEntry) -> Void)?
 
-    public init(gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git")) {
+    public init(
+        gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
+        onCommandExecuted: (@Sendable (GitCommandLogEntry) -> Void)? = nil
+    ) {
         self.gitExecutableURL = gitExecutableURL
+        self.onCommandExecuted = onCommandExecuted
     }
 
     public func status(in repoURL: URL) async throws -> GitRepositoryStatus {
@@ -68,33 +82,33 @@ public actor GitService {
     }
 
     public func stage(in repoURL: URL, path: String) async throws {
-        _ = try await runGit(["add", "--", path], in: repoURL)
+        _ = try await runGit(["add", "--", path], in: repoURL, logOutput: true)
     }
 
     public func stageAll(in repoURL: URL) async throws {
-        _ = try await runGit(["add", "-A"], in: repoURL)
+        _ = try await runGit(["add", "-A"], in: repoURL, logOutput: true)
     }
 
     public func unstage(in repoURL: URL, path: String) async throws {
         let headExists = (try? await runGit(["rev-parse", "--verify", "HEAD"], in: repoURL)) != nil
         if headExists {
-            _ = try await runGit(["restore", "--staged", "--", path], in: repoURL)
+            _ = try await runGit(["restore", "--staged", "--", path], in: repoURL, logOutput: true)
         } else {
-            _ = try await runGit(["rm", "--cached", "-q", "--", path], in: repoURL)
+            _ = try await runGit(["rm", "--cached", "-q", "--", path], in: repoURL, logOutput: true)
         }
     }
 
     public func unstageAll(in repoURL: URL) async throws {
         let headExists = (try? await runGit(["rev-parse", "--verify", "HEAD"], in: repoURL)) != nil
         if headExists {
-            _ = try await runGit(["reset", "-q", "HEAD"], in: repoURL)
+            _ = try await runGit(["reset", "-q", "HEAD"], in: repoURL, logOutput: true)
         } else {
-            _ = try await runGit(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "."], in: repoURL)
+            _ = try await runGit(["rm", "-r", "--cached", "-q", "--ignore-unmatch", "."], in: repoURL, logOutput: true)
         }
     }
 
     public func restore(in repoURL: URL, path: String) async throws {
-        _ = try await runGit(["restore", "--worktree", "--", path], in: repoURL)
+        _ = try await runGit(["restore", "--worktree", "--", path], in: repoURL, logOutput: true)
     }
 
     public func discard(in repoURL: URL, path: String, isUntracked: Bool) async throws {
@@ -124,22 +138,22 @@ public actor GitService {
                 try fm.removeItem(at: candidateURL)
             }
         } else {
-            _ = try await runGit(["restore", "--worktree", "--", path], in: repoURL)
+            _ = try await runGit(["restore", "--worktree", "--", path], in: repoURL, logOutput: true)
         }
     }
 
     public func fetch(in repoURL: URL) async throws {
-        _ = try await runGit(["fetch", "--prune"], in: repoURL)
+        _ = try await runGit(["fetch", "--prune"], in: repoURL, logOutput: true)
     }
 
     public func pull(in repoURL: URL) async throws {
-        _ = try await runGit(["pull"], in: repoURL)
+        _ = try await runGit(["pull"], in: repoURL, logOutput: true)
     }
 
     public func push(in repoURL: URL) async throws {
         let hasUpstream = (try? await runGit(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], in: repoURL)) != nil
         if hasUpstream {
-            _ = try await runGit(["push"], in: repoURL)
+            _ = try await runGit(["push"], in: repoURL, logOutput: true)
             return
         }
 
@@ -158,7 +172,7 @@ public actor GitService {
             throw GitServiceError.invalidOutput("No Git remote is configured for this repository.")
         }
 
-        _ = try await runGit(["push", "-u", remote, branch], in: repoURL)
+        _ = try await runGit(["push", "-u", remote, branch], in: repoURL, logOutput: true)
     }
 
     public func applyPatch(
@@ -175,7 +189,7 @@ public actor GitService {
             args.append("--reverse")
         }
         args.append("-")
-        _ = try await runGit(args, in: repoURL, stdinData: Data(patch.utf8))
+        _ = try await runGit(args, in: repoURL, stdinData: Data(patch.utf8), logOutput: true)
     }
 
     public func commit(in repoURL: URL, message: String) async throws {
@@ -183,7 +197,7 @@ public actor GitService {
         guard !trimmed.isEmpty else {
             throw GitServiceError.emptyCommitMessage
         }
-        _ = try await runGit(["commit", "-m", trimmed], in: repoURL)
+        _ = try await runGit(["commit", "-m", trimmed], in: repoURL, logOutput: true)
     }
 
     public func branches(in repoURL: URL) async throws -> [String] {
@@ -196,12 +210,12 @@ public actor GitService {
 
     public func switchBranch(in repoURL: URL, name: String) async throws {
         let validated = try validateBranchName(name)
-        _ = try await runGit(["switch", validated], in: repoURL)
+        _ = try await runGit(["switch", validated], in: repoURL, logOutput: true)
     }
 
     public func createBranch(in repoURL: URL, name: String) async throws {
         let validated = try validateBranchName(name)
-        _ = try await runGit(["switch", "-c", validated], in: repoURL)
+        _ = try await runGit(["switch", "-c", validated], in: repoURL, logOutput: true)
     }
 
     public func stashList(in repoURL: URL) async throws -> [GitStashEntry] {
@@ -225,7 +239,7 @@ public actor GitService {
                 args.append(trimmed)
             }
         }
-        _ = try await runGit(args, in: repoURL)
+        _ = try await runGit(args, in: repoURL, logOutput: true)
     }
 
     public func stashPop(in repoURL: URL, reference: String? = nil) async throws {
@@ -236,17 +250,17 @@ public actor GitService {
                 args.append(try validateStashReference(trimmed))
             }
         }
-        _ = try await runGit(args, in: repoURL)
+        _ = try await runGit(args, in: repoURL, logOutput: true)
     }
 
     public func stashApply(in repoURL: URL, reference: String) async throws {
         let validated = try validateStashReference(reference)
-        _ = try await runGit(["stash", "apply", validated], in: repoURL)
+        _ = try await runGit(["stash", "apply", validated], in: repoURL, logOutput: true)
     }
 
     public func stashDrop(in repoURL: URL, reference: String) async throws {
         let validated = try validateStashReference(reference)
-        _ = try await runGit(["stash", "drop", validated], in: repoURL)
+        _ = try await runGit(["stash", "drop", validated], in: repoURL, logOutput: true)
     }
 
     private func validateBranchName(_ name: String) throws -> String {
@@ -281,7 +295,8 @@ public actor GitService {
         _ arguments: [String],
         in repoURL: URL,
         stdinData: Data? = nil,
-        acceptedExitCodes: Set<Int32> = [0]
+        acceptedExitCodes: Set<Int32> = [0],
+        logOutput: Bool = false
     ) async throws -> CommandOutput {
         let executableURL = gitExecutableURL
         let workingDir = repoURL.standardizedFileURL
@@ -371,11 +386,26 @@ public actor GitService {
             }
         }
 
-        guard acceptedExitCodes.contains(output.exitCode) else {
+        let succeeded = acceptedExitCodes.contains(output.exitCode)
+        if logOutput, let onCommandExecuted {
+            let hint = succeeded ? nil : GitErrorDiagnostics.hint(stderr: output.stderr, stdout: output.stdout)
+            let entry = GitCommandLogEntry(
+                workingDirectory: workingDir,
+                arguments: arguments,
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exitCode: output.exitCode,
+                hint: hint
+            )
+            onCommandExecuted(entry)
+        }
+
+        guard succeeded else {
             throw GitServiceError.commandFailed(
                 arguments: arguments,
                 exitCode: output.exitCode,
-                stderr: output.stderr
+                stderr: output.stderr,
+                stdout: output.stdout
             )
         }
         return output

@@ -390,11 +390,117 @@ struct GitOperationsTests {
             try await service.applyPatch(in: nonGitDir, patch: largePatch, cached: true)
             Issue.record("Expected GitServiceError.commandFailed when running git apply --cached in a non-git directory")
         } catch let error as GitServiceError {
-            guard case .commandFailed(_, let exitCode, _) = error else {
+            guard case .commandFailed(_, let exitCode, _, _) = error else {
                 Issue.record("Expected GitServiceError.commandFailed, got \(error)")
                 return
             }
             #expect(exitCode != 0)
         }
+    }
+
+    @Test("GitErrorDiagnostics detects SSH auth, host key, HTTPS prompt errors, and returns nil for normal errors")
+    func errorDiagnosticsHints() {
+        let sshExpected = "SSH authentication failed (your key may require a passphrase or isn't loaded in ssh-agent). Run `ssh-add --apple-use-keychain` in Terminal and retry."
+        let hostKeyExpected = "SSH host key is not trusted yet. Connect once via SSH in Terminal to verify and add the host key."
+        let httpsExpected = "Git credentials could not be prompted in non-interactive mode. Configure a credential helper (e.g. osxkeychain) or run the command in Terminal."
+
+        #expect(GitErrorDiagnostics.hint(stderr: "git@github.com: Permission denied (publickey).") == sshExpected)
+        #expect(GitErrorDiagnostics.hint(stderr: "ssh_askpass: exec(/usr/X11R6/bin/ssh-askpass): No such file") == sshExpected)
+        #expect(GitErrorDiagnostics.hint(stderr: "Enter passphrase for key '/Users/me/.ssh/id_ed25519':") == sshExpected)
+        #expect(GitErrorDiagnostics.hint(stderr: "sign_and_send_pubkey: signing failed for ED25519") == sshExpected)
+        #expect(GitErrorDiagnostics.hint(stderr: "Load key \"/Users/me/.ssh/id_rsa\": invalid format") == sshExpected)
+        #expect(GitErrorDiagnostics.hint(stderr: "fatal: Could not read from remote repository.\nSSH authentication failed.") == sshExpected)
+
+        #expect(GitErrorDiagnostics.hint(stderr: "Host key verification failed.\nfatal: Could not read from remote repository.") == hostKeyExpected)
+
+        #expect(GitErrorDiagnostics.hint(stderr: "fatal: could not read Username for 'https://github.com': terminal prompts disabled") == httpsExpected)
+        #expect(GitErrorDiagnostics.hint(stderr: "fatal: could not read Username for 'https://example.com': Device not configured") == httpsExpected)
+
+        #expect(GitErrorDiagnostics.hint(stderr: "error: pathspec 'missing.txt' did not match any file(s) known to git") == nil)
+        #expect(GitErrorDiagnostics.hint(stderr: "fatal: Could not read from remote repository.") == nil)
+    }
+
+    @Test("GitServiceError.commandFailed formats command, exit code, stderr, stdout, and diagnostic hint")
+    func commandFailedErrorDescriptionFormatting() {
+        let errWithHint = GitServiceError.commandFailed(
+            arguments: ["push", "origin", "main"],
+            exitCode: 128,
+            stderr: "git@github.com: Permission denied (publickey).\n",
+            stdout: "Everything up-to-date\n"
+        )
+        let desc = errWithHint.errorDescription ?? ""
+        #expect(desc.contains("git push origin main failed (exit 128)"))
+        #expect(desc.contains("Permission denied (publickey)."))
+        #expect(desc.contains("Everything up-to-date"))
+        #expect(desc.contains("Hint: SSH authentication failed"))
+
+        let errDuplicateOutput = GitServiceError.commandFailed(
+            arguments: ["commit", "-m", "test"],
+            exitCode: 1,
+            stderr: "nothing to commit",
+            stdout: "nothing to commit"
+        )
+        let dupDesc = errDuplicateOutput.errorDescription ?? ""
+        #expect(dupDesc.contains("git commit -m test failed (exit 1)"))
+        #expect(dupDesc.components(separatedBy: "nothing to commit").count == 2)
+        #expect(!dupDesc.contains("Hint:"))
+    }
+
+    @Test("GitService onCommandExecuted logs user mutations on success and failure, and skips background queries")
+    func commandLoggingHook() async throws {
+        let repo = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: repo) }
+        try initRepo(at: repo, withInitialCommit: true)
+
+        final class LogBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [GitCommandLogEntry] = []
+
+            func append(_ entry: GitCommandLogEntry) {
+                lock.lock()
+                entries.append(entry)
+                lock.unlock()
+            }
+
+            func snapshot() -> [GitCommandLogEntry] {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries
+            }
+        }
+
+        let logBox = LogBox()
+        let loggedService = GitService { entry in
+            logBox.append(entry)
+        }
+
+        // Background queries should not emit log entries
+        _ = try await loggedService.status(in: repo)
+        _ = try await loggedService.branches(in: repo)
+        _ = try await loggedService.stashList(in: repo)
+        #expect(logBox.snapshot().isEmpty)
+
+        // Successful mutation should emit log entry with exitCode 0
+        try "updated\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try await loggedService.stageAll(in: repo)
+        try await loggedService.commit(in: repo, message: "log test")
+
+        var entries = logBox.snapshot()
+        #expect(entries.count == 2)
+        #expect(entries[0].commandLine == "git add -A")
+        #expect(entries[0].exitCode == 0)
+        #expect(entries[1].commandLine == "git commit -m log test")
+        #expect(entries[1].exitCode == 0)
+
+        // Failed mutation should also emit log entry with non-zero exitCode
+        await #expect(throws: GitServiceError.self) {
+            try await loggedService.switchBranch(in: repo, name: "nonexistent-branch-xyz")
+        }
+
+        entries = logBox.snapshot()
+        #expect(entries.count == 3)
+        #expect(entries[2].commandLine == "git switch nonexistent-branch-xyz")
+        #expect(entries[2].exitCode != 0)
+        #expect(!entries[2].stderr.isEmpty)
     }
 }

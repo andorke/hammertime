@@ -21,6 +21,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private var onboardingController: OnboardingSheetController?
     private var keymapsController: KeymapsWindowController?
     private var settingsController: SettingsWindowController?
+    private var gitConsoleEntries: [GitCommandLogEntry] = []
+    private var gitConsoleController: GitConsoleWindowController?
 
     private var activeWindowController: MainWindowController? {
         if let key = NSApp.keyWindow?.windowController as? MainWindowController,
@@ -317,6 +319,11 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             controlSocketPathProvider: { [weak self] in
                 self?.startAgentControlServerIfNeeded()
                 return self?.controlServer?.socketURL.path
+            },
+            onGitCommandExecuted: { [weak self] entry in
+                Task { @MainActor [weak self] in
+                    self?.recordGitCommandLog(entry)
+                }
             }
         )
         controller.onDidBecomeKey = { [weak self] win in
@@ -344,6 +351,9 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         }
         controller.onRequestShowSettings = { [weak self] in
             self?.showSettings(nil)
+        }
+        controller.onOpenGitConsole = { [weak self] in
+            self?.showGitConsole(nil)
         }
         controller.onRequestSelectTheme = { [weak self] theme in
             self?.selectTheme(theme)
@@ -648,6 +658,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         onboardingController?.updateSelectedTheme(theme)
         keymapsController?.refreshTheme()
         settingsController?.refreshTheme()
+        gitConsoleController?.refreshTheme()
     }
 
     private func openGlobalConfigFile() {
@@ -1141,6 +1152,36 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         controller.present(relativeTo: activeWindowController?.window)
     }
 
+    @objc private func showGitConsole(_ sender: Any?) {
+        if let existing = gitConsoleController {
+            existing.update(entries: gitConsoleEntries)
+            existing.present(relativeTo: activeWindowController?.window)
+            return
+        }
+        let controller = GitConsoleWindowController(entries: gitConsoleEntries)
+        controller.onClear = { [weak self] in
+            self?.clearGitCommandLog()
+        }
+        controller.onDismiss = { [weak self] in
+            self?.gitConsoleController = nil
+        }
+        gitConsoleController = controller
+        controller.present(relativeTo: activeWindowController?.window)
+    }
+
+    private func recordGitCommandLog(_ entry: GitCommandLogEntry) {
+        gitConsoleEntries.append(entry)
+        if gitConsoleEntries.count > 200 {
+            gitConsoleEntries.removeFirst(gitConsoleEntries.count - 200)
+        }
+        gitConsoleController?.update(entries: gitConsoleEntries)
+    }
+
+    private func clearGitCommandLog() {
+        gitConsoleEntries.removeAll()
+        gitConsoleController?.update(entries: gitConsoleEntries)
+    }
+
     @objc private func showAbout(_ sender: Any?) {
         let info = Bundle.main.infoDictionary
         let shortVersion = (info?["CFBundleShortVersionString"] as? String)
@@ -1348,6 +1389,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             keyEquivalent: f7Key
         )
         prevChangeItem.keyEquivalentModifierMask = [.shift]
+        gitMenu.addItem(.separator())
+        gitMenu.addItem(withTitle: "Git Console...", action: #selector(showGitConsole(_:)), keyEquivalent: "")
         gitMenuItem.submenu = gitMenu
         mainMenu.addItem(gitMenuItem)
 
@@ -1526,6 +1569,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     var onAgentControlConfigChanged: (() -> Void)?
     var onRequestNewWindow: (() -> Void)?
     var onRequestShowSettings: (() -> Void)?
+    var onOpenGitConsole: (() -> Void)?
     var onRequestSelectTheme: ((PhasmTheme) -> Void)?
     var onRequestApplyTheme: ((PhasmTheme) -> Void)?
     var onPostNotification: ((String, String?, UUID?, UUID?) -> Void)?
@@ -1536,7 +1580,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var appState: AppWorkspaceState
     private var sectionHeightRatios: [SidebarSection: Double]
     private var globalConfig: PhasmConfig
-    private let gitService = GitService()
+    private let gitService: GitService
     private var pendingSaveWorkItem: DispatchWorkItem?
     private var cachedProjects: [PhasmProject]?
     private var quickOpenIndexTask: Task<Void, Never>?
@@ -1612,12 +1656,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         initialFrame: WindowFrame? = nil,
         cascadeFrom: NSWindow? = nil,
         globalConfig: PhasmConfig = PhasmConfigLoader.load(),
-        controlSocketPathProvider: (() -> String?)? = nil
+        controlSocketPathProvider: (() -> String?)? = nil,
+        onGitCommandExecuted: (@Sendable (GitCommandLogEntry) -> Void)? = nil
     ) {
         self.windowID = windowID
         self.projectStore = projectStore
         self.globalConfig = globalConfig
         self.controlSocketPathProvider = controlSocketPathProvider
+        self.gitService = GitService(onCommandExecuted: onGitCommandExecuted)
 
         let restored = initialProject.restoreAppState()
         self.currentProject = initialProject
@@ -3263,6 +3309,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         leftController.onDropStash = { [weak self] reference in
             self?.gitDropStash(reference: reference)
         }
+        leftController.onOpenGitConsole = { [weak self] in
+            self?.onOpenGitConsole?()
+        }
 
         mainAreaController.onActivateGroup = { [weak self] groupID in
             guard let self else { return }
@@ -3507,6 +3556,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         commandPaletteController.onNewWindow = { [weak self] in
             self?.onRequestNewWindow?()
+        }
+        commandPaletteController.onOpenGitConsole = { [weak self] in
+            self?.onOpenGitConsole?()
         }
     }
 
@@ -3887,10 +3939,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                         self.busyGitRemoteWorkspaces.remove(wsID)
                         self.syncUI()
                     }
-                    self.showAlert(
+                    self.showGitErrorAlert(
                         title: failureTitle,
-                        message: error.localizedDescription,
-                        style: .warning
+                        message: error.localizedDescription
                     )
                 }
             }
@@ -4466,6 +4517,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         )
 
         scheduleProjectSave()
+    }
+
+    private func showGitErrorAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Open Git Console")
+        alert.hideAppIcon()
+        if let window {
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertSecondButtonReturn {
+                    self?.onOpenGitConsole?()
+                }
+            }
+        } else {
+            let response = alert.runModal()
+            if response == .alertSecondButtonReturn {
+                onOpenGitConsole?()
+            }
+        }
     }
 
     private func showAlert(

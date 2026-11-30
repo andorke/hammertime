@@ -7,10 +7,12 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
     var onSelectTheme: ((PhasmTheme) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onNewWindow: (() -> Void)?
+    var onOpenGitConsole: (() -> Void)?
 
     private enum PaletteItem {
         case openSettings
         case newWindow
+        case gitConsole
         case action(PluginAction)
         case theme(title: String, subtitle: String, theme: PhasmTheme, isActive: Bool)
 
@@ -18,6 +20,7 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
             switch self {
             case .openSettings: return "Open Settings"
             case .newWindow: return "New Window"
+            case .gitConsole: return "Git Console"
             case .action(let action): return action.name
             case .theme(let title, _, _, _): return title
             }
@@ -29,6 +32,8 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
                 return "Configure theme, editor, hooks, and CLI agents"
             case .newWindow:
                 return "Open a new independent Phasm window"
+            case .gitConsole:
+                return "Inspect recent Git command output and errors"
             case .action(let action):
                 return ([action.command] + action.args).joined(separator: " ")
             case .theme(_, let subtitle, _, _):
@@ -42,6 +47,8 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
                 return "⌘,"
             case .newWindow:
                 return "⇧⌘N"
+            case .gitConsole:
+                return nil
             case .action(let action):
                 return action.inTerminal ? "Terminal" : nil
             case .theme(_, _, _, let isActive):
@@ -55,6 +62,8 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
                 return "open settings preferences config theme editor font hooks agents".contains(query)
             case .newWindow:
                 return "new window open independent".contains(query)
+            case .gitConsole:
+                return "git console log output errors diagnostics".contains(query)
             case .action(let action):
                 return action.name.lowercased().contains(query)
                     || action.id.lowercased().contains(query)
@@ -112,7 +121,7 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         themes: [PhasmColorPalette] = PhasmThemePresets.all,
         activeTheme: PhasmTheme = .system
     ) {
-        var items: [PaletteItem] = [.openSettings, .newWindow]
+        var items: [PaletteItem] = [.openSettings, .newWindow, .gitConsole]
         items.append(contentsOf: actions.map { .action($0) })
 
         let builtInModes: [(title: String, subtitle: String, theme: PhasmTheme)] = [
@@ -352,6 +361,8 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
             onOpenSettings?()
         case .newWindow:
             onNewWindow?()
+        case .gitConsole:
+            onOpenGitConsole?()
         case .action(let action):
             onSelectAction?(action)
         case .theme(_, _, let theme, _):
