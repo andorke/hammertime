@@ -116,4 +116,132 @@ struct SearchAndFormatterTests {
         }
         #expect(threw)
     }
+
+    private func runGit(_ arguments: [String], in directory: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    @Test("RipgrepSearchService falls back to git grep when rg is unavailable")
+    func gitGrepFallbackWhenRipgrepUnavailable() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try runGit(["init"], in: root)
+        try runGit(["config", "user.name", "Test User"], in: root)
+        try runGit(["config", "user.email", "test@example.com"], in: root)
+
+        try "ignored.txt\n".write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "Needle in ignored file\n".write(to: root.appendingPathComponent("ignored.txt"), atomically: true, encoding: .utf8)
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try "first line\nпривет Needle\n🚀 foo [unclosed\n".write(
+            to: srcDir.appendingPathComponent("tracked.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let ignoredDir = root.appendingPathComponent("node_modules", isDirectory: true)
+        try FileManager.default.createDirectory(at: ignoredDir, withIntermediateDirectories: true)
+        try "Needle in node_modules\n".write(
+            to: ignoredDir.appendingPathComponent("dep.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        try runGit(["add", ".gitignore", "src/tracked.txt"], in: root)
+        try runGit(["commit", "-m", "initial"], in: root)
+
+        try "untracked needle here\n".write(
+            to: srcDir.appendingPathComponent("untracked.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let service = RipgrepSearchService(ripgrepExecutableProvider: { nil })
+
+        let smartCaseLower = try await service.search(query: "needle", in: root)
+        let lowerPaths = Set(smartCaseLower.map(\.relativePath))
+        #expect(lowerPaths == Set(["src/tracked.txt", "src/untracked.txt"]))
+        let trackedMatch = try #require(smartCaseLower.first { $0.relativePath == "src/tracked.txt" })
+        #expect(trackedMatch.line == 2)
+        #expect(trackedMatch.column == 8)
+
+        let smartCaseUpper = try await service.search(query: "Needle", in: root)
+        #expect(smartCaseUpper.count == 1)
+        #expect(smartCaseUpper[0].relativePath == "src/tracked.txt")
+
+        let emojiMatches = try await service.search(query: "foo", in: root)
+        #expect(emojiMatches.count == 1)
+        #expect(emojiMatches[0].line == 3)
+        #expect(emojiMatches[0].column == 4)
+
+        let literalFallback = try await service.search(query: "[unclosed", in: root)
+        #expect(literalFallback.count == 1)
+        #expect(literalFallback[0].relativePath == "src/tracked.txt")
+        #expect(literalFallback[0].line == 3)
+
+        let noMatches = try await service.search(query: "does_not_exist_anywhere", in: root)
+        #expect(noMatches.isEmpty)
+    }
+
+    @Test("RipgrepSearchService falls back to native Swift search when neither rg nor git grep is available")
+    func nativeSwiftFallbackInNonGitDirectory() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try "alpha\nпривет Needle\n🚀 needle [broken\nneedle three\n".write(
+            to: srcDir.appendingPathComponent("notes.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let buildDir = root.appendingPathComponent(".build", isDirectory: true)
+        try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        try "needle inside build\n".write(
+            to: buildDir.appendingPathComponent("artifact.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let binaryData = Data([0x6E, 0x65, 0x65, 0x64, 0x6C, 0x65, 0x00, 0xFF])
+        try binaryData.write(to: srcDir.appendingPathComponent("blob.bin"))
+
+        let largeData = Data(repeating: 0x61, count: 1_100_000) + Data("needle".utf8)
+        try largeData.write(to: srcDir.appendingPathComponent("large.txt"))
+
+        let service = RipgrepSearchService(ripgrepExecutableProvider: { nil })
+
+        let allLower = try await service.search(query: "needle", in: root)
+        #expect(allLower.count == 3)
+        #expect(allLower.allSatisfy { $0.relativePath == "src/notes.txt" })
+        #expect(allLower[0].line == 2)
+        #expect(allLower[0].column == 8)
+        #expect(allLower[1].line == 3)
+        #expect(allLower[1].column == 4)
+        #expect(allLower[2].line == 4)
+        #expect(allLower[2].column == 1)
+
+        let upperOnly = try await service.search(query: "Needle", in: root)
+        #expect(upperOnly.count == 1)
+        #expect(upperOnly[0].line == 2)
+        #expect(upperOnly[0].column == 8)
+
+        let capped = try await service.search(query: "needle", in: root, maxResults: 2)
+        #expect(capped.count == 2)
+
+        let invalidRegex = try await service.search(query: "[broken", in: root)
+        #expect(invalidRegex.count == 1)
+        #expect(invalidRegex[0].line == 3)
+    }
 }
