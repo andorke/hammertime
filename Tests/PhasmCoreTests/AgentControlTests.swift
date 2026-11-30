@@ -1189,6 +1189,199 @@ struct AgentControlTests {
             defaultSymlinkURL: fallbackURL
         ) == fallbackURL.path)
     }
+
+    @Test("HookCommandParser extracts unquoted and POSIX-quoted executable paths")
+    func hookCommandParserExecutablePaths() {
+        #expect(
+            HookCommandParser.executablePath(from: "/Applications/Phasm.app/Contents/MacOS/phasm hook claude")
+                == "/Applications/Phasm.app/Contents/MacOS/phasm"
+        )
+        #expect(
+            HookCommandParser.executablePath(from: "  '/Applications/Phasm Beta.app/Contents/MacOS/phasm' hook agy")
+                == "/Applications/Phasm Beta.app/Contents/MacOS/phasm"
+        )
+        let singleQuotedPath = "/Users/o'brien/My Apps/Phasm.app/Contents/MacOS/phasm"
+        let cmd = CodexHooksConfig.hookCommand(phasmExecutablePath: singleQuotedPath)
+        #expect(HookCommandParser.executablePath(from: cmd) == singleQuotedPath)
+        #expect(
+            HookCommandParser.executablePath(from: "/tmp/with\\ space/phasm hook claude")
+                == "/tmp/with space/phasm"
+        )
+        #expect(HookCommandParser.executablePath(from: "   ") == nil)
+        #expect(HookCommandParser.executablePath(from: "'/unterminated/phasm hook claude") == nil)
+    }
+
+    @Test("Hook installers validate expected executable path and executability")
+    func hookInstallersExecutableValidation() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-hook-exec-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let installedPath = "/Users/o'brien/My Apps/Phasm.app/Contents/MacOS/phasm"
+        let movedPath = "/Applications/Phasm.app/Contents/MacOS/phasm"
+        let nonStandardPath = "/Users/o'brien/My Apps/./Phasm.app/Contents/MacOS/phasm"
+
+        let claudeURL = dir.appendingPathComponent("claude-settings.json")
+        try ClaudeHooksInstaller.install(settingsURL: claudeURL, phasmExecutablePath: installedPath)
+        #expect(ClaudeHooksInstaller.isInstalled(
+            settingsURL: claudeURL,
+            expectedExecutablePath: nonStandardPath,
+            isExecutable: { $0 == installedPath }
+        ))
+        #expect(!ClaudeHooksInstaller.isInstalled(
+            settingsURL: claudeURL,
+            expectedExecutablePath: movedPath,
+            isExecutable: { _ in true }
+        ))
+        #expect(!ClaudeHooksInstaller.isInstalled(
+            settingsURL: claudeURL,
+            expectedExecutablePath: installedPath,
+            isExecutable: { _ in false }
+        ))
+
+        let agyURL = dir.appendingPathComponent("agy-hooks.json")
+        try AgyHooksInstaller.install(hooksURL: agyURL, phasmExecutablePath: installedPath)
+        #expect(AgyHooksInstaller.isInstalled(
+            hooksURL: agyURL,
+            expectedExecutablePath: nonStandardPath,
+            isExecutable: { $0 == installedPath }
+        ))
+        #expect(!AgyHooksInstaller.isInstalled(
+            hooksURL: agyURL,
+            expectedExecutablePath: movedPath,
+            isExecutable: { _ in true }
+        ))
+        #expect(!AgyHooksInstaller.isInstalled(
+            hooksURL: agyURL,
+            expectedExecutablePath: installedPath,
+            isExecutable: { _ in false }
+        ))
+
+        let codexURL = dir.appendingPathComponent("codex-hooks.json")
+        try CodexHooksInstaller.install(hooksURL: codexURL, phasmExecutablePath: installedPath)
+        #expect(CodexHooksInstaller.isInstalled(
+            hooksURL: codexURL,
+            expectedExecutablePath: nonStandardPath,
+            isExecutable: { $0 == installedPath }
+        ))
+        #expect(!CodexHooksInstaller.isInstalled(
+            hooksURL: codexURL,
+            expectedExecutablePath: movedPath,
+            isExecutable: { _ in true }
+        ))
+        #expect(!CodexHooksInstaller.isInstalled(
+            hooksURL: codexURL,
+            expectedExecutablePath: installedPath,
+            isExecutable: { _ in false }
+        ))
+    }
+
+    @Test("Hook installers detect existing Phasm hooks and refresh only when needed")
+    func hookInstallersHasPhasmHooksAndRefresh() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phasm-hook-refresh-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldPath = "/Volumes/Phasm/Phasm.app/Contents/MacOS/phasm"
+        let newPath = "/Applications/Phasm.app/Contents/MacOS/phasm"
+
+        // Missing files: no-op and never creates files
+        let missingClaude = dir.appendingPathComponent("missing-claude.json")
+        let missingAgy = dir.appendingPathComponent("missing-agy.json")
+        let missingCodex = dir.appendingPathComponent("missing-codex.json")
+        #expect(!ClaudeHooksInstaller.hasPhasmHooks(settingsURL: missingClaude))
+        #expect(!AgyHooksInstaller.hasPhasmHooks(hooksURL: missingAgy))
+        #expect(!CodexHooksInstaller.hasPhasmHooks(hooksURL: missingCodex))
+        #expect(try !ClaudeHooksInstaller.refreshIfInstalled(settingsURL: missingClaude, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try !AgyHooksInstaller.refreshIfInstalled(hooksURL: missingAgy, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try !CodexHooksInstaller.refreshIfInstalled(hooksURL: missingCodex, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(!FileManager.default.fileExists(atPath: missingClaude.path))
+        #expect(!FileManager.default.fileExists(atPath: missingAgy.path))
+        #expect(!FileManager.default.fileExists(atPath: missingCodex.path))
+
+        // Claude: path change + incomplete events refresh, then no-op when up to date
+        let claudeURL = dir.appendingPathComponent("claude.json")
+        let outdatedClaudeJSON = """
+        {
+          "theme": "dark",
+          "hooks": {
+            "Stop": [
+              {
+                "matcher": "",
+                "hooks": [
+                  { "type": "command", "command": "\(oldPath) hook claude" }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try Data(outdatedClaudeJSON.utf8).write(to: claudeURL)
+        #expect(ClaudeHooksInstaller.hasPhasmHooks(settingsURL: claudeURL))
+        #expect(!ClaudeHooksInstaller.isInstalled(settingsURL: claudeURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try ClaudeHooksInstaller.refreshIfInstalled(settingsURL: claudeURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(ClaudeHooksInstaller.isInstalled(settingsURL: claudeURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try !ClaudeHooksInstaller.refreshIfInstalled(settingsURL: claudeURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+
+        // Agy: outdated wrapped schema & matcher refresh, then no-op when up to date
+        let agyURL = dir.appendingPathComponent("agy.json")
+        let outdatedAgyJSON = """
+        {
+          "other-tool": { "Stop": [] },
+          "phasm": {
+            "PreInvocation": [
+              {
+                "hooks": [
+                  { "type": "command", "command": "\(oldPath) hook agy", "timeout": 5 }
+                ]
+              }
+            ],
+            "PreToolUse": [
+              {
+                "matcher": "ask_question",
+                "hooks": [
+                  { "type": "command", "command": "\(oldPath) hook agy", "timeout": 5 }
+                ]
+              }
+            ]
+          }
+        }
+        """
+        try Data(outdatedAgyJSON.utf8).write(to: agyURL)
+        #expect(AgyHooksInstaller.hasPhasmHooks(hooksURL: agyURL))
+        #expect(!AgyHooksInstaller.isInstalled(hooksURL: agyURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try AgyHooksInstaller.refreshIfInstalled(hooksURL: agyURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(AgyHooksInstaller.isInstalled(hooksURL: agyURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try !AgyHooksInstaller.refreshIfInstalled(hooksURL: agyURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+
+        // Codex: outdated matcher & old path refresh, then no-op when up to date
+        let codexURL = dir.appendingPathComponent("codex.json")
+        try CodexHooksInstaller.install(hooksURL: codexURL, phasmExecutablePath: oldPath)
+        #expect(CodexHooksInstaller.hasPhasmHooks(hooksURL: codexURL))
+        #expect(!CodexHooksInstaller.isInstalled(hooksURL: codexURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try CodexHooksInstaller.refreshIfInstalled(hooksURL: codexURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(CodexHooksInstaller.isInstalled(hooksURL: codexURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try !CodexHooksInstaller.refreshIfInstalled(hooksURL: codexURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+
+        // Codex: outdated matcher on PreToolUse also triggers refresh
+        var codexRoot = try JSONSerialization.jsonObject(with: Data(contentsOf: codexURL)) as? [String: Any] ?? [:]
+        var codexHooks = codexRoot["hooks"] as? [String: Any] ?? [:]
+        codexHooks["PreToolUse"] = [
+            [
+                "matcher": "old_matcher",
+                "hooks": [
+                    ["type": "command", "command": "\(newPath) hook codex", "timeout": 5]
+                ],
+            ]
+        ]
+        codexRoot["hooks"] = codexHooks
+        try JSONSerialization.data(withJSONObject: codexRoot, options: [.prettyPrinted, .sortedKeys]).write(to: codexURL)
+        #expect(CodexHooksInstaller.hasPhasmHooks(hooksURL: codexURL))
+        #expect(!CodexHooksInstaller.isInstalled(hooksURL: codexURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(try CodexHooksInstaller.refreshIfInstalled(hooksURL: codexURL, phasmExecutablePath: newPath, isExecutable: { _ in true }))
+        #expect(CodexHooksInstaller.isInstalled(hooksURL: codexURL, expectedExecutablePath: newPath, isExecutable: { _ in true }))
+    }
 }
 
 private final class LockedBox<T>: @unchecked Sendable {

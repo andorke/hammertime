@@ -17,14 +17,15 @@ enum OnboardingAgentHookProvider: CaseIterable {
         }
     }
 
+    @MainActor
     var isInstalled: Bool {
         switch self {
         case .claudeCode:
-            return ClaudeHooksInstaller.isInstalled()
+            return PhasmAppDelegate.areClaudeHooksInstalled()
         case .codex:
-            return CodexHooksInstaller.isInstalled()
+            return PhasmAppDelegate.areCodexHooksInstalled()
         case .antigravity:
-            return AgyHooksInstaller.isInstalled()
+            return PhasmAppDelegate.areAntigravityHooksInstalled()
         }
     }
 }

@@ -796,7 +796,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             BuiltInHookSpec(
                 name: "Claude Code",
                 path: Self.abbreviateHomePath(ClaudeHooksInstaller.defaultSettingsURL.path),
-                isInstalled: ClaudeHooksInstaller.isInstalled(),
+                isInstalled: PhasmAppDelegate.areClaudeHooksInstalled(),
                 action: { [weak self] in
                     self?.onToggleClaudeHooks?()
                     self?.rebuildHooksList()
@@ -805,7 +805,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             BuiltInHookSpec(
                 name: "Antigravity",
                 path: Self.abbreviateHomePath(AgyHooksInstaller.defaultHooksURL.path),
-                isInstalled: AgyHooksInstaller.isInstalled(),
+                isInstalled: PhasmAppDelegate.areAntigravityHooksInstalled(),
                 action: { [weak self] in
                     self?.onToggleAntigravityHooks?()
                     self?.rebuildHooksList()
@@ -814,7 +814,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             BuiltInHookSpec(
                 name: "Codex",
                 path: Self.abbreviateHomePath(codexURL.path),
-                isInstalled: CodexHooksInstaller.isInstalled(hooksURL: codexURL),
+                isInstalled: PhasmAppDelegate.areCodexHooksInstalled(hooksURL: codexURL),
                 action: { [weak self] in
                     self?.onToggleCodexHooks?()
                     self?.rebuildHooksList()

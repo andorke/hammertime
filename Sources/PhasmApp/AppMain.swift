@@ -48,6 +48,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     func applicationDidFinishLaunching(_ notification: Notification) {
         globalConfig = PhasmConfigLoader.load()
         NSApp.mainMenu = makeMainMenu()
+        syncAgentControlServer()
+        refreshInstalledHooksIfNeeded()
 
         if let saved = projectStore.loadMultiWindow(), !saved.windows.isEmpty {
             for snapshot in saved.windows {
@@ -318,7 +320,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             cascadeFrom: cascadeFrom,
             globalConfig: globalConfig,
             controlSocketPathProvider: { [weak self] in
-                self?.controlServer?.socketURL.path
+                self?.startAgentControlServerIfNeeded()
+                return self?.controlServer?.socketURL.path
             }
         )
         controller.onDidBecomeKey = { [weak self] win in
@@ -419,13 +422,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         globalConfig.enableAgentControl || windowControllers.contains(where: \.isAgentControlEnabled)
     }
 
-    private func syncAgentControlServer() {
-        guard isAgentControlEnabled else {
-            controlServer?.stop()
-            controlServer = nil
-            return
-        }
-
+    private func startAgentControlServerIfNeeded() {
         notificationManager.onSelectTerminal = { [weak self] workspaceID, tabID in
             self?.focusTerminalFromNotification(workspaceID: workspaceID, tabID: tabID)
         }
@@ -446,6 +443,15 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         } catch {
             controlServer = nil
         }
+    }
+
+    private func syncAgentControlServer() {
+        guard isAgentControlEnabled else {
+            controlServer?.stop()
+            controlServer = nil
+            return
+        }
+        startAgentControlServerIfNeeded()
     }
 
     private func focusTerminalFromNotification(workspaceID: UUID, tabID: UUID) {
@@ -665,7 +671,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private func toggleClaudeCodeHooks() {
         guard isAgentControlEnabled else { return }
         do {
-            if ClaudeHooksInstaller.isInstalled() {
+            if Self.areClaudeHooksInstalled() {
                 try ClaudeHooksInstaller.uninstall()
                 showAppAlert(
                     title: "Claude Code Hooks Uninstalled",
@@ -694,7 +700,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private func toggleAntigravityHooks() {
         guard isAgentControlEnabled else { return }
         do {
-            if AgyHooksInstaller.isInstalled() {
+            if Self.areAntigravityHooksInstalled() {
                 try AgyHooksInstaller.uninstall()
                 showAppAlert(
                     title: "Antigravity Hooks Uninstalled",
@@ -724,7 +730,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         guard isAgentControlEnabled else { return }
         do {
             let hooksURL = CodexHooksInstaller.defaultHooksURL
-            if CodexHooksInstaller.isInstalled(hooksURL: hooksURL) {
+            if Self.areCodexHooksInstalled(hooksURL: hooksURL) {
                 try CodexHooksInstaller.uninstall(hooksURL: hooksURL)
                 showAppAlert(
                     title: "Codex Hooks Uninstalled",
@@ -760,7 +766,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         do {
             switch provider {
             case .claudeCode:
-                if ClaudeHooksInstaller.isInstalled() {
+                if Self.areClaudeHooksInstalled() {
                     try ClaudeHooksInstaller.uninstall()
                     return .success(false)
                 }
@@ -776,7 +782,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
             case .codex:
                 let hooksURL = CodexHooksInstaller.defaultHooksURL
-                if CodexHooksInstaller.isInstalled(hooksURL: hooksURL) {
+                if Self.areCodexHooksInstalled(hooksURL: hooksURL) {
                     try CodexHooksInstaller.uninstall(hooksURL: hooksURL)
                     return .success(false)
                 }
@@ -791,7 +797,7 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
                 return .success(true)
 
             case .antigravity:
-                if AgyHooksInstaller.isInstalled() {
+                if Self.areAntigravityHooksInstalled() {
                     try AgyHooksInstaller.uninstall()
                     return .success(false)
                 }
@@ -862,6 +868,31 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             }
         }
         return nil
+    }
+
+    static func areClaudeHooksInstalled() -> Bool {
+        guard let phasmPath = resolvePhasmCLIPath() else { return false }
+        return ClaudeHooksInstaller.isInstalled(expectedExecutablePath: phasmPath)
+    }
+
+    static func areAntigravityHooksInstalled() -> Bool {
+        guard let phasmPath = resolvePhasmCLIPath() else { return false }
+        return AgyHooksInstaller.isInstalled(expectedExecutablePath: phasmPath)
+    }
+
+    static func areCodexHooksInstalled(hooksURL: URL = CodexHooksInstaller.defaultHooksURL) -> Bool {
+        guard let phasmPath = resolvePhasmCLIPath() else { return false }
+        return CodexHooksInstaller.isInstalled(hooksURL: hooksURL, expectedExecutablePath: phasmPath)
+    }
+
+    private func refreshInstalledHooksIfNeeded() {
+        guard let phasmPath = Self.resolvePhasmCLIPath() else { return }
+        _ = try? ClaudeHooksInstaller.refreshIfInstalled(phasmExecutablePath: phasmPath)
+        _ = try? AgyHooksInstaller.refreshIfInstalled(phasmExecutablePath: phasmPath)
+        _ = try? CodexHooksInstaller.refreshIfInstalled(
+            hooksURL: CodexHooksInstaller.defaultHooksURL,
+            phasmExecutablePath: phasmPath
+        )
     }
 
     private func showAppAlert(
@@ -1093,6 +1124,20 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         controller.present(relativeTo: activeWindowController?.window)
     }
 
+    @objc private func showAbout(_ sender: Any?) {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = (info?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "Dev"
+        let buildVersion = (info?["CFBundleVersion"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? ""
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "Phasm",
+            .applicationVersion: shortVersion,
+            .version: buildVersion,
+        ])
+    }
+
     @objc private func selectThemeMenuItem(_ sender: NSMenuItem) {
         guard let rawTheme = sender.representedObject as? String,
               let theme = PhasmTheme(rawValue: rawTheme) else { return }
@@ -1124,6 +1169,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About Phasm", action: #selector(showAbout(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit Phasm", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -1315,6 +1362,8 @@ final class PhasmAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let helpMenu = NSMenu(title: "Help")
         helpMenu.addItem(withTitle: "Welcome Guide", action: #selector(showOnboarding(_:)), keyEquivalent: "")
         helpMenu.addItem(withTitle: "Keyboard Shortcuts", action: #selector(showKeymaps(_:)), keyEquivalent: "")
+        helpMenu.addItem(.separator())
+        helpMenu.addItem(withTitle: "About Phasm", action: #selector(showAbout(_:)), keyEquivalent: "")
         helpMenuItem.submenu = helpMenu
         mainMenu.addItem(helpMenuItem)
         NSApp.helpMenu = helpMenu
@@ -1809,11 +1858,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         return (match.workspaceID, match.tabID)
     }
 
+    private func activeControlSocketPath() -> String? {
+        guard isAgentControlEnabled else { return nil }
+        return controlSocketPathProvider?()
+    }
+
     private func terminalControlEnvironment(
         for workspace: WorkspaceContext,
         session: TerminalSession
     ) -> [String: String] {
-        guard isAgentControlEnabled, let socketPath = controlSocketPathProvider?() else {
+        guard let socketPath = activeControlSocketPath() else {
             return [:]
         }
 
@@ -1839,7 +1893,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let data = try? ClaudeHooksConfig.settingsJSONData(
             phasmExecutablePath: phasmPath,
             sessionID: sessionID,
-            socketPath: controlSocketPathProvider?()
+            socketPath: activeControlSocketPath()
         ) else {
             return nil
         }
@@ -2184,7 +2238,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func showCommandPalette() {
         let workspace = appState.activeWorkspace
-        let socketPath = controlSocketPathProvider?()
+        let socketPath = activeControlSocketPath()
         let context: PluginActionContextData
         if let workspace,
            let editorContext = mainAreaController.activeEditorActionContext(in: workspace, socketPath: socketPath) {
@@ -2213,7 +2267,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func runPluginActionFromPalette(_ action: PluginAction) {
         let workspace = appState.activeWorkspace
-        let socketPath = controlSocketPathProvider?()
+        let socketPath = activeControlSocketPath()
         let context: PluginActionContextData
         if let workspace,
            let editorContext = mainAreaController.activeEditorActionContext(in: workspace, socketPath: socketPath) {
@@ -2231,7 +2285,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let workspace = appState.workspaces.first(where: { $0.mainPaneRoot.tab(withID: editorTabID) != nil }) else {
             return
         }
-        let socketPath = controlSocketPathProvider?()
+        let socketPath = activeControlSocketPath()
         let context = mainAreaController.editorActionContext(
             for: editorTabID,
             in: workspace,
@@ -2248,7 +2302,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let context = PluginActionContextData(
             workspaceRoot: workspace?.rootURL,
             fileURL: targetURL,
-            socketPath: controlSocketPathProvider?()
+            socketPath: activeControlSocketPath()
         )
         runPluginAction(action, context: context)
     }
@@ -4066,8 +4120,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         var launchCommand = preset.command
         if isAgentControlEnabled,
            ClaudeHooksConfig.isClaudePreset(id: preset.id, command: preset.command),
-           !ClaudeHooksInstaller.isInstalled(),
            let phasmPath = PhasmAppDelegate.resolvePhasmCLIPath(),
+           !ClaudeHooksInstaller.isInstalled(expectedExecutablePath: phasmPath),
            let settingsURL = writeClaudeHookSettings(sessionID: sessionID, phasmPath: phasmPath) {
             launchCommand = ClaudeHooksConfig.commandWithSettings(launchCommand, settingsFilePath: settingsURL.path)
         }

@@ -210,7 +210,11 @@ public enum AgyHooksInstaller {
             .appendingPathComponent(".gemini/config/hooks.json", isDirectory: false)
     }
 
-    public static func isInstalled(hooksURL: URL = defaultHooksURL) -> Bool {
+    public static func isInstalled(
+        hooksURL: URL = defaultHooksURL,
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let root = try? readHooksObject(at: hooksURL),
               let phasmEntry = root[AgyHooksConfig.entryKey] as? [String: Any] else {
             return false
@@ -220,10 +224,59 @@ public enum AgyHooksInstaller {
                 return false
             }
             if AgyHooksConfig.groupedEvents.contains(event) {
-                return entries.contains(where: isPhasmHookGroup)
+                return entries.contains { entry in
+                    let matcher = entry["matcher"] as? String
+                    return matcher == AgyHooksConfig.toolMatcher
+                        && isPhasmHookGroup(
+                            entry,
+                            expectedExecutablePath: expectedExecutablePath,
+                            isExecutable: isExecutable
+                        )
+                }
             }
-            return entries.contains(where: isPhasmHookHandler)
+            return entries.contains { entry in
+                isPhasmHookHandler(
+                    entry,
+                    expectedExecutablePath: expectedExecutablePath,
+                    isExecutable: isExecutable
+                )
+            }
         }
+    }
+
+    public static func hasPhasmHooks(hooksURL: URL = defaultHooksURL) -> Bool {
+        guard let root = try? readHooksObject(at: hooksURL),
+              let phasmEntry = root[AgyHooksConfig.entryKey] as? [String: Any] else {
+            return false
+        }
+        return phasmEntry.values.contains { value in
+            guard let entries = value as? [[String: Any]] else {
+                return false
+            }
+            return entries.contains { entry in
+                isPhasmHookHandler(entry) || isPhasmHookGroup(entry)
+            }
+        }
+    }
+
+    @discardableResult
+    public static func refreshIfInstalled(
+        hooksURL: URL = defaultHooksURL,
+        phasmExecutablePath: String,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) throws -> Bool {
+        guard hasPhasmHooks(hooksURL: hooksURL) else {
+            return false
+        }
+        guard !isInstalled(
+            hooksURL: hooksURL,
+            expectedExecutablePath: phasmExecutablePath,
+            isExecutable: isExecutable
+        ) else {
+            return false
+        }
+        try install(hooksURL: hooksURL, phasmExecutablePath: phasmExecutablePath)
+        return true
     }
 
     public static func install(hooksURL: URL = defaultHooksURL, phasmExecutablePath: String) throws {
@@ -243,16 +296,37 @@ public enum AgyHooksInstaller {
         try writeHooksObject(root, to: hooksURL)
     }
 
-    private static func isPhasmHookHandler(_ handler: [String: Any]) -> Bool {
+    private static func isPhasmHookHandler(
+        _ handler: [String: Any],
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let command = handler["command"] as? String else { return false }
-        return command.contains("hook agy") && command.lowercased().contains("phasm")
+        guard command.contains("hook agy") && command.lowercased().contains("phasm") else {
+            return false
+        }
+        return HookCommandParser.matchesExpectedExecutable(
+            command: command,
+            expectedExecutablePath: expectedExecutablePath,
+            isExecutable: isExecutable
+        )
     }
 
-    private static func isPhasmHookGroup(_ group: [String: Any]) -> Bool {
+    private static func isPhasmHookGroup(
+        _ group: [String: Any],
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let innerHooks = group["hooks"] as? [[String: Any]] else {
             return false
         }
-        return innerHooks.contains(where: isPhasmHookHandler)
+        return innerHooks.contains { handler in
+            isPhasmHookHandler(
+                handler,
+                expectedExecutablePath: expectedExecutablePath,
+                isExecutable: isExecutable
+            )
+        }
     }
 
     private static func readHooksObject(at url: URL) throws -> [String: Any] {

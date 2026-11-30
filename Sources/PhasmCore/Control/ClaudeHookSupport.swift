@@ -189,7 +189,11 @@ public enum ClaudeHooksInstaller {
             .appendingPathComponent(".claude/settings.json", isDirectory: false)
     }
 
-    public static func isInstalled(settingsURL: URL = defaultSettingsURL) -> Bool {
+    public static func isInstalled(
+        settingsURL: URL = defaultSettingsURL,
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let root = try? readSettingsObject(at: settingsURL),
               let hooks = root["hooks"] as? [String: Any] else {
             return false
@@ -198,8 +202,47 @@ public enum ClaudeHooksInstaller {
             guard let entries = hooks[event] as? [[String: Any]] else {
                 return false
             }
-            return entries.contains(where: isPhasmHookEntry)
+            return entries.contains { entry in
+                isPhasmHookEntry(
+                    entry,
+                    expectedExecutablePath: expectedExecutablePath,
+                    isExecutable: isExecutable
+                )
+            }
         }
+    }
+
+    public static func hasPhasmHooks(settingsURL: URL = defaultSettingsURL) -> Bool {
+        guard let root = try? readSettingsObject(at: settingsURL),
+              let hooks = root["hooks"] as? [String: Any] else {
+            return false
+        }
+        return hooks.values.contains { value in
+            guard let entries = value as? [[String: Any]] else {
+                return false
+            }
+            return entries.contains { isPhasmHookEntry($0) }
+        }
+    }
+
+    @discardableResult
+    public static func refreshIfInstalled(
+        settingsURL: URL = defaultSettingsURL,
+        phasmExecutablePath: String,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) throws -> Bool {
+        guard hasPhasmHooks(settingsURL: settingsURL) else {
+            return false
+        }
+        guard !isInstalled(
+            settingsURL: settingsURL,
+            expectedExecutablePath: phasmExecutablePath,
+            isExecutable: isExecutable
+        ) else {
+            return false
+        }
+        try install(settingsURL: settingsURL, phasmExecutablePath: phasmExecutablePath)
+        return true
     }
 
     public static func install(settingsURL: URL = defaultSettingsURL, phasmExecutablePath: String) throws {
@@ -247,13 +290,24 @@ public enum ClaudeHooksInstaller {
         try writeSettingsObject(root, to: settingsURL)
     }
 
-    private static func isPhasmHookEntry(_ entry: [String: Any]) -> Bool {
+    private static func isPhasmHookEntry(
+        _ entry: [String: Any],
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let innerHooks = entry["hooks"] as? [[String: Any]] else {
             return false
         }
         return innerHooks.contains { hook in
             guard let command = hook["command"] as? String else { return false }
-            return command.contains("hook claude") && command.lowercased().contains("phasm")
+            guard command.contains("hook claude") && command.lowercased().contains("phasm") else {
+                return false
+            }
+            return HookCommandParser.matchesExpectedExecutable(
+                command: command,
+                expectedExecutablePath: expectedExecutablePath,
+                isExecutable: isExecutable
+            )
         }
     }
 

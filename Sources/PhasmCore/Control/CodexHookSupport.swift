@@ -227,7 +227,11 @@ public enum CodexHooksInstaller {
             .appendingPathComponent(".codex/hooks.json", isDirectory: false)
     }
 
-    public static func isInstalled(hooksURL: URL = defaultHooksURL) -> Bool {
+    public static func isInstalled(
+        hooksURL: URL = defaultHooksURL,
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let root = try? readHooksObject(at: hooksURL),
               let hooks = root["hooks"] as? [String: Any] else {
             return false
@@ -239,9 +243,47 @@ public enum CodexHooksInstaller {
             let expectedMatcher = CodexHooksConfig.matcher(for: event)
             return entries.contains { entry in
                 let matcher = (entry["matcher"] as? String) ?? ""
-                return matcher == expectedMatcher && isPhasmHookEntry(entry)
+                return matcher == expectedMatcher
+                    && isPhasmHookEntry(
+                        entry,
+                        expectedExecutablePath: expectedExecutablePath,
+                        isExecutable: isExecutable
+                    )
             }
         }
+    }
+
+    public static func hasPhasmHooks(hooksURL: URL = defaultHooksURL) -> Bool {
+        guard let root = try? readHooksObject(at: hooksURL),
+              let hooks = root["hooks"] as? [String: Any] else {
+            return false
+        }
+        return hooks.values.contains { value in
+            guard let entries = value as? [[String: Any]] else {
+                return false
+            }
+            return entries.contains { isPhasmHookEntry($0) }
+        }
+    }
+
+    @discardableResult
+    public static func refreshIfInstalled(
+        hooksURL: URL = defaultHooksURL,
+        phasmExecutablePath: String,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) throws -> Bool {
+        guard hasPhasmHooks(hooksURL: hooksURL) else {
+            return false
+        }
+        guard !isInstalled(
+            hooksURL: hooksURL,
+            expectedExecutablePath: phasmExecutablePath,
+            isExecutable: isExecutable
+        ) else {
+            return false
+        }
+        try install(hooksURL: hooksURL, phasmExecutablePath: phasmExecutablePath)
+        return true
     }
 
     public static func install(hooksURL: URL = defaultHooksURL, phasmExecutablePath: String) throws {
@@ -292,13 +334,24 @@ public enum CodexHooksInstaller {
         try writeHooksObject(root, to: hooksURL)
     }
 
-    private static func isPhasmHookEntry(_ entry: [String: Any]) -> Bool {
+    private static func isPhasmHookEntry(
+        _ entry: [String: Any],
+        expectedExecutablePath: String? = nil,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> Bool {
         guard let innerHooks = entry["hooks"] as? [[String: Any]] else {
             return false
         }
         return innerHooks.contains { hook in
             guard let command = hook["command"] as? String else { return false }
-            return command.contains("hook codex") && command.lowercased().contains("phasm")
+            guard command.contains("hook codex") && command.lowercased().contains("phasm") else {
+                return false
+            }
+            return HookCommandParser.matchesExpectedExecutable(
+                command: command,
+                expectedExecutablePath: expectedExecutablePath,
+                isExecutable: isExecutable
+            )
         }
     }
 
