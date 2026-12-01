@@ -13,7 +13,7 @@
 
 **Goals:**
 - Сделать изоляцию в `git worktree` управляемой, предсказуемой и безопасной для данных пользователя (ноль потерянных правок при промоушне и мерже).
-- Хранить все управляемые worktree централизованно в `~/.hammertime/wt/<repo-slug>/<branch-slug>`, не засоряя родительский каталог проектов пользователя.
+- По умолчанию создавать worktree внутри папки репозитория активного терминала (`<repo>/.worktrees/<branch-slug>`) с редактируемым путём и автоматической записью в `<git-common-dir>/info/exclude` (без правки `.gitignore`), сохраняя обратную совместимость с существующими worktree в `~/.hammertime/wt/<repo-slug>/<branch-slug>`.
 - Обеспечить полную видимость режима (`WT` vs `Local`) без зависимости от одного только цвета (форма рамки + текст `WT`/`Local`).
 
 **Non-Goals:**
@@ -29,22 +29,30 @@
   - `WorktreeSessionMetadata`: `worktreePath: URL`, `branch: String`, `baseBranch: String`, `mainRepositoryURL: URL`.
   - `TerminalIsolationMode`: `.local` vs `.worktree(WorktreeSessionMetadata)`.
   - `WorktreePromotionResult` и `WorktreeSquashResult`.
-- **`GitWorktreeService.swift`** (`actor` или расширение `GitService` с использованием того же `runGit` и `onCommandExecuted`):
-  - Дефолтный корень worktree: `FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hammertime/wt", isDirectory: true)`.
-  - Генерация пути: нормализация `repoSlug` и `branchSlug` (только `[a-zA-Z0-9._-]`, защита от `.`/`..`/пустых сегментов) + проверка `FileTreeOperations.isContained(targetURL, in: managedRootURL)` перед созданием и перед удалением.
+- **`GitWorktreeService.swift`** (`Sendable` сервис поверх `GitService` с тем же `runGit` и `onCommandExecuted`):
+  - Резолв корня репозитория от рабочей папки терминала: `resolveRepositoryRoot(for:)` (`git rev-parse --show-toplevel`) и `resolveMainRepositoryRoot(for:)` (возвращает основной чекаут из `git worktree list`, предотвращая создание вложенных `.worktrees` внутри другого worktree).
+  - Генерация путей:
+    - repo-local по умолчанию для UI: `resolveRepoLocalWorktreePath(repoURL:branch:)` -> `<repo>/.worktrees/<branch-slug>` с проверкой containment внутри `<repo>/.worktrees`;
+    - редактируемый пользовательский путь: `resolveCustomWorktreePath(_:relativeTo:)` (раскрывает `~` и разрешает относительные пути от корня репозитория);
+    - обратная совместимость при `targetPath == nil`: `resolveWorktreePath(repoURL:branch:)` внутри `managedRootURL` (`~/.hammertime/wt/<repo-slug>/<branch-slug>`).
+  - Валидация безопасности `validateTargetWorktreePath(_:in:)`: отклоняет `/`, `$HOME`, контейнеры `managedRootURL` / `.worktrees`, сам корень репозитория, предков репозитория и пути внутри `<git-common-dir>` / `.git`.
+  - Автоматический локальный ignore `ensureLocalGitExclude(for:in:)`: если целевой путь лежит внутри дерева репозитория, находит `<git-common-dir>/info/exclude` через `git rev-parse --git-common-dir` и идемпотентно дописывает `/.worktrees/` (для стандартного контейнера) либо точный `/<relativePath>/` (для кастомного пути, никогда не игнорируя родительские папки с исходниками) без изменения `.gitignore`. Выполняется до создания каталогов на диске.
+  - Защита удаления и мержа `isAllowedWorktreePath(_:in:)`: разрешает операции только для путей внутри `managedRootURL`, `<repo>/.worktrees` или зарегистрированных в `git worktree list --porcelain` linked worktree (`!isMainCheckout`), всегда отклоняя основной чекаут и несвязанные каталоги.
   - Валидация имени ветки через `git check-ref-format --branch <name>` + запрет ведущего `-` и пустых строк.
 
 ### 2. Безопасный алгоритм `promoteLocalToWorktree` (без потери данных)
 
 ```text
 [Local checkout (possibly dirty + untracked)]
-  1. Validate branch name & target worktree path (must not exist, branch must not exist)
+  1. Resolve main repo root from active terminal cwd; validate branch name & targetPath (must be safe, must not exist, branch must not exist)
   2. Inspect git status --porcelain:
        hasChanges = !entries.isEmpty
   3. If hasChanges:
        stashRef = git stash push --include-untracked -m "hammertime-promote-<branch>"
        (verify stash was created and main checkout is now clean)
-  4. git worktree add -b <branch> <wtPath> <baseRef>
+  4. createWorktree(in: repo, branch: branch, baseRef: baseRef, targetPath: targetPath):
+       - if targetPath is inside repo -> append pattern to <git-common-dir>/info/exclude BEFORE mkdir
+       - git worktree add -b <branch> <wtPath> <baseRef>
        ON FAILURE -> if stashRef was created: git stash pop (restore main checkout!) -> rethrow error
   5. If hasChanges:
        run in <wtPath>: git stash apply --index <stashRef> (fallback: git stash apply <stashRef>)
@@ -65,17 +73,14 @@
    - при успехе: выполнить `git commit -m <message>`.
 5. Только после кода выхода `0` у `git commit`: выполнить `git worktree remove <wtPath>` и (если включён чекбокс «Удалить ветку») `git branch -D <wtBranch>`.
 
-### 4. Диалог `+ Agent` (`AgentSpawnSheetController`) и обнаружение конфликтов
+### 4. Диалог создания и промоушна Worktree (`WorktreePromptSheetController`)
 
-- Выносится в отдельный `NSWindowController` / sheet (`Sources/HammertimeApp/Worktrees/AgentSpawnSheetController.swift`), использующий `HTIslandView`, `HTIsolationChipView`, `HTSegmentedPillView` и `HTActionButton`.
-- Поля формы:
-  1. Выбор агента (`activeConfig.agents` + `zsh Shell`) и выбор воркспейса/репозитория из открытых в проекте.
-  2. Две интерактивные карточки режима: **`В Git Worktree`** (`HTIsolationChipView(.worktree)`, по умолчанию для CLI-агентов) и **`Без worktree · Local`** (`HTIsolationChipView(.local)`, по умолчанию для `zsh`).
-  3. Баннер предупреждения (`signalAttention`), появляющийся автоматически, когда выбран `.local` и `AppWorkspaceState.conflictingLocalSessions(in: workspaceID)` не пуст.
-  4. Поля `Smart Title` и `Branch` (автогенерация slug `wt/<slug>` из `Smart Title` пока пользователь не правил поле `Branch` вручную).
-  5. Живой моноширинный предпросмотр команды (`git worktree add -b ... && cd ... && <agent>` vs `cd <local> && <agent>`).
+- **`WorktreePromptSheetController`** (`Sources/HammertimeApp/Worktrees/WorktreePromptSheetController.swift`) используется при нажатии `→ В Worktree` (справа вверху полоски терминала в `TerminalTabContentView`, в `DeckTerminalSlotView` и контекстном меню сайдбара) и `New Worktree…` (ToolRail, карточка воркспейса, Git Log):
+  1. До показа диалога `MainWindowController` берёт живую рабочую папку активного терминала (`MainAreaViewController.activeWorkingDirectory(forTab:)` с fallback на `session.workingDirectory` / `workspace.rootURL`) и вне `MainActor` резолвит корень его Git-репозитория + уникальное имя ветки.
+  2. Показывает два редактируемых поля — **Ветка** и **Рабочая папка Worktree** (предзаполненная как `<repo>/.worktrees/<branch-slug>`), плюс кнопку **Обзор…** (`NSOpenPanel`) и подсказку о репозитории и `.git/info/exclude`.
+  3. Пока пользователь не правил поле пути вручную, оно синхронно обновляет `<branch-slug>` при вводе имени ветки; ручная правка пути сохраняется без перезаписи.
 - После создания worktree и запуска новой `TerminalSession`:
-  - `session.workingDirectory` указывает на `wtPath`, `session.manualTitle = title`, `session.isolationMode = .worktree(metadata)`.
+  - `session.workingDirectory` указывает на `wtPath`, `session.isolationMode = .worktree(metadata)`.
   - Окружение терминала получает стандартные `HAMMERTIME_SOCKET`, `HAMMERTIME_SESSION_ID`, `HAMMERTIME_WORKSPACE_ID` плюс `HAMMERTIME_WORKTREE_PATH` и `HAMMERTIME_ISOLATION=worktree|local`.
 
 ### 5. Мост к `Git Log Tree` (`WorktreeOverlayBridge`)
@@ -84,10 +89,10 @@
   - для worktree-сессий формирует `GitLogOverlayNode` (виртуальный WIP-узел над `headSHA` ветки worktree, если в worktree есть изменения, плюс аннотацию ветки с `agentState.status`, именем агента и `tabID`);
   - передаёт список оверлеев в `GitLogDockViewController`, который перерисовывает граф без повторного `git log`;
   - клик по WIP/агентскому бейджу в `Git Log Tree` вызывает `focusTerminalWork(workspaceID, tabID)`;
-  - в `GitLogTableViewController` добавляются быстрые фильтры `Worktrees` / `Без WT` и контекстные пункты `+ Agent (WT)...` / `+ Agent (Local)...` с предзаполненным `baseRef = selectedCommit.hash`.
+  - в `GitLogTableViewController` и `GitLogBranchesViewController` добавлены быстрые фильтры `Worktrees Only (WT)` / `Local Only (Без WT)` и контекстные пункты `New Worktree from Commit…` / `New Worktree from Branch…` с предзаполненным `baseRef`.
 
 ## Risks / Trade-offs
 
 - **[Активный CLI-агент в локальной сессии при нажатии `→ В Worktree`]** → Running-процесс в PTY не может сменить `cwd` извне. При промоушне уже запущенного терминала Hammertime создаёт worktree, переносит правки и запускает обновлённую вкладку/сессию в новом `wtPath` (или предлагает закрыть старую локальную сессию после подтверждения), чтобы пользователь сразу продолжал работу в изолированном каталоге.
-- **[Осиротевшие папки в `~/.hammertime/wt/` после аварийного закрытия или ручного удаления]** → При открытии проекта выполняется фоновая сверка `git worktree list --porcelain` для актуального статуса worktree, а если каталог сохранённой worktree-сессии исчез с диска, сессия деградирует до безопасного состояния с уведомлением, не падая.
+- **[Осиротевшие папки worktree после аварийного закрытия или ручного удаления]** → При открытии проекта выполняется фоновая сверка `git worktree list --porcelain` для актуального статуса worktree (как в `<repo>/.worktrees/`, так и в legacy `~/.hammertime/wt/`), а если каталог сохранённой worktree-сессии исчез с диска, сессия деградирует до безопасного состояния с уведомлением, не падая.
 - **[Конфликт имени ветки `wt/<slug>` при быстром повторном запуске]** → При коллизии имени ветки `GitWorktreeService` предлагает уникальный суффикс (`-2`, `-3`) в превью диалога ещё до запуска команды.

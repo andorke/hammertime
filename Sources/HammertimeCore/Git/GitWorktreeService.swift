@@ -1,6 +1,8 @@
 import Foundation
 
 public struct GitWorktreeService: Sendable {
+    public static let defaultRepoLocalDirectoryName = ".worktrees"
+
     public static var defaultManagedRootURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".hammertime/wt", isDirectory: true)
@@ -19,6 +21,26 @@ public struct GitWorktreeService: Sendable {
     }
 
     // MARK: - Inspection & Naming
+
+    public func resolveRepositoryRoot(for directory: URL) async -> URL? {
+        let standardized = directory.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: standardized.path) else { return nil }
+        guard let out = try? await gitService.runGit(["rev-parse", "--show-toplevel"], in: standardized) else {
+            return nil
+        }
+        let raw = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+    }
+
+    public func resolveMainRepositoryRoot(for directory: URL) async -> URL? {
+        guard let repoRoot = await resolveRepositoryRoot(for: directory) else { return nil }
+        if let entries = try? await listWorktrees(in: repoRoot),
+           let mainEntry = entries.first(where: \.isMainCheckout) {
+            return mainEntry.path.standardizedFileURL
+        }
+        return repoRoot
+    }
 
     public func listWorktrees(in repoURL: URL) async throws -> [GitWorktreeEntry] {
         guard await gitService.isGitRepository(repoURL) else {
@@ -86,6 +108,42 @@ public struct GitWorktreeService: Sendable {
         return target
     }
 
+    /// Computes a containment-verified repo-local worktree path inside `<repoURL>/.worktrees/<branch-slug>`.
+    public func resolveRepoLocalWorktreePath(repoURL: URL, branch: String) throws -> URL {
+        let standardizedRepo = repoURL.standardizedFileURL
+        let container = standardizedRepo
+            .appendingPathComponent(Self.defaultRepoLocalDirectoryName, isDirectory: true)
+            .standardizedFileURL
+        let branchSlug = WorktreeSlugGenerator.slug(
+            from: branch.replacingOccurrences(of: "/", with: "-"),
+            fallback: "branch",
+            maxLength: 56
+        )
+        let target = container.appendingPathComponent(branchSlug, isDirectory: true).standardizedFileURL
+        guard FileTreeOperations.isContained(target, in: container) else {
+            throw WorktreeServiceError.unsafePath("Target '\(target.path)' escapes repo worktrees directory '\(container.path)'")
+        }
+        return target
+    }
+
+    /// Resolves a user-entered worktree path (expanding `~` and resolving relative paths against `baseURL`).
+    public func resolveCustomWorktreePath(_ rawPath: String, relativeTo baseURL: URL) throws -> URL {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else {
+            throw WorktreeServiceError.unsafePath("Worktree path cannot be empty")
+        }
+        let expanded: String
+        if trimmed == "~" || trimmed.hasPrefix("~/") {
+            expanded = (trimmed as NSString).expandingTildeInPath
+        } else {
+            expanded = trimmed
+        }
+        if expanded.hasPrefix("/") {
+            return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        }
+        return baseURL.standardizedFileURL.appendingPathComponent(expanded, isDirectory: true).standardizedFileURL
+    }
+
     public func resolveCurrentBranch(in repoURL: URL) async -> String {
         if let out = try? await gitService.runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: repoURL) {
             let name = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,12 +154,153 @@ public struct GitWorktreeService: Sendable {
         return "HEAD"
     }
 
+    // MARK: - Path Validation & Local Exclude
+
+    private func resolveCommonGitDirectory(in repoURL: URL) async -> URL {
+        let standardizedRepo = repoURL.standardizedFileURL
+        if let out = try? await gitService.runGit(["rev-parse", "--git-common-dir"], in: standardizedRepo) {
+            let raw = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                if raw.hasPrefix("/") {
+                    return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+                }
+                return standardizedRepo.appendingPathComponent(raw, isDirectory: true).standardizedFileURL
+            }
+        }
+        return standardizedRepo.appendingPathComponent(".git", isDirectory: true).standardizedFileURL
+    }
+
+    private func validateTargetWorktreePath(_ targetURL: URL, in repoURL: URL) async throws -> URL {
+        let standardizedTarget = targetURL.standardizedFileURL
+        let standardizedRepo = repoURL.standardizedFileURL
+
+        let resolvedTarget = FileTreeOperations.resolvedPathForContainment(standardizedTarget)
+        let resolvedRepo = FileTreeOperations.resolvedPathForContainment(standardizedRepo)
+        let resolvedHome = FileTreeOperations.resolvedPathForContainment(FileManager.default.homeDirectoryForCurrentUser)
+        let resolvedManagedRoot = FileTreeOperations.resolvedPathForContainment(managedRootURL)
+        let repoLocalContainer = standardizedRepo
+            .appendingPathComponent(Self.defaultRepoLocalDirectoryName, isDirectory: true)
+            .standardizedFileURL
+        let resolvedRepoLocalContainer = FileTreeOperations.resolvedPathForContainment(repoLocalContainer)
+
+        guard resolvedTarget != "/",
+              resolvedTarget != resolvedHome,
+              resolvedTarget != resolvedManagedRoot,
+              resolvedTarget != resolvedRepoLocalContainer else {
+            throw WorktreeServiceError.unsafePath("Target '\(standardizedTarget.path)' cannot be a root or container directory")
+        }
+        guard resolvedTarget != resolvedRepo,
+              !FileTreeOperations.isContained(standardizedRepo, in: standardizedTarget) else {
+            throw WorktreeServiceError.unsafePath("Target '\(standardizedTarget.path)' cannot be the repository itself or its parent")
+        }
+
+        let commonGitDir = await resolveCommonGitDirectory(in: standardizedRepo)
+        let resolvedCommonGitDir = FileTreeOperations.resolvedPathForContainment(commonGitDir)
+        let localDotGit = standardizedRepo.appendingPathComponent(".git", isDirectory: true).standardizedFileURL
+        let resolvedLocalDotGit = FileTreeOperations.resolvedPathForContainment(localDotGit)
+
+        guard resolvedTarget != resolvedCommonGitDir,
+              !FileTreeOperations.isContained(standardizedTarget, in: commonGitDir),
+              resolvedTarget != resolvedLocalDotGit,
+              !FileTreeOperations.isContained(standardizedTarget, in: localDotGit) else {
+            throw WorktreeServiceError.unsafePath("Target '\(standardizedTarget.path)' cannot reside inside Git metadata (.git)")
+        }
+
+        return standardizedTarget
+    }
+
+    private func ensureLocalGitExclude(for targetURL: URL, in repoURL: URL) async throws {
+        let standardizedRepo = repoURL.standardizedFileURL
+        let standardizedTarget = targetURL.standardizedFileURL
+        guard FileTreeOperations.isContained(standardizedTarget, in: standardizedRepo) else {
+            return
+        }
+
+        let resolvedRepo = FileTreeOperations.resolvedPathForContainment(standardizedRepo)
+        let resolvedTarget = FileTreeOperations.resolvedPathForContainment(standardizedTarget)
+        let repoPrefix = resolvedRepo.hasSuffix("/") ? resolvedRepo : resolvedRepo + "/"
+        guard resolvedTarget.hasPrefix(repoPrefix) else { return }
+
+        let relativePath = String(resolvedTarget.dropFirst(repoPrefix.count))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !relativePath.isEmpty else { return }
+
+        let components = relativePath.split(separator: "/").map(String.init)
+        let excludePattern: String
+        if components.first == Self.defaultRepoLocalDirectoryName {
+            excludePattern = "/\(Self.defaultRepoLocalDirectoryName)/"
+        } else {
+            excludePattern = "/\(relativePath)/"
+        }
+
+        let commonGitDir = await resolveCommonGitDirectory(in: standardizedRepo)
+        let infoDir = commonGitDir.appendingPathComponent("info", isDirectory: true)
+        let excludeFile = infoDir.appendingPathComponent("exclude", isDirectory: false)
+        try FileManager.default.createDirectory(at: infoDir, withIntermediateDirectories: true)
+
+        let existingContent = (try? String(contentsOf: excludeFile, encoding: .utf8)) ?? ""
+        let normalized = excludePattern.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let existingLines = existingContent.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n")
+        let alreadyPresent = existingLines.contains { rawLine in
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("#") else { return false }
+            return line == excludePattern
+                || line == "/\(normalized)"
+                || line == "\(normalized)/"
+                || line == normalized
+        }
+        guard !alreadyPresent else { return }
+
+        var updated = existingContent
+        if !updated.isEmpty && !updated.hasSuffix("\n") {
+            updated.append("\n")
+        }
+        updated.append(excludePattern)
+        updated.append("\n")
+        try updated.write(to: excludeFile, atomically: true, encoding: .utf8)
+    }
+
+    private func isAllowedWorktreePath(_ wtPath: URL, in repoURL: URL) async -> Bool {
+        let standardizedWT = wtPath.standardizedFileURL
+        let standardizedRepo = repoURL.standardizedFileURL
+        let resolvedWT = FileTreeOperations.resolvedPathForContainment(standardizedWT)
+        let resolvedRepo = FileTreeOperations.resolvedPathForContainment(standardizedRepo)
+        let resolvedHome = FileTreeOperations.resolvedPathForContainment(FileManager.default.homeDirectoryForCurrentUser)
+
+        guard resolvedWT != "/",
+              resolvedWT != resolvedHome,
+              resolvedWT != resolvedRepo,
+              !FileTreeOperations.isContained(standardizedRepo, in: standardizedWT) else {
+            return false
+        }
+
+        if FileTreeOperations.isContained(standardizedWT, in: managedRootURL) {
+            return true
+        }
+
+        let repoLocalContainer = standardizedRepo
+            .appendingPathComponent(Self.defaultRepoLocalDirectoryName, isDirectory: true)
+            .standardizedFileURL
+        if FileTreeOperations.isContained(standardizedWT, in: repoLocalContainer) {
+            return true
+        }
+
+        if let entries = try? await listWorktrees(in: standardizedRepo) {
+            return entries.contains { entry in
+                !entry.isMainCheckout
+                    && FileTreeOperations.resolvedPathForContainment(entry.path) == resolvedWT
+            }
+        }
+        return false
+    }
+
     // MARK: - Create / Remove / Prune
 
     public func createWorktree(
         in repoURL: URL,
         branch: String,
-        baseRef: String? = nil
+        baseRef: String? = nil,
+        targetPath: URL? = nil
     ) async throws -> WorktreeSessionMetadata {
         let standardizedRepo = repoURL.standardizedFileURL
         guard await gitService.isGitRepository(standardizedRepo) else {
@@ -112,16 +311,31 @@ public struct GitWorktreeService: Sendable {
             throw WorktreeServiceError.branchAlreadyExists(validatedBranch)
         }
 
-        let targetURL = try resolveWorktreePath(repoURL: standardizedRepo, branch: validatedBranch)
+        let targetURL: URL
+        if let targetPath {
+            targetURL = try await validateTargetWorktreePath(targetPath, in: standardizedRepo)
+        } else {
+            let managedTarget = try resolveWorktreePath(repoURL: standardizedRepo, branch: validatedBranch)
+            guard FileTreeOperations.isContained(managedTarget, in: managedRootURL) else {
+                throw WorktreeServiceError.unsafePath("Resolved path escaped managed root")
+            }
+            targetURL = managedTarget
+        }
+
         if FileManager.default.fileExists(atPath: targetURL.path) {
             throw WorktreeServiceError.targetPathExists(targetURL)
         }
 
+        // Record local git exclude BEFORE creating directories inside the repo so git status stays clean
+        try await ensureLocalGitExclude(for: targetURL, in: standardizedRepo)
+
         let parentDir = targetURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
 
-        guard FileTreeOperations.isContained(targetURL, in: managedRootURL) else {
-            throw WorktreeServiceError.unsafePath("Resolved path escaped managed root")
+        if targetPath == nil {
+            guard FileTreeOperations.isContained(targetURL, in: managedRootURL) else {
+                throw WorktreeServiceError.unsafePath("Resolved path escaped managed root")
+            }
         }
 
         let currentBranch = await resolveCurrentBranch(in: standardizedRepo)
@@ -156,7 +370,7 @@ public struct GitWorktreeService: Sendable {
         let standardizedRepo = repoURL.standardizedFileURL
         let standardizedWT = worktreePath.standardizedFileURL
 
-        guard FileTreeOperations.isContained(standardizedWT, in: managedRootURL) else {
+        guard await isAllowedWorktreePath(standardizedWT, in: standardizedRepo) else {
             throw WorktreeServiceError.unsafePath("Refusing to remove unmanaged path '\(standardizedWT.path)'")
         }
 
@@ -196,7 +410,8 @@ public struct GitWorktreeService: Sendable {
     public func promoteLocalToWorktree(
         in repoURL: URL,
         branch: String,
-        baseRef: String? = nil
+        baseRef: String? = nil,
+        targetPath: URL? = nil
     ) async throws -> WorktreePromotionResult {
         let standardizedRepo = repoURL.standardizedFileURL
         guard await gitService.isGitRepository(standardizedRepo) else {
@@ -208,7 +423,12 @@ public struct GitWorktreeService: Sendable {
         if await branchExists(validatedBranch, in: standardizedRepo) {
             throw WorktreeServiceError.branchAlreadyExists(validatedBranch)
         }
-        let targetURL = try resolveWorktreePath(repoURL: standardizedRepo, branch: validatedBranch)
+        let targetURL: URL
+        if let targetPath {
+            targetURL = try await validateTargetWorktreePath(targetPath, in: standardizedRepo)
+        } else {
+            targetURL = try resolveWorktreePath(repoURL: standardizedRepo, branch: validatedBranch)
+        }
         if FileManager.default.fileExists(atPath: targetURL.path) {
             throw WorktreeServiceError.targetPathExists(targetURL)
         }
@@ -232,7 +452,7 @@ public struct GitWorktreeService: Sendable {
         // 4. Create the worktree; rollback stash into main checkout on failure
         let metadata: WorktreeSessionMetadata
         do {
-            metadata = try await createWorktree(in: standardizedRepo, branch: validatedBranch, baseRef: baseRef)
+            metadata = try await createWorktree(in: standardizedRepo, branch: validatedBranch, baseRef: baseRef, targetPath: targetPath)
         } catch {
             if createdStash {
                 _ = try? await gitService.runGit(["stash", "pop"], in: standardizedRepo, logOutput: true)
@@ -274,8 +494,8 @@ public struct GitWorktreeService: Sendable {
         guard await gitService.isGitRepository(mainRepo) else {
             throw WorktreeServiceError.notAGitRepository(mainRepo)
         }
-        guard FileTreeOperations.isContained(wtPath, in: managedRootURL) else {
-            throw WorktreeServiceError.unsafePath("Worktree path '\(wtPath.path)' is outside managed root")
+        guard await isAllowedWorktreePath(wtPath, in: mainRepo) else {
+            throw WorktreeServiceError.unsafePath("Worktree path '\(wtPath.path)' is not a managed or linked worktree of '\(mainRepo.path)'")
         }
 
         let trimmedMessage = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)

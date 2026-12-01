@@ -4976,47 +4976,71 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
               let workspace = appState.workspaces.first(where: { $0.id == targetWSID }) else {
             return
         }
-        let subtitle: String
-        if let baseRef {
-            subtitle = "Создаст изолированный Git Worktree от \(String(baseRef.prefix(12))) в ~/.hammertime/wt/:"
-        } else {
-            subtitle = "Создаст изолированный Git Worktree в ~/.hammertime/wt/ и откроет терминал:"
-        }
-        guard let branchInput = HammertimeNamePrompt.run(
-            title: "Новый Git Worktree",
-            subtitle: subtitle,
-            placeholder: "wt/task",
-            confirmTitle: "Создать Worktree",
-            initialValue: "wt/task",
-            relativeTo: window
-        ) else { return }
 
-        appState.selectWorkspace(id: workspace.id)
-        appState.setWorkspaceCollapsed(workspace.id, collapsed: false)
+        let terminalDirectory: URL = {
+            if let pair = mainAreaController.activeTerminalTabAndLeaf(in: workspace),
+               let liveDir = mainAreaController.workingDirectory(forTab: pair.tabID, leafID: pair.leafID) {
+                return liveDir
+            }
+            if let activeTab = workspace.activeTab,
+               case .terminal(let session) = activeTab.kind {
+                return session.workingDirectory
+            }
+            return workspace.rootURL
+        }()
 
         let service = worktreeService
-        let repoURL = workspace.rootURL
-        let requestedBranch = branchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackRepoURL = workspace.rootURL
         Task { [weak self] in
-            do {
-                let uniqueBranch = await service.uniqueBranchName(base: requestedBranch.isEmpty ? "wt/task" : requestedBranch, in: repoURL)
-                let metadata = try await service.createWorktree(in: repoURL, branch: uniqueBranch, baseRef: baseRef)
-                await MainActor.run {
-                    guard let self,
-                          let ws = self.appState.workspaces.first(where: { $0.id == targetWSID }) else { return }
-                    self.spawnTerminalSession(
-                        in: ws,
-                        workingDirectory: metadata.worktreePath,
-                        preset: nil,
-                        manualTitle: nil,
-                        isolationMode: .worktree(metadata)
-                    )
-                    self.refreshGitState(for: ws.id)
-                    self.gitLogController.notifyGitRepositoryChanged(for: repoURL)
-                }
-            } catch {
-                await MainActor.run {
-                    self?.showGitErrorAlert(title: "Failed to Create Worktree", message: error.localizedDescription)
+            let repoURL = await service.resolveMainRepositoryRoot(for: terminalDirectory) ?? fallbackRepoURL
+            let uniqueBranch = await service.uniqueBranchName(base: "wt/task", in: repoURL)
+            let defaultDir = repoURL
+                .appendingPathComponent(GitWorktreeService.defaultRepoLocalDirectoryName, isDirectory: true)
+                .standardizedFileURL
+            let defaultTarget = (try? service.resolveRepoLocalWorktreePath(repoURL: repoURL, branch: uniqueBranch))
+                ?? defaultDir.appendingPathComponent("wt-task", isDirectory: true).standardizedFileURL
+
+            await MainActor.run {
+                guard let self else { return }
+                let sheet = WorktreePromptSheetController(
+                    mode: .create(baseRef: baseRef),
+                    repositoryRoot: repoURL,
+                    defaultBranch: uniqueBranch,
+                    defaultWorktreeDirectory: defaultDir,
+                    defaultTargetPath: defaultTarget
+                )
+                guard let req = sheet.runModal(relativeTo: self.window) else { return }
+
+                self.appState.selectWorkspace(id: targetWSID)
+                self.appState.setWorkspaceCollapsed(targetWSID, collapsed: false)
+
+                Task { [weak self] in
+                    do {
+                        let targetURL = try service.resolveCustomWorktreePath(req.rawWorktreePath, relativeTo: repoURL)
+                        let metadata = try await service.createWorktree(
+                            in: repoURL,
+                            branch: req.branch,
+                            baseRef: baseRef,
+                            targetPath: targetURL
+                        )
+                        await MainActor.run {
+                            guard let self,
+                                  let ws = self.appState.workspaces.first(where: { $0.id == targetWSID }) else { return }
+                            self.spawnTerminalSession(
+                                in: ws,
+                                workingDirectory: metadata.worktreePath,
+                                preset: nil,
+                                manualTitle: nil,
+                                isolationMode: .worktree(metadata)
+                            )
+                            self.refreshGitState(for: ws.id)
+                            self.gitLogController.notifyGitRepositoryChanged(for: repoURL)
+                        }
+                    } catch {
+                        await MainActor.run {
+                            self?.showGitErrorAlert(title: "Failed to Create Worktree", message: error.localizedDescription)
+                        }
+                    }
                 }
             }
         }
@@ -5084,48 +5108,68 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
 
+        let terminalDirectory = mainAreaController.activeWorkingDirectory(forTab: tabID) ?? work.session.workingDirectory
         let suggested = WorktreeSlugGenerator.suggestedBranchName(
             fromTitle: work.session.manualTitle ?? work.session.agentState.currentTask ?? work.session.title
         )
-        guard let branchInput = HammertimeNamePrompt.run(
-            title: "Перенести сессию в Git Worktree",
-            subtitle: "Незакоммиченные изменения (включая untracked) переедут в новый worktree; при сбое всё откатится без потерь:",
-            placeholder: suggested,
-            confirmTitle: "Перенести в Worktree",
-            initialValue: suggested,
-            relativeTo: window
-        ) else { return }
-
         let service = worktreeService
-        let repoURL = workspace.rootURL
+        let fallbackRepoURL = workspace.rootURL
+
         Task { [weak self] in
-            do {
-                let result = try await service.promoteLocalToWorktree(in: repoURL, branch: branchInput)
-                await MainActor.run {
-                    guard let self,
-                          let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) else { return }
-                    let newSession = TerminalSession(
-                        title: work.session.title,
-                        manualTitle: work.session.manualTitle ?? work.session.agentState.currentTask,
-                        workingDirectory: result.metadata.worktreePath,
-                        foregroundProcess: work.session.foregroundProcess,
-                        activity: .idle,
-                        isolationMode: .worktree(result.metadata)
-                    )
-                    var newTabID: UUID?
-                    self.appState.updateWorkspace(id: ws.id) { ctx in
-                        newTabID = ctx.openTerminal(newSession).id
+            let repoURL = await service.resolveMainRepositoryRoot(for: terminalDirectory) ?? fallbackRepoURL
+            let uniqueBranch = await service.uniqueBranchName(base: suggested, in: repoURL)
+            let defaultDir = repoURL
+                .appendingPathComponent(GitWorktreeService.defaultRepoLocalDirectoryName, isDirectory: true)
+                .standardizedFileURL
+            let defaultTarget = (try? service.resolveRepoLocalWorktreePath(repoURL: repoURL, branch: uniqueBranch))
+                ?? defaultDir.appendingPathComponent("wt-task", isDirectory: true).standardizedFileURL
+
+            await MainActor.run {
+                guard let self else { return }
+                let sheet = WorktreePromptSheetController(
+                    mode: .promote(terminalDirectory: terminalDirectory),
+                    repositoryRoot: repoURL,
+                    defaultBranch: uniqueBranch,
+                    defaultWorktreeDirectory: defaultDir,
+                    defaultTargetPath: defaultTarget
+                )
+                guard let req = sheet.runModal(relativeTo: self.window) else { return }
+
+                Task { [weak self] in
+                    do {
+                        let targetURL = try service.resolveCustomWorktreePath(req.rawWorktreePath, relativeTo: repoURL)
+                        let result = try await service.promoteLocalToWorktree(
+                            in: repoURL,
+                            branch: req.branch,
+                            targetPath: targetURL
+                        )
+                        await MainActor.run {
+                            guard let self,
+                                  let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) else { return }
+                            let newSession = TerminalSession(
+                                title: work.session.title,
+                                manualTitle: work.session.manualTitle ?? work.session.agentState.currentTask,
+                                workingDirectory: result.metadata.worktreePath,
+                                foregroundProcess: work.session.foregroundProcess,
+                                activity: .idle,
+                                isolationMode: .worktree(result.metadata)
+                            )
+                            var newTabID: UUID?
+                            self.appState.updateWorkspace(id: ws.id) { ctx in
+                                newTabID = ctx.openTerminal(newSession).id
+                            }
+                            self.syncUI()
+                            if let newTabID {
+                                self.mainAreaController.requestTerminalFocus(tabID: newTabID, leafID: newSession.id)
+                            }
+                            self.refreshGitState(for: ws.id)
+                            self.gitLogController.notifyGitRepositoryChanged(for: repoURL)
+                        }
+                    } catch {
+                        await MainActor.run {
+                            self?.showGitErrorAlert(title: "Не удалось перенести в Worktree", message: error.localizedDescription)
+                        }
                     }
-                    self.syncUI()
-                    if let newTabID {
-                        self.mainAreaController.requestTerminalFocus(tabID: newTabID, leafID: newSession.id)
-                    }
-                    self.refreshGitState(for: ws.id)
-                    self.gitLogController.notifyGitRepositoryChanged(for: repoURL)
-                }
-            } catch {
-                await MainActor.run {
-                    self?.showGitErrorAlert(title: "Не удалось перенести в Worktree", message: error.localizedDescription)
                 }
             }
         }

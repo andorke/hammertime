@@ -527,6 +527,14 @@ final class MainAreaViewController: NSViewController {
         terminalViews[tabID]?.workingDirectory(forLeaf: leafID)
     }
 
+    func activeWorkingDirectory(forTab tabID: UUID) -> URL? {
+        guard let terminalView = terminalViews[tabID],
+              let leafID = terminalView.activeLeafID else {
+            return nil
+        }
+        return terminalView.workingDirectory(forLeaf: leafID)
+    }
+
     func setInitialWorkingDirectory(_ url: URL, forTab tabID: UUID, leafID: UUID) {
         ensureTerminalView(for: tabID).setInitialWorkingDirectory(url, forLeaf: leafID)
     }

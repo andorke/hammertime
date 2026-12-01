@@ -218,4 +218,123 @@ struct GitWorktreeServiceTests {
         #expect(conflicts[0].tabID == localTab.id)
         #expect(state.worktreeSessions(forRepository: repo).count == 1)
     }
+
+    @Test("Repo-local worktree creates inside .worktrees, adds .git/info/exclude once, keeps main clean and supports remove")
+    func repoLocalWorktreeAndGitExclude() async throws {
+        let (root, repo, managedWT) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = GitWorktreeService(managedRootURL: managedWT)
+        let target1 = try service.resolveRepoLocalWorktreePath(repoURL: repo, branch: "wt/local-one")
+        #expect(target1.path.hasSuffix("/demo-repo/.worktrees/wt-local-one"))
+
+        let meta1 = try await service.createWorktree(in: repo, branch: "wt/local-one", targetPath: target1)
+        #expect(FileManager.default.fileExists(atPath: meta1.worktreePath.appendingPathComponent("README.md").path))
+
+        // .git/info/exclude has /.worktrees/ and .gitignore is untouched
+        let excludeURL = repo.appendingPathComponent(".git/info/exclude")
+        let excludeContent1 = try String(contentsOf: excludeURL, encoding: .utf8)
+        #expect(excludeContent1.contains("/.worktrees/"))
+        #expect(!FileManager.default.fileExists(atPath: repo.appendingPathComponent(".gitignore").path))
+
+        // Main checkout stays completely clean
+        let statusAfter1 = try await service.gitService.status(in: repo)
+        #expect(statusAfter1.totalChangesCount == 0)
+
+        // Second worktree inside .worktrees does not duplicate exclude entry
+        let target2 = try service.resolveRepoLocalWorktreePath(repoURL: repo, branch: "wt/local-two")
+        let meta2 = try await service.createWorktree(in: repo, branch: "wt/local-two", targetPath: target2)
+        let excludeContent2 = try String(contentsOf: excludeURL, encoding: .utf8)
+        let occurrences = excludeContent2.components(separatedBy: "/.worktrees/").count - 1
+        #expect(occurrences == 1)
+
+        // Removing repo-local worktrees succeeds, while unrelated directory is rejected
+        try await service.removeWorktree(in: repo, worktreePath: meta1.worktreePath, force: false, deleteBranch: "wt/local-one")
+        try await service.removeWorktree(in: repo, worktreePath: meta2.worktreePath, force: false, deleteBranch: "wt/local-two")
+        let afterRemove = try await service.listWorktrees(in: repo)
+        #expect(afterRemove.count == 1)
+
+        let unrelatedDir = root.appendingPathComponent("unrelated-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+        await #expect(throws: WorktreeServiceError.self) {
+            try await service.removeWorktree(in: repo, worktreePath: unrelatedDir, force: true)
+        }
+    }
+
+    @Test("Custom target path inside repo subdir excludes exact path only without hiding sibling files")
+    func customPathInsideSubdirExcludesExactPathOnly() async throws {
+        let (root, repo, managedWT) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = GitWorktreeService(managedRootURL: managedWT)
+        let customTarget = try service.resolveCustomWorktreePath("nested/my-wt", relativeTo: repo)
+        let meta = try await service.createWorktree(in: repo, branch: "wt/nested", targetPath: customTarget)
+        #expect(FileManager.default.fileExists(atPath: meta.worktreePath.appendingPathComponent("README.md").path))
+
+        let excludeContent = try String(contentsOf: repo.appendingPathComponent(".git/info/exclude"), encoding: .utf8)
+        #expect(excludeContent.contains("/nested/my-wt/"))
+        #expect(!excludeContent.split(separator: "\n").contains("/nested/"))
+
+        // Sibling untracked file inside nested/ must still be visible in git status
+        try "visible\n".write(to: repo.appendingPathComponent("nested/keep.txt"), atomically: true, encoding: .utf8)
+        let status = try await service.gitService.status(in: repo)
+        #expect(status.untrackedEntries.contains { $0.path == "nested/keep.txt" })
+    }
+
+    @Test("promoteLocalToWorktree and squashAndMergeWorktree work end-to-end with repo-local target path")
+    func promoteAndSquashWithRepoLocalTarget() async throws {
+        let (root, repo, managedWT) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = GitWorktreeService(managedRootURL: managedWT)
+        try "hello\nrepo-local edit\n".write(to: repo.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+        try "scratch\n".write(to: repo.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+
+        let target = try service.resolveRepoLocalWorktreePath(repoURL: repo, branch: "wt/local-promote")
+        let promoted = try await service.promoteLocalToWorktree(in: repo, branch: "wt/local-promote", targetPath: target)
+        #expect(promoted.transferredLocalChanges == true)
+        #expect(promoted.metadata.worktreePath.resolvingSymlinksInPath().path == target.resolvingSymlinksInPath().path)
+        #expect(FileManager.default.fileExists(atPath: promoted.metadata.worktreePath.appendingPathComponent("notes.txt").path))
+
+        // Main checkout is clean (and .worktrees/ is excluded)
+        let mainStatus = try await service.gitService.status(in: repo)
+        #expect(mainStatus.totalChangesCount == 0)
+
+        // Commit inside worktree and squash-merge back into main
+        let squashResult = try await service.squashAndMergeWorktree(
+            metadata: promoted.metadata,
+            commitMessage: "feat: promote local worktree",
+            commitDirtyWorktreeFirst: true,
+            deleteBranchAfterMerge: true
+        )
+        #expect(squashResult.targetBranch == "main")
+        #expect(!squashResult.commitHash.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: promoted.metadata.worktreePath.path))
+        #expect(FileManager.default.fileExists(atPath: repo.appendingPathComponent("notes.txt").path))
+    }
+
+    @Test("Unsafe custom worktree targets are rejected and repository root resolves from subdirectory")
+    func unsafeTargetsAndRepoRootResolution() async throws {
+        let (root, repo, managedWT) = try makeTempRepo()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = GitWorktreeService(managedRootURL: managedWT)
+        let subdir = repo.appendingPathComponent("Sources/Sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: true)
+
+        let resolvedRoot = await service.resolveRepositoryRoot(for: subdir)
+        #expect(resolvedRoot?.resolvingSymlinksInPath().path == repo.resolvingSymlinksInPath().path)
+
+        let unsafeTargets: [URL] = [
+            repo,
+            root,
+            repo.appendingPathComponent(".git/bad-wt", isDirectory: true),
+            FileManager.default.homeDirectoryForCurrentUser,
+        ]
+        for badTarget in unsafeTargets {
+            await #expect(throws: WorktreeServiceError.self) {
+                _ = try await service.createWorktree(in: repo, branch: "wt/unsafe-\(UUID().uuidString.prefix(4))", targetPath: badTarget)
+            }
+        }
+    }
 }
