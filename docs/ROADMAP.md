@@ -1,4 +1,4 @@
-# Phasm Roadmap
+# Hammertime Roadmap
 
 Planned capabilities building on the core AIDE architecture (native macOS AppKit + `libghostty` + `STTextView` + Git diff), keeping the zero-LSP, low-overhead design.
 
@@ -8,9 +8,9 @@ Planned capabilities building on the core AIDE architecture (native macOS AppKit
 
 Foundation layer for agent observability, notifications, and lightweight extensions.
 
-- **Control Socket & CLI (`phasm.sock` / `phasm`)**:
-  - Local Unix domain socket started by Phasm; every spawned terminal receives `PHASM_SOCKET` and `PHASM_SESSION_ID` in its environment.
-  - CLI entrypoint (`phasm open <path[:line]>`, `phasm diff <path>`, `phasm status`, `phasm notify`) for scripts, hooks, and agents.
+- **Control Socket & CLI (`hammertime.sock` / `hammer`)**:
+  - Local Unix domain socket started by Hammertime; every spawned terminal receives `HAMMERTIME_SOCKET`, `HAMMERTIME_SESSION_ID`, and `HAMMERTIME_WORKSPACE_ID` in its environment.
+  - CLI entrypoint (`hammer open <path[:line]>`, `hammer diff <path>`, `hammer event`, `hammer hook <claude|agy|codex>`, `hammer install-hooks`, `hammer notify`) for scripts, hooks, and agents.
 - **Agent Event Reporting**:
   - Lightweight hook/event adapters for CLI agents (Claude Code hooks, Codex, Antigravity, OpenCode) pushing structured events (`task_started`, `subagent_spawned`, `subagent_finished`, `needs_approval`, `idle`, `error`, usage/duration).
 - **Rich `Terminal Works` UI**:
@@ -39,7 +39,7 @@ Tight feedback loop between diff/code inspection and CLI agents.
 Parallel, conflict-free agent execution inside the same repository.
 
 - **One-Click Worktree Launch**:
-  - `+ Add ▾` -> **New Agent in Worktree** creates an isolated worktree outside the repo tree (e.g. `~/.local/share/phasm/worktrees/<repo>/<branch>`) and starts the chosen `AgentPreset` there.
+  - `+ Add ▾` -> **New Agent in Worktree** creates an isolated worktree outside the repo tree (e.g. `~/.local/share/hammertime/worktrees/<repo>/<branch>`) and starts the chosen `AgentPreset` there.
 - **Hierarchical Workspace Sidebar**:
   - Display active worktrees nested under their parent `WorkspaceContext`.
 - **Worktree Lifecycle Actions**:
@@ -51,11 +51,11 @@ Parallel, conflict-free agent execution inside the same repository.
 
 - **Themes**:
   - Auto-sync color palette from `~/.config/ghostty/config` (matching terminal and editor out of the box).
-  - Built-in theme presets configurable via `config.toml`.
+  - Built-in theme presets (`islands-dark`, `islands-light`, `hammer-forge`, and classic themes) configurable via `config.toml`.
 - **Syntax Coverage**:
   - Expand Tree-sitter language grammars beyond the initial bundled set in `STPluginNeon`.
 - **CLI Auto-Formatters**:
-  - Zero-LSP `[[formatters]]` configuration in `config.toml` / `.phasm.toml` mapping extensions to external CLI formatters (`swift-format`, `biome`, `prettier`, `ruff`, `rustfmt`, etc.).
+  - Zero-LSP `[[formatters]]` configuration in `config.toml` / `.hammertime.toml` mapping extensions to external CLI formatters (`swift-format`, `biome`, `prettier`, `ruff`, `rustfmt`, etc.).
   - Run on save or via shortcut over stdin/stdout while respecting `AgentChangeTracker` suppression.
 - **Gutter Git-Diff & Code Editing Ergonomics**:
   - Live gutter diff markers (added / modified / deleted) in `STTextView` synced with git and agent edits.
@@ -67,7 +67,7 @@ Parallel, conflict-free agent execution inside the same repository.
 
 Extensible workflow without an embedded JS/WASM runtime.
 
-- **Plugin Manifests** (`~/.config/phasm/plugins/<name>/plugin.toml`):
+- **Plugin Manifests** (`~/.config/hammertime/plugins/<name>/plugin.toml`):
   - **Agent Adapters**: declare custom CLI agents and their hook/status integration for `Terminal Works`.
-  - **Custom Actions**: context menu / command palette actions invoked with `PHASM_FILE`, `PHASM_LINE`, `PHASM_SELECTION`, `PHASM_WORKSPACE`, and `PHASM_SOCKET`.
+  - **Custom Actions**: context menu / command palette actions invoked with `HAMMERTIME_FILE`, `HAMMERTIME_LINE`, `HAMMERTIME_SELECTION`, `HAMMERTIME_WORKSPACE`, `HAMMERTIME_SOCKET`, and `HAMMERTIME_PLUGIN_DIR`.
   - **External Formatters & Themes**: packaged using the same config primitives.

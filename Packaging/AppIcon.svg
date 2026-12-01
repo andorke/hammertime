@@ -1,23 +1,47 @@
-<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
-<mask id="mask0_16_64" style="mask-type:luminance" maskUnits="userSpaceOnUse" x="55" y="55" width="914" height="914">
-<path d="M285 55H739C891 55 969 133 969 285V739C969 891 891 969 739 969H285C133 969 55 891 55 739V285C55 133 133 55 285 55Z" fill="white"/>
-</mask>
-<g mask="url(#mask0_16_64)">
-<path d="M55 55H969V969H55V55Z" fill="url(#paint0_linear_16_64)"/>
-<path d="M-456.913 1730.76L936.436 -981.558L1920.09 -179.2L-456.913 1730.76Z" fill="url(#paint1_linear_16_64)"/>
-</g>
-<rect x="216" y="216" width="592" height="592" rx="64" fill="black"/>
-<path d="M514.853 312C594.984 312 654.568 371.585 654.568 443.497C654.568 507.191 620.667 543.148 558 549.311C523.071 552.393 499.443 562.667 505.607 597.596C512.798 634.579 542.59 666.426 592.929 690.055C605.257 697.246 600.12 712.656 584.71 711.628C463.486 704.437 370 618.142 370 470.208C370 377.749 433.694 312 514.853 312ZM555.349 423.978C555.349 436.79 565.735 447.176 578.547 447.176C591.358 447.176 601.744 436.79 601.744 423.978C601.744 411.166 591.358 400.781 578.547 400.781C565.735 400.781 555.349 411.166 555.349 423.978ZM458.781 421.924C458.781 434.735 469.167 445.121 481.978 445.121C494.79 445.121 505.176 434.735 505.176 421.924C505.176 409.112 494.79 398.726 481.978 398.726C469.167 398.726 458.781 409.112 458.781 421.924Z" fill-rule="evenodd" clip-rule="evenodd" fill="white"/>
-<defs>
-<linearGradient id="paint0_linear_16_64" x1="44" y1="265" x2="686.5" y2="1002" gradientUnits="userSpaceOnUse">
-<stop stop-color="#FC7323"/>
-<stop offset="0.349928" stop-color="#FC2757"/>
-<stop offset="0.620192" stop-color="#FC2757"/>
-<stop offset="1" stop-color="#FC7323"/>
-</linearGradient>
-<linearGradient id="paint1_linear_16_64" x1="1112.92" y1="-178.393" x2="493.326" y2="507.219" gradientUnits="userSpaceOnUse">
-<stop stop-color="#0080FF"/>
-<stop offset="1" stop-color="#FC2757"/>
-</linearGradient>
-</defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <clipPath id="sq_ht1"><path d="M285 55H739C891 55 969 133 969 285V739C969 891 891 969 739 969H285C133 969 55 891 55 739V285C55 133 133 55 285 55Z"/></clipPath>
+    <radialGradient id="ht1_bg_l" cx="24%" cy="38%" r="55%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ht1_bg_r" cx="78%" cy="40%" r="55%">
+      <stop offset="0%" stop-color="#F43F5E" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#F43F5E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ht1_left" x1="184" y1="210" x2="500" y2="570" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="45%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="ht1_right" x1="524" y1="210" x2="840" y2="570" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDA4AF"/>
+      <stop offset="45%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="ht1_shaft" x1="512" y1="530" x2="512" y2="854" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#sq_ht1)">
+    <!-- Deep Obsidian Canvas -->
+    <rect x="55" y="55" width="914" height="914" fill="#08090D"/>
+    <rect x="55" y="55" width="914" height="914" fill="url(#ht1_bg_l)"/>
+    <rect x="55" y="55" width="914" height="914" fill="url(#ht1_bg_r)"/>
+
+    <!-- SHAPE 1: Bold Tapered Handle (Clean Monolith) -->
+    <path d="M446 544H578L562 802C560 832 539 852 512 852C485 852 464 832 462 802L446 544Z" fill="url(#ht1_shaft)"/>
+
+    <!-- SHAPE 2: Left Bifrost Facet of Hammerhead (split cleanly by negative-space lightning bolt) -->
+    <path d="M254 206H516L458 378H518L470 538H254L186 470V274L254 206Z" fill="url(#ht1_left)"/>
+
+    <!-- SHAPE 3: Right Bifrost Facet of Hammerhead (separated by razor-sharp negative-space bolt) -->
+    <path d="M564 206H770L838 274V470L770 538H518L578 366H516L564 206Z" fill="url(#ht1_right)"/>
+
+    <!-- Subtle Specular Top Crown Sheen across both halves -->
+    <path d="M254 206H516L502 246H272L218 298V274L254 206Z" fill="#FFFFFF" fill-opacity="0.34"/>
+    <path d="M564 206H770L806 274V298L752 246H552L564 206Z" fill="#FFFFFF" fill-opacity="0.34"/>
+  </g>
+  <path d="M285 55H739C891 55 969 133 969 285V739C969 891 891 969 739 969H285C133 969 55 891 55 739V285C55 133 133 55 285 55Z" stroke="rgba(255,255,255,0.14)" stroke-width="10"/>
 </svg>

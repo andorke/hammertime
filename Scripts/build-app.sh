@@ -9,7 +9,7 @@ DEV=0
 INSTALL=1
 INSTALL_EXPLICIT=0
 OUT_DIR="$REPO_ROOT/dist"
-USE_XCODEBUILD="${PHASM_USE_XCODEBUILD:-auto}"
+USE_XCODEBUILD="${HAMMERTIME_USE_XCODEBUILD:-auto}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -92,7 +92,7 @@ if [[ "$BUILD_TOOL" == "xcodebuild" ]]; then
     DESTINATION="platform=macOS,arch=$ARCH"
 
     xcodebuild \
-        -scheme PhasmApp \
+        -scheme HammertimeApp \
         -configuration "$XCODE_CONFIG" \
         -destination "$DESTINATION" \
         -derivedDataPath "$DERIVED_DATA_DIR" \
@@ -100,7 +100,7 @@ if [[ "$BUILD_TOOL" == "xcodebuild" ]]; then
         build
 
     xcodebuild \
-        -scheme phasm \
+        -scheme hammer \
         -configuration "$XCODE_CONFIG" \
         -destination "$DESTINATION" \
         -derivedDataPath "$DERIVED_DATA_DIR" \
@@ -114,9 +114,9 @@ else
 fi
 
 if [[ "$DEV" -eq 1 ]]; then
-    APP_NAME="Phasm-Dev.app"
+    APP_NAME="Hammertime-Dev.app"
 else
-    APP_NAME="Phasm.app"
+    APP_NAME="Hammertime.app"
 fi
 
 APP_BUNDLE="$OUT_DIR/$APP_NAME"
@@ -127,13 +127,13 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$BIN_DIR/PhasmApp" "$MACOS_DIR/PhasmApp"
-cp "$BIN_DIR/phasm" "$MACOS_DIR/phasm"
+cp "$BIN_DIR/HammertimeApp" "$MACOS_DIR/HammertimeApp"
+cp "$BIN_DIR/hammer" "$MACOS_DIR/hammer"
 cp "$REPO_ROOT/Packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
 if [[ "$DEV" -eq 1 ]]; then
-    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.phasm.app.dev" "$CONTENTS_DIR/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Phasm Dev" "$CONTENTS_DIR/Info.plist"
-    /usr/libexec/PlistBuddy -c "Set :CFBundleName Phasm Dev" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.hammertime.app.dev" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Hammertime Dev" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName Hammertime Dev" "$CONTENTS_DIR/Info.plist"
 fi
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
@@ -143,10 +143,18 @@ for bundle in "$BIN_DIR"/*.bundle; do
 done
 shopt -u nullglob
 
+if [[ ! -d "$RESOURCES_DIR/Hammertime_HammertimeApp.bundle" ]]; then
+    echo "error: expected resource bundle Hammertime_HammertimeApp.bundle not found in $RESOURCES_DIR" >&2
+    exit 1
+fi
+
+ICON_SVG="$REPO_ROOT/Packaging/AppIcon.svg"
 ICON_PNG="$REPO_ROOT/Packaging/AppIcon.png"
 ICON_ICNS="$REPO_ROOT/Packaging/AppIcon.icns"
 
-if [[ -f "$ICON_PNG" ]] && [[ ! -f "$ICON_ICNS" || "$ICON_PNG" -nt "$ICON_ICNS" ]]; then
+if [[ -f "$ICON_SVG" ]] && [[ ! -f "$ICON_PNG" || "$ICON_SVG" -nt "$ICON_PNG" || ! -f "$ICON_ICNS" || "$ICON_SVG" -nt "$ICON_ICNS" ]]; then
+    "$SCRIPT_DIR/make-icns.sh" "$ICON_SVG" "$ICON_ICNS"
+elif [[ -f "$ICON_PNG" ]] && [[ ! -f "$ICON_ICNS" || "$ICON_PNG" -nt "$ICON_ICNS" ]]; then
     "$SCRIPT_DIR/make-icns.sh" "$ICON_PNG" "$ICON_ICNS"
 fi
 
@@ -154,7 +162,7 @@ if [[ -f "$ICON_ICNS" ]]; then
     cp "$ICON_ICNS" "$RESOURCES_DIR/AppIcon.icns"
 else
     /usr/libexec/PlistBuddy -c "Delete :CFBundleIconFile" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
-    echo "note: no app icon found; place Packaging/AppIcon.png or Packaging/AppIcon.icns and rebuild to include an icon"
+    echo "note: no app icon found; place Packaging/AppIcon.svg, Packaging/AppIcon.png, or Packaging/AppIcon.icns and rebuild to include an icon"
 fi
 
 chmod -R u+w "$APP_BUNDLE"

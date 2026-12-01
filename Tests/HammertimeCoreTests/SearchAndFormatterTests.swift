@@ -1,0 +1,247 @@
+import Foundation
+import Testing
+@testable import HammertimeCore
+
+@Suite("SearchAndFormatterTests")
+struct SearchAndFormatterTests {
+    private func makeTempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hammertime-search-fmt-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @Test("CLIFormatterService reliably captures stdout from fast-exiting formatter and caches login shell PATH")
+    func formatterCapturesStdoutAndCachesLoginShellPath() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fileURL = root.appendingPathComponent("sample.txt")
+        let formatter = FormatterPreset(
+            id: "fast-cat",
+            name: "Fast Cat",
+            extensions: ["txt"],
+            command: "/bin/cat"
+        )
+
+        for index in 0..<25 {
+            let input = "formatted-line-\(index)\n"
+            let output = try await CLIFormatterService.format(
+                text: input,
+                fileURL: fileURL,
+                workspaceRoot: root,
+                formatter: formatter
+            )
+            #expect(output == input)
+        }
+
+        // Verify login shell PATH lookup is cached across calls
+        let binDir = root.appendingPathComponent("custom-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let toolURL = binDir.appendingPathComponent("my-cached-tool")
+        try "#!/bin/sh\necho ok\n".write(to: toolURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: toolURL.path)
+
+        let counterURL = root.appendingPathComponent("shell-invocations.txt")
+        let fakeShellURL = root.appendingPathComponent("fake-shell.sh")
+        try """
+        #!/bin/sh
+        echo hit >> "\(counterURL.path)"
+        printf %s "\(binDir.path)"
+        """.write(to: fakeShellURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeShellURL.path)
+
+        let env = [
+            "SHELL": fakeShellURL.path,
+            "PATH": "",
+            "HOME": root.path,
+        ]
+
+        let first = CLIFormatterService.resolveExecutable(
+            command: "my-cached-tool",
+            workspaceRoot: root,
+            environment: env
+        )
+        let second = CLIFormatterService.resolveExecutable(
+            command: "my-cached-tool",
+            workspaceRoot: root,
+            environment: env
+        )
+        #expect(first?.path == toolURL.standardizedFileURL.path)
+        #expect(second?.path == toolURL.standardizedFileURL.path)
+
+        let countText = try String(contentsOf: counterURL, encoding: .utf8)
+        let invocations = countText.split(whereSeparator: \.isNewline).count
+        #expect(invocations == 1)
+
+        // Verify login shell timeout returns nil promptly without hanging
+        let slowShellURL = root.appendingPathComponent("slow-shell.sh")
+        try "#!/bin/sh\nsleep 5\n".write(to: slowShellURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: slowShellURL.path)
+
+        let start = Date()
+        let timedOutPath = CLIFormatterService.defaultLoginShellPath(
+            environment: ["SHELL": slowShellURL.path, "HOME": root.path],
+            timeout: 0.2
+        )
+        #expect(timedOutPath == nil)
+        #expect(Date().timeIntervalSince(start) < 2.0)
+    }
+
+    @Test("RipgrepJSONParser computes UTF-16 column after multi-byte characters and RipgrepSearchService handles launch error without hanging")
+    func ripgrepComputesUTF16ColumnAndHandlesLaunchError() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // "привет " = 13 UTF-8 bytes, 7 UTF-16 code units -> 1-based column 8
+        // "🚀 " = 5 UTF-8 bytes, 3 UTF-16 code units -> 1-based column 4
+        let jsonOutput = """
+        {"type":"match","data":{"path":{"text":"src/cyrillic.txt"},"lines":{"text":"привет world\\n"},"line_number":3,"submatches":[{"start":13}]}}
+        {"type":"match","data":{"path":{"text":"src/emoji.txt"},"lines":{"text":"🚀 foo\\n"},"line_number":7,"submatches":[{"start":5}]}}
+        """
+
+        let matches = RipgrepJSONParser.parse(output: jsonOutput, rootURL: root)
+        #expect(matches.count == 2)
+        #expect(matches[0].line == 3)
+        #expect(matches[0].column == 8)
+        #expect(matches[1].line == 7)
+        #expect(matches[1].column == 4)
+
+        let service = RipgrepSearchService(executableURL: root.appendingPathComponent("nonexistent-rg"))
+        var threw = false
+        do {
+            _ = try await service.search(query: "hello", in: root)
+        } catch {
+            threw = true
+        }
+        #expect(threw)
+    }
+
+    private func runGit(_ arguments: [String], in directory: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    @Test("RipgrepSearchService falls back to git grep when rg is unavailable")
+    func gitGrepFallbackWhenRipgrepUnavailable() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try runGit(["init"], in: root)
+        try runGit(["config", "user.name", "Test User"], in: root)
+        try runGit(["config", "user.email", "test@example.com"], in: root)
+
+        try "ignored.txt\n".write(to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        try "Needle in ignored file\n".write(to: root.appendingPathComponent("ignored.txt"), atomically: true, encoding: .utf8)
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try "first line\nпривет Needle\n🚀 foo [unclosed\n".write(
+            to: srcDir.appendingPathComponent("tracked.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let ignoredDir = root.appendingPathComponent("node_modules", isDirectory: true)
+        try FileManager.default.createDirectory(at: ignoredDir, withIntermediateDirectories: true)
+        try "Needle in node_modules\n".write(
+            to: ignoredDir.appendingPathComponent("dep.js"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        try runGit(["add", ".gitignore", "src/tracked.txt"], in: root)
+        try runGit(["commit", "-m", "initial"], in: root)
+
+        try "untracked needle here\n".write(
+            to: srcDir.appendingPathComponent("untracked.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let service = RipgrepSearchService(ripgrepExecutableProvider: { nil })
+
+        let smartCaseLower = try await service.search(query: "needle", in: root)
+        let lowerPaths = Set(smartCaseLower.map(\.relativePath))
+        #expect(lowerPaths == Set(["src/tracked.txt", "src/untracked.txt"]))
+        let trackedMatch = try #require(smartCaseLower.first { $0.relativePath == "src/tracked.txt" })
+        #expect(trackedMatch.line == 2)
+        #expect(trackedMatch.column == 8)
+
+        let smartCaseUpper = try await service.search(query: "Needle", in: root)
+        #expect(smartCaseUpper.count == 1)
+        #expect(smartCaseUpper[0].relativePath == "src/tracked.txt")
+
+        let emojiMatches = try await service.search(query: "foo", in: root)
+        #expect(emojiMatches.count == 1)
+        #expect(emojiMatches[0].line == 3)
+        #expect(emojiMatches[0].column == 4)
+
+        let literalFallback = try await service.search(query: "[unclosed", in: root)
+        #expect(literalFallback.count == 1)
+        #expect(literalFallback[0].relativePath == "src/tracked.txt")
+        #expect(literalFallback[0].line == 3)
+
+        let noMatches = try await service.search(query: "does_not_exist_anywhere", in: root)
+        #expect(noMatches.isEmpty)
+    }
+
+    @Test("RipgrepSearchService falls back to native Swift search when neither rg nor git grep is available")
+    func nativeSwiftFallbackInNonGitDirectory() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let srcDir = root.appendingPathComponent("src", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try "alpha\nпривет Needle\n🚀 needle [broken\nneedle three\n".write(
+            to: srcDir.appendingPathComponent("notes.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let buildDir = root.appendingPathComponent(".build", isDirectory: true)
+        try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        try "needle inside build\n".write(
+            to: buildDir.appendingPathComponent("artifact.txt"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let binaryData = Data([0x6E, 0x65, 0x65, 0x64, 0x6C, 0x65, 0x00, 0xFF])
+        try binaryData.write(to: srcDir.appendingPathComponent("blob.bin"))
+
+        let largeData = Data(repeating: 0x61, count: 1_100_000) + Data("needle".utf8)
+        try largeData.write(to: srcDir.appendingPathComponent("large.txt"))
+
+        let service = RipgrepSearchService(ripgrepExecutableProvider: { nil })
+
+        let allLower = try await service.search(query: "needle", in: root)
+        #expect(allLower.count == 3)
+        #expect(allLower.allSatisfy { $0.relativePath == "src/notes.txt" })
+        #expect(allLower[0].line == 2)
+        #expect(allLower[0].column == 8)
+        #expect(allLower[1].line == 3)
+        #expect(allLower[1].column == 4)
+        #expect(allLower[2].line == 4)
+        #expect(allLower[2].column == 1)
+
+        let upperOnly = try await service.search(query: "Needle", in: root)
+        #expect(upperOnly.count == 1)
+        #expect(upperOnly[0].line == 2)
+        #expect(upperOnly[0].column == 8)
+
+        let capped = try await service.search(query: "needle", in: root, maxResults: 2)
+        #expect(capped.count == 2)
+
+        let invalidRegex = try await service.search(query: "[broken", in: root)
+        #expect(invalidRegex.count == 1)
+        #expect(invalidRegex[0].line == 3)
+    }
+}

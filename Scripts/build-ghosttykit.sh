@@ -12,7 +12,7 @@ GHOSTTY_SRC="${GHOSTTY_SRC:-$ROOT_DIR/Vendor/ghostty}"
 OUTPUT_DIR="$ROOT_DIR/Vendor"
 XCFRAMEWORK_OUT="$OUTPUT_DIR/GhosttyKit.xcframework"
 
-echo "Phasm GhosttyKit build helper"
+echo "Hammertime GhosttyKit build helper"
 echo "  Expected source: $GHOSTTY_SRC"
 echo "  Expected output: $XCFRAMEWORK_OUT"
 echo ""

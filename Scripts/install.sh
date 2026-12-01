@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="yushman/phasm"
-INSTALL_DIR="${PHASM_INSTALL_DIR:-}"
-VERSION="${PHASM_VERSION:-}"
+REPO="andorke/hammertime"
+INSTALL_DIR="${HAMMERTIME_INSTALL_DIR:-}"
+VERSION="${HAMMERTIME_VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -35,23 +35,23 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "error: Phasm requires macOS" >&2
+    echo "error: Hammertime requires macOS" >&2
     exit 1
 fi
 
 if [[ "$(uname -m)" != "arm64" ]]; then
-    echo "error: Phasm requires Apple Silicon (arm64)" >&2
+    echo "error: Hammertime requires Apple Silicon (arm64)" >&2
     exit 1
 fi
 
 MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
 if [[ -n "$MACOS_MAJOR" && "$MACOS_MAJOR" -lt 15 ]]; then
-    echo "error: Phasm requires macOS 15.0 or later (found $(sw_vers -productVersion))" >&2
+    echo "error: Hammertime requires macOS 15.0 or later (found $(sw_vers -productVersion))" >&2
     exit 1
 fi
 
 if [[ -z "$VERSION" ]]; then
-    echo "Checking latest Phasm release..."
+    echo "Checking latest Hammertime release..."
     TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
         | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
         | head -n 1)"
@@ -64,7 +64,7 @@ else
     TAG="v${VERSION}"
 fi
 
-ARCHIVE="Phasm-${VERSION}-arm64.zip"
+ARCHIVE="Hammertime-${VERSION}-arm64.zip"
 BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
 TMP_DIR="$(mktemp -d)"
@@ -77,29 +77,29 @@ curl -fsSL "${BASE_URL}/${ARCHIVE}.sha256" -o "${TMP_DIR}/${ARCHIVE}.sha256"
 echo "Verifying SHA-256 checksum..."
 (cd "$TMP_DIR" && shasum -a 256 -c "${ARCHIVE}.sha256")
 
-echo "Extracting Phasm.app..."
+echo "Extracting Hammertime.app..."
 ditto -x -k "${TMP_DIR}/${ARCHIVE}" "${TMP_DIR}/extracted"
 
-APP_SRC="${TMP_DIR}/extracted/Phasm.app"
+APP_SRC="${TMP_DIR}/extracted/Hammertime.app"
 if [[ ! -d "$APP_SRC" ]]; then
-    echo "error: Phasm.app not found inside archive" >&2
+    echo "error: Hammertime.app not found inside archive" >&2
     exit 1
 fi
 
 if [[ -z "$INSTALL_DIR" ]]; then
-    if [[ -w "/Applications" && ( ! -e "/Applications/Phasm.app" || -w "/Applications/Phasm.app" ) ]]; then
+    if [[ -w "/Applications" && ( ! -e "/Applications/Hammertime.app" || -w "/Applications/Hammertime.app" ) ]]; then
         INSTALL_DIR="/Applications"
     else
         INSTALL_DIR="${HOME}/Applications"
     fi
 fi
 
-TARGET_APP="${INSTALL_DIR}/Phasm.app"
+TARGET_APP="${INSTALL_DIR}/Hammertime.app"
 mkdir -p "$INSTALL_DIR"
 
 rm -rf "$TARGET_APP"
 ditto "$APP_SRC" "$TARGET_APP"
 xattr -cr "$TARGET_APP" 2>/dev/null || true
 
-echo "Installed Phasm ${VERSION} to ${TARGET_APP}"
+echo "Installed Hammertime ${VERSION} to ${TARGET_APP}"
 echo "Launch with: open \"${TARGET_APP}\""

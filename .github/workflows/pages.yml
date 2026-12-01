@@ -34,10 +34,10 @@ jobs:
           cp Packaging/AppIcon.svg _site/assets/app-icon.svg
           cp Packaging/AppIcon.png _site/assets/app-icon.png
           cp docs/assets/screenshot.png _site/assets/screenshot.png
-          cp Sources/PhasmApp/Resources/Onboarding/workspaces-terminal-works.png _site/assets/workspaces-terminal-works.png
-          cp Sources/PhasmApp/Resources/Onboarding/unified-tabs.png _site/assets/unified-tabs.png
-          cp Sources/PhasmApp/Resources/Onboarding/agent-hooks.png _site/assets/agent-hooks.png
-          cp Sources/PhasmApp/Resources/Onboarding/git-inline-review.png _site/assets/git-inline-review.png
+          cp Sources/HammertimeApp/Resources/Onboarding/workspaces-terminal-works.png _site/assets/workspaces-terminal-works.png
+          cp Sources/HammertimeApp/Resources/Onboarding/unified-tabs.png _site/assets/unified-tabs.png
+          cp Sources/HammertimeApp/Resources/Onboarding/agent-hooks.png _site/assets/agent-hooks.png
+          cp Sources/HammertimeApp/Resources/Onboarding/git-inline-review.png _site/assets/git-inline-review.png
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

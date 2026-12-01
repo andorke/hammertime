@@ -1,5 +1,5 @@
 (() => {
-  const STORAGE_KEY = "phasm-theme";
+  const STORAGE_KEY = "hammertime-theme";
   const root = document.documentElement;
 
   const setTheme = (theme) => {

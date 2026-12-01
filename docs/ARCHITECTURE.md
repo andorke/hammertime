@@ -1,14 +1,14 @@
-# Phasm Architecture Specification
+# Hammertime Architecture Specification
 
 > Current baseline: **v0.4.6** (`Package.swift` / `Packaging/Info.plist`).
 > For detailed per-module invariants and behavioral contracts, see:
-> [Sources/PhasmCore/AGENTS.md](../Sources/PhasmCore/AGENTS.md),
-> [Sources/PhasmApp/AGENTS.md](../Sources/PhasmApp/AGENTS.md),
-> [Sources/PhasmCLI/AGENTS.md](../Sources/PhasmCLI/AGENTS.md).
+> [Sources/HammertimeCore/AGENTS.md](../Sources/HammertimeCore/AGENTS.md),
+> [Sources/HammertimeApp/AGENTS.md](../Sources/HammertimeApp/AGENTS.md),
+> [Sources/HammertimeCLI/AGENTS.md](../Sources/HammertimeCLI/AGENTS.md).
 
 ## 1. Purpose & Positioning
 
-**Phasm** is a lightweight, open-source, native macOS 15+ **AIDE (Agentic Integrated Development Environment)** licensed under **MIT**.
+**Hammertime** is a lightweight, open-source, native macOS 15+ **AIDE (Agentic Integrated Development Environment)** licensed under **MIT**.
 
 It is designed around **CLI AI agents** (Claude Code, Codex, Antigravity, OpenCode, and custom CLI runners) while preserving **JetBrains IDEA-like ergonomics** for keyboard navigation, file operations, Git workflows, and inline diff review—without Electron, WebViews, or heavy LSP indexing.
 
@@ -25,18 +25,18 @@ Core principles:
 
 | Target | Product | Responsibility | Dependencies |
 | --- | --- | --- | --- |
-| `PhasmCore` | Library `PhasmCore` | Pure Swift/Foundation domain state, Git, search, config/plugins/themes, control socket protocol, hook parsers, file operations | Apple Foundation/Darwin only |
-| `PhasmApp` | Executable `PhasmApp` | AppKit UI, windows/panes/HUD panels, embedded Ghostty terminal, `STTextView` editor, macOS notifications & LaunchServices | `PhasmCore`, `GhosttyTerminal`, `STTextView`, `STTextView-Plugin-Neon` |
-| `PhasmCLI` | Executable `phasm` | CLI bridge for agent lifecycle events, hook adapters (`claude`, `agy`, `codex`), hook installers, and workspace commands (`open`, `diff`, `notify`) | `PhasmCore` |
-| `PhasmCoreTests` | Test target | Unit and integration tests on Swift Testing (`import Testing`, 13 suites) | `PhasmCore` |
+| `HammertimeCore` | Library `HammertimeCore` | Pure Swift/Foundation domain state, Git, search, config/plugins/themes, control socket protocol, hook parsers, file operations | Apple Foundation/Darwin only |
+| `HammertimeApp` | Executable `HammertimeApp` | AppKit UI, DesignSystem (`HT*`), windows/panes/HUD panels, embedded Ghostty terminal, `STTextView` editor, macOS notifications & LaunchServices | `HammertimeCore`, `GhosttyTerminal`, `STTextView`, `STTextView-Plugin-Neon` |
+| `HammertimeCLI` | Executable `hammer` | CLI bridge for agent lifecycle events, hook adapters (`claude`, `agy`, `codex`), hook installers, and workspace commands (`open`, `diff`, `notify`) | `HammertimeCore` |
+| `HammertimeCoreTests` | Test target | Unit and integration tests on Swift Testing (`import Testing`, 13 suites) | `HammertimeCore` |
 
-All external dependencies are scoped strictly to `PhasmApp`, keeping `PhasmCore` and `PhasmCLI` free of AppKit and third-party packages:
+All external dependencies are scoped strictly to `HammertimeApp`, keeping `HammertimeCore` and `HammertimeCLI` free of AppKit and third-party packages:
 - **`Vendor/libghostty-spm`** (vendored local SwiftPM wrapper exposing `GhosttyTerminal`, `GhosttyKit`, `ShellCraftKit`, `GhosttyTheme`): wraps the `GhosttyKit.xcframework` binary (`upstream.0538f7535be0`) and `MSDisplayLink` (`2.2.1`), exposing direct viewport text reads (`ghostty_surface_read_text`) for `Cmd+Click` link detection.
 - **`STTextView`** (`2.4.1`, with `STTextKitPlus 0.3.1` and `CoreTextSwift 0.2.0`): TextKit 2 code editor with gutter markers, current-line highlight, and `NSTextFinder`.
 - **`STTextView-Plugin-Neon`** (revision `5a30db4`, with `Neon ce8d252`, `SwiftTreeSitter 0.25.0`, `tree-sitter 0.25.10`, `Rearrange 1.8.1`): incremental Tree-sitter syntax highlighting.
 
 Packaging and CI:
-- `./Scripts/build-app.sh` builds both `PhasmApp` and `phasm`, bundles them into `dist/Phasm.app` (or isolated `dist/Phasm-Dev.app` with `--dev`), copies resource bundles and `AppIcon.icns`, strips quarantine attributes, and ad-hoc signs the bundle.
+- `./Scripts/build-app.sh` builds both `HammertimeApp` and `hammer`, bundles them into `dist/Hammertime.app` (`dev.hammertime.app`) or isolated `dist/Hammertime-Dev.app` (`dev.hammertime.app.dev` with `--dev`), copies resource bundles (`Hammertime_HammertimeApp.bundle`, `GhosttyKit_GhosttyTerminal.bundle`) and `AppIcon.icns` (rasterized from `Packaging/AppIcon.svg` via `Scripts/make-icns.sh`), strips quarantine attributes, and ad-hoc signs the bundle.
 - `.github/workflows/ci.yml` runs `swift build` and `swift test` on `macos-15` with `permissions: contents: read`; `release.yml` packages tagged `v*` releases.
 
 ---
@@ -49,12 +49,12 @@ Packaging and CI:
 | o |  [ + Add ▾ ]             |  +---------------------+---------------------+ |
 | o |                          |  | Files | Code | Diff  | Terminal (Agent)    | |
 | l |  WorkSpaces              |  +---------------------+---------------------+ |
-| R |   > phasm                |  |                     |                     | |
+| R |   > hammertime           |  |                     |                     | |
 | a |     api-server           |  | STTextView /        | libghostty Metal    | |
 | i |                          |  | DiffView /          | NSView              | |
 | l |  Terminal Works          |  | Project Tree        |                     | |
 |   |   ● Fix auth bug         |  |                     |                     | |
-|   |     claude · phasm       |  | (Arbitrary H/V      | (Split via          | |
+|   |     claude · hammertime  |  | (Arbitrary H/V      | (Split via          | |
 |   |   ? Approve tool call    |  |  MainPaneNode       |  MainPaneNode)      | |
 |   |     codex · api-server   |  |  tab groups)        |                     | |
 |   |                          |  +---------------------+---------------------+ |
@@ -69,7 +69,7 @@ Packaging and CI:
 1. **ToolRail (`ToolRailView`)**: Far-left icon strip toggling `Workspace Sidebar` sections (**Workspaces**, **Terminals**, **Git**).
 2. **Collapsible `Workspace Sidebar` (`LeftSidebarViewController`)**:
    - **`+ Add ▾` Bar**: Open workspace folder or launch a shell / configured `AgentPreset` (`Claude Code`, `Codex`, `Antigravity`, `OpenCode`, or custom/plugin agents).
-   - **`WorkSpaces`**: Multi-repository switcher inside one window (plus multi-window saved `PhasmProject` support).
+   - **`WorkSpaces`**: Multi-repository switcher inside one window (plus multi-window saved `HammertimeProject` support).
    - **`Terminal Works`**: Cross-workspace live list of `.terminal` sessions with agent status badges (`working`, `needsInput`, `done`, `error`, `idle`), task-promoted 2-line rows when active, subagent tracking, command duration, and exit status.
    - **`GitInfo`**: Branch switcher + `New Branch...`, ahead/behind counts, `Pull`/`Push`/`Fetch`/`Stage All`/`Unstage All`, commit input (with amend), staged/unstaged/untracked lists, and `Stashes` section with pop/apply/drop.
 3. **Unified Splittable `Main Area` (`MainAreaViewController`)**:
@@ -85,21 +85,22 @@ Packaging and CI:
 
 ## 4. Module Map
 
-### `Sources/PhasmCore/` (pure Swift/Foundation)
-- **`Workspace/`**: `AppWorkspaceState` (multi-workspace state, `MainPaneNode`, `MainTabGroup`, `MainTabItem`), `AgentSessionState` (lifecycle states & subagents), `AgentChangeTracker` (500ms editor-save suppression), `FileWatcher` (`FSEvents`), `FileTreeNode`, `FileTreeOperations` (symlink-safe containment, unique copy names, path formatting), `ProjectFileIndex` & `FuzzyMatcher`, `FileContentClassifier` (large/binary/image checks), `EditorEditing` (auto-close, smart newline, comments, move lines, bracket matching), `InlineReview` (diff review comments & prompt/reference formatting), `ProjectStore` (multi-window project persistence), `CloseConfirmation`.
-- **`Control/`**: `ControlProtocol` (`ControlRequest`, `ControlAgentEvent`, `ControlResponse`), `ControlSocketServer` / `ControlSocketClient` (Unix domain socket IPC), `PhasmCLIParser`, `HookCommandSupport`, and native agent hook mappers/installers: `ClaudeHookSupport`, `AgyHookSupport`, `CodexHookSupport`.
+### `Sources/HammertimeCore/` (pure Swift/Foundation)
+- **`Workspace/`**: `AppWorkspaceState` (multi-workspace state, `MainPaneNode`, `MainTabGroup`, `MainTabItem`), `AgentSessionState` (lifecycle states & subagents), `AgentChangeTracker` (500ms editor-save suppression), `FileWatcher` (`FSEvents`), `FileTreeNode`, `FileTreeOperations` (symlink-safe containment, unique copy names, path formatting), `ProjectFileIndex` & `FuzzyMatcher`, `FileContentClassifier` (large/binary/image checks), `EditorEditing` (auto-close, smart newline, comments, move lines, bracket matching), `InlineReview` (diff review comments & prompt/reference formatting), `ProjectStore` (multi-window `HammertimeProject` persistence), `CloseConfirmation`.
+- **`Control/`**: `ControlProtocol` (`ControlRequest`, `ControlAgentEvent`, `ControlResponse`, `ControlSocketPath`), `ControlSocketServer` / `ControlSocketClient` (Unix domain socket IPC on `hammertime.sock`), `HammertimeCLIParser`, `HookCommandSupport`, and native agent hook mappers/installers: `ClaudeHookSupport`, `AgyHookSupport`, `CodexHookSupport`.
 - **`Git/`**: `GitService` (async `git` runner: status, diff, hunk patch apply, stage/unstage, discard, commit/amend, fetch/pull/push, branch switch/create, stash CRUD), `GitStatusParser` (`--porcelain=v2`, C-escaped path unquoting), `GitDiffParser`, `GitGutterDiff`, `GitModels`, `GitDiagnostics`.
-- **`Config/`**: `PhasmConfig`, `PhasmConfigWriter`, `PhasmPlugin` (`PhasmPluginLoader`, `PluginAction`), `PluginActionService` (background/terminal/hook execution), `CLIFormatterService` (stdin/stdout external formatters), `PhasmTheme` (`PhasmColorPalette`, `PhasmThemePresets`, `GhosttyThemeParser`).
+- **`Config/`**: `HammertimeConfig`, `HammertimeConfigWriter`, `HammertimePlugin` (`HammertimePluginLoader`, `PluginAction`), `PluginActionService` (background/terminal/hook execution), `CLIFormatterService` (stdin/stdout external formatters), `HammertimeTheme` (`HammertimeColorPalette`, `HammertimeThemePresets`, `GhosttyThemeParser`).
 - **`Search/`**: `RipgrepSearchService` (`rg --json` streaming parser with `git grep` and native Swift search fallbacks).
 - **`Terminal/`**: `TerminalLinkDetector` (`path:line[:col]` extraction).
 
-### `Sources/PhasmApp/` (AppKit UI & macOS integration)
-- **`AppMain.swift`**: `PhasmAppDelegate`, menu bar, `MainWindowController` (window orchestration, save/format pipeline, git & watcher coordination, agent control server lifecycle, plugin execution, theme application).
+### `Sources/HammertimeApp/` (AppKit UI & macOS integration)
+- **`AppMain.swift`**: `HammertimeAppDelegate`, menu bar, `MainWindowController` (window orchestration, save/format pipeline, git & watcher coordination, agent control server lifecycle, plugin execution, theme application).
+- **`DesignSystem/`**: Three-layer 90/8/2 Islands design system (`HTDesignTokens`, `HTColors`, `HTTypography`, `HTThemeRefreshable`, `HTChromeControls`, `HTIslandView`, `HTIsolationChipView`, `HTStatusDotView`, `HTSegmentedPillView`, `HTActionButton`).
 - **Layout & Views**: `ToolRailView`, `LeftSidebarViewController`, `MainAreaViewController`, `ProjectTreeViewController`, `EditorDocumentViewController`, `EditorLanguage`, `EditorNonTextViews`, `DiffContentView`, `TerminalTabContentView`.
-- **Panels & System Services**: `QuickOpenPanelController`, `FindInFilesPanelController`, `CommandPalettePanelController`, `SettingsWindowController`, `OnboardingWindowController`, `KeymapsWindowController`, `GitConsoleWindowController`, `PhasmNamePrompt`, `AgentNotificationManager`, `FileAssociationService`, `DesignTokens`, `PhasmIcons`.
+- **Panels & System Services**: `QuickOpenPanelController`, `FindInFilesPanelController`, `CommandPalettePanelController`, `SettingsWindowController`, `OnboardingWindowController`, `KeymapsWindowController`, `GitConsoleWindowController`, `HammertimeNamePrompt`, `AgentNotificationManager`, `FileAssociationService`, `HammertimeIcons`.
 
-### `Sources/PhasmCLI/`
-- **`main.swift`**: `phasm` CLI dispatching `event`, `hook <claude|agy|codex>`, `install-hooks <claude|agy|codex> [--uninstall]`, `open`, `diff`, and `notify`.
+### `Sources/HammertimeCLI/`
+- **`main.swift`**: `hammer` CLI dispatching `event`, `hook <claude|agy|codex>`, `install-hooks <claude|agy|codex> [--uninstall]`, `open`, `diff`, and `notify`.
 
 ---
 
@@ -109,23 +110,23 @@ Packaging and CI:
 - **`WorkspaceContext`**: Per-repository state (`id`, `rootURL`, `name`, `mainPaneRoot: MainPaneNode`, `activeGroupID`, `recentFileURLs`, `agentTracker: AgentChangeTracker`, in-memory `reviewComments: [InlineReviewComment]`, `lastFocusedTerminalTabID`).
 - **`MainPaneNode` / `MainTabGroup` / `MainTabItem`**: Binary split layout of tab groups tracking `tabAccessOrder` (for LRU eviction) and unified `MainTabKind` (`.file`, `.diff`, `.projectTree`, `.terminal`).
 - **`TerminalSession` / `TerminalWorkItem` / `AgentSessionState`**: Terminal metadata (`workingDirectory`, `foregroundProcess`, `activity`, `lastCommandDurationNanos`, `lastExitCode`) paired with `AgentSessionState` (`status: .idle | .working | .needsInput | .done | .error`, `currentTask`, `attentionReason`, `subagents: [AgentSubagentState]`).
-- **`PhasmProject` / `SavedWorkspaceSnapshot`**: Serializable multi-workspace window snapshots persisted by `PhasmProjectStore` (stripping live terminals and collapsing empty split branches on save/restore).
-- **`PhasmConfig`**: Effective merged configuration containing UI/editor settings, `theme` + `themes: [PhasmColorPalette]`, `agents: [AgentPreset]`, `formatOnSave` + `formatters: [FormatterPreset]`, `actions: [PluginAction]`, and loaded `plugins: [PhasmPlugin]`.
+- **`HammertimeProject` / `SavedWorkspaceSnapshot`**: Serializable multi-workspace window snapshots persisted by `HammertimeProjectStore` (stripping live terminals and collapsing empty split branches on save/restore).
+- **`HammertimeConfig`**: Effective merged configuration containing UI/editor settings, `theme` + `themes: [HammertimeColorPalette]`, `agents: [AgentPreset]`, `formatOnSave` + `formatters: [FormatterPreset]`, `actions: [PluginAction]`, and loaded `plugins: [HammertimePlugin]`.
 
 ---
 
 ## 6. Key Data Flows
 
 ### 6.1 Agent Hooks & Control Socket
-1. When `enable_agent_control` is enabled, `MainWindowController` runs `ControlSocketServer` on a per-process Unix domain socket (plus default symlink for non-hook CLI commands) in `0o700` directories, accepting only peers whose `getpeereid` UID matches `geteuid()`.
-2. Every spawned terminal receives `PHASM_SOCKET` and `PHASM_SESSION_ID` in its environment.
-3. Global hooks for **Claude Code** (`~/.claude/settings.json`), **Codex** (`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`), **Antigravity** (`~/.gemini/config/hooks.json`), or custom plugin agents invoke `phasm hook <agent>` (or `phasm event`).
-4. `PhasmCLI` maps the hook payload to `ControlAgentEvent` and sends it over `PHASM_SOCKET` (1.0s timeout; hook commands never fall back to the default socket symlink).
+1. When `enable_agent_control` is enabled, `HammertimeAppDelegate` runs `ControlSocketServer` on a per-process Unix domain socket (`hammertime-<pid>.sock`) plus default symlink `hammertime.sock` (omitted in dev mode) in `0o700` directories, accepting only peers whose `getpeereid` UID matches `geteuid()`.
+2. Every spawned terminal receives `HAMMERTIME_SOCKET`, `HAMMERTIME_SESSION_ID`, and `HAMMERTIME_WORKSPACE_ID` in its environment.
+3. Global hooks for **Claude Code** (`~/.claude/settings.json`), **Codex** (`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`), **Antigravity** (`~/.gemini/config/hooks.json`, under key `"hammertime"`), or custom plugin agents invoke `hammer hook <agent>` (or `hammer event`).
+4. `HammertimeCLI` maps the hook payload to `ControlAgentEvent` and sends it over `HAMMERTIME_SOCKET` (1.0s timeout; `hook` and `event` commands never fall back to the default socket symlink).
 5. `AppWorkspaceState` updates `AgentSessionState`, refreshes `Terminal Works`, triggers `AgentNotificationManager` on attention events for unfocused sessions, and exposes waiting sessions to `Cmd+J`.
 
 ### 6.2 Agent File Edit → Watcher → UI Sync
 1. External edits inside `WorkspaceContext.rootURL` trigger `FSEvents` in `FileWatcher` (debounced with a bounded `1.0s` `maxCoalesceInterval`, delivering callbacks on a dedicated serial queue).
-2. `AgentChangeTracker` suppresses Phasm's own saves within a **500ms window**; external writes are recorded as agent-touched files for badges and `Cmd+E`.
+2. `AgentChangeTracker` suppresses Hammertime's own saves within a **500ms window**; external writes are recorded as agent-touched files for badges and `Cmd+E`.
 3. The workspace refreshes project trees, Git status/stashes, editor Git gutter markers (`git diff --no-color HEAD`), open `Diff` tabs, and open `Code` tabs (auto-reloading clean buffers or displaying a non-destructive **Reload / Keep** banner on dirty buffers).
 
 ### 6.3 Editor Context & Inline Diff Review → Agent Terminal
@@ -134,7 +135,7 @@ Packaging and CI:
 3. Text is injected directly into the target terminal PTY via Ghostty bracketed paste (`AppTerminalView.paste(text:)`) without touching the system clipboard or auto-submitting premature newlines.
 
 ### 6.4 Terminal Link Navigation (`Cmd+Click` / OSC 8)
-1. `Cmd+Click` in `PhasmTerminalSurfaceView` reads the clicked viewport row directly from `libghostty` via `TerminalSurface.viewportCellAtCursor()` and `readViewportRow(_:)` (`ghostty_surface_read_text`).
+1. `Cmd+Click` in `HammertimeTerminalSurfaceView` reads the clicked viewport row directly from `libghostty` via `TerminalSurface.viewportCellAtCursor()` and `readViewportRow(_:)` (`ghostty_surface_read_text`).
 2. `TerminalLinkDetector` extracts `path:line[:col]` (ignoring URLs and timestamps), resolves relative paths against terminal `cwd` then `WorkspaceContext.rootURL`, and opens or focuses the `.file` tab at the target line/column.
 
 ### 6.5 Save & CLI Formatting Pipeline
@@ -146,14 +147,14 @@ Packaging and CI:
 ## 7. Configuration, Plugins & Themes
 
 Configuration layers merge in ascending precedence:
-1. Built-in defaults (`PhasmConfig.defaultAgents`, 7 built-in theme presets)
-2. Global plugins (`~/.config/phasm/plugins/*/plugin.toml`)
-3. Global config (`~/.config/phasm/config.toml`)
-4. Project plugins (`<workspace>/.phasm/plugins/*/plugin.toml`)
-5. Project config (`<workspace>/.phasm.toml`)
+1. Built-in defaults (`HammertimeConfig.defaultAgents`, built-in theme presets including `islands-dark`, `islands-light`, `hammer-forge`)
+2. Global plugins (`~/.config/hammertime/plugins/*/plugin.toml`)
+3. Global config (`~/.config/hammertime/config.toml`)
+4. Project plugins (`<workspace>/.hammertime/plugins/*/plugin.toml`)
+5. Project config (`<workspace>/.hammertime.toml`)
 
-- **Declarative Plugins (`plugin.toml`)**: Zero-runtime manifests (no JS/WASM VM) contributing `[[themes]]`, `[[agents]]` (with `env`, `install_hooks`, `uninstall_hooks`), `[[formatters]]`, and `[[actions]]` scoped to `.editor`, `.fileTree`, or `.global` (executed in background or terminal with `PHASM_FILE`, `PHASM_LINE`, `PHASM_SELECTION`, `PHASM_WORKSPACE`, `PHASM_SOCKET`, `PHASM_PLUGIN_DIR`).
-- **Themes**: `.system`, `.dark`, `.light`, `.ghostty` (parsed from `~/.config/ghostty/config` with symlink-safe theme lookup), 7 built-in presets (`ayu-dark`, `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `solarized-light`), and custom `[[themes]]` applied live across AppKit chrome, `STPluginNeon` syntax, and Ghostty terminals.
+- **Declarative Plugins (`plugin.toml`)**: Zero-runtime manifests (no JS/WASM VM) contributing `[[themes]]`, `[[agents]]` (with `env`, `install_hooks`, `uninstall_hooks`), `[[formatters]]`, and `[[actions]]` scoped to `.editor`, `.fileTree`, or `.global` (executed in background or terminal with `HAMMERTIME_FILE`, `HAMMERTIME_LINE`, `HAMMERTIME_SELECTION`, `HAMMERTIME_WORKSPACE`, `HAMMERTIME_SOCKET`, `HAMMERTIME_PLUGIN_DIR`, `HAMMERTIME_CLI`).
+- **Themes & 90/8/2 Islands**: `.system`, `.dark`, `.light` (defaulting to `Islands Dark` / `Islands Light`), `.ghostty` (parsed from `~/.config/ghostty/config` with symlink-safe theme lookup), built-in presets (`islands-dark`, `islands-light`, `hammer-forge`, `ayu-dark`, `tokyo-night`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `nord`, `solarized-light`), and custom `[[themes]]` with deterministic 4-step surface & semantic signal derivation, applied live across AppKit chrome, `STPluginNeon` syntax, and Ghostty terminals.
 - **Terminal Config**: `~/.config/ghostty/config` is inherited directly by `libghostty` when `.ghostty` theme is active.
 
 ---
@@ -161,8 +162,8 @@ Configuration layers merge in ascending precedence:
 ## 8. Keybindings & Entrypoints
 
 Entrypoints:
-- **GUI**: `File -> Open...` (`⌘O`), `+ Add ▾` in sidebar, Recent Projects / saved `PhasmProject`, folder/file Drag & Drop, and macOS document/folder handlers (`Info.plist`).
-- **CLI**: `phasm open <path[:line[:col]]>`, `phasm diff <path>`, `phasm notify`, `phasm event`, `phasm hook <claude|agy|codex>`, `phasm install-hooks <claude|agy|codex> [--uninstall]`.
+- **GUI**: `File -> Open...` (`⌘O`), `+ Add ▾` in sidebar, Recent Projects / saved `HammertimeProject`, folder/file Drag & Drop, and macOS document/folder handlers (`Info.plist`).
+- **CLI**: `hammer open <path[:line[:col]]>`, `hammer diff <path>`, `hammer notify`, `hammer event`, `hammer hook <claude|agy|codex>`, `hammer install-hooks <claude|agy|codex> [--uninstall]`.
 
 Key shortcuts (full searchable reference in-app via **Help → Keyboard Shortcuts**):
 
@@ -185,7 +186,7 @@ Key shortcuts (full searchable reference in-app via **Help → Keyboard Shortcut
 ## 9. Invariants, Technical Risks & Known Backlog
 
 Key architectural invariants:
-- **Strict target isolation**: `PhasmCore` stays pure Swift/Foundation; all UI work runs on `@MainActor`; `git`, `rg`, formatters, plugin background actions, and file indexing execute off the main actor.
+- **Strict target isolation**: `HammertimeCore` stays pure Swift/Foundation; all UI work runs on `@MainActor`; `git`, `rg`, formatters, plugin background actions, and file indexing execute off the main actor.
 - **Filesystem & IPC safety**: All workspace file operations enforce symlink-resolved containment inside `rootURL` (`FileTreeOperations`); shell commands/arguments use strict POSIX quoting; `ControlSocketServer` enforces same-UID peers (`getpeereid`), `0o700` directories, and bounded concurrency (`maxConcurrentConnections = 16`).
 - **Large-file responsiveness**: Files exceeding `large_file_threshold_bytes` (default `1 MB`) open in plain-text mode without Tree-sitter highlighting or bracket matching.
 - **Ghostty surface lifecycle**: `GHOSTTY_RESOURCES_DIR` resolves bundled resources (falling back to `/Applications/Ghostty.app/Contents/Resources/ghostty` in dev), and surface creation defers until the host `NSView` has non-zero bounds and scale factor.

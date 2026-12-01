@@ -3,24 +3,24 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Phasm — Native macOS Agentic IDE for CLI AI Agents</title>
+  <title>Hammertime — Native macOS Agentic IDE for CLI AI Agents</title>
   <meta name="description" content="Lightweight native macOS 15+ AppKit IDE built around CLI AI agents with embedded Ghostty terminal, Tree-sitter editing, multi-workspace support, and live agent hooks.">
   <link rel="icon" type="image/svg+xml" href="./assets/app-icon.svg">
   <link rel="apple-touch-icon" href="./assets/app-icon.png">
-  <link rel="canonical" href="https://yushman.github.io/phasm/">
-  <link rel="alternate" hreflang="en" href="https://yushman.github.io/phasm/">
-  <link rel="alternate" hreflang="ru" href="https://yushman.github.io/phasm/ru/">
-  <link rel="alternate" hreflang="x-default" href="https://yushman.github.io/phasm/">
+  <link rel="canonical" href="https://andorke.github.io/hammertime/">
+  <link rel="alternate" hreflang="en" href="https://andorke.github.io/hammertime/">
+  <link rel="alternate" hreflang="ru" href="https://andorke.github.io/hammertime/ru/">
+  <link rel="alternate" hreflang="x-default" href="https://andorke.github.io/hammertime/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Phasm — Native macOS Agentic IDE">
+  <meta property="og:title" content="Hammertime — Native macOS Agentic IDE">
   <meta property="og:description" content="Pure AppKit &amp; Swift speed with embedded Ghostty terminals, multi-workspace management, and native hooks for Claude Code, Codex, and Antigravity.">
-  <meta property="og:url" content="https://yushman.github.io/phasm/">
-  <meta property="og:image" content="https://yushman.github.io/phasm/assets/screenshot.png">
+  <meta property="og:url" content="https://andorke.github.io/hammertime/">
+  <meta property="og:image" content="https://andorke.github.io/hammertime/assets/screenshot.png">
   <meta name="twitter:card" content="summary_large_image">
   <script>
     (function () {
       try {
-        var saved = localStorage.getItem("phasm-theme");
+        var saved = localStorage.getItem("hammertime-theme");
         if (saved === "light" || saved === "dark") {
           document.documentElement.setAttribute("data-theme", saved);
         }
@@ -33,8 +33,8 @@
   <header class="site-header">
     <div class="container header-inner">
       <a class="brand" href="./">
-        <img src="./assets/app-icon.svg" alt="Phasm" width="28" height="28">
-        <span>Phasm</span>
+        <img src="./assets/app-icon.svg" alt="Hammertime" width="28" height="28">
+        <span>Hammertime</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -60,7 +60,7 @@
           </svg>
         </button>
 
-        <a class="icon-btn" href="https://github.com/yushman/phasm" target="_blank" rel="noopener noreferrer" aria-label="Phasm on GitHub" title="GitHub">
+        <a class="icon-btn" href="https://github.com/andorke/hammertime" target="_blank" rel="noopener noreferrer" aria-label="Hammertime on GitHub" title="GitHub">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
             <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.56-.29-5.25-1.28-5.25-5.7 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.18 1.18a11.04 11.04 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.43-2.69 5.41-5.26 5.69.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.67.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
           </svg>
@@ -83,7 +83,7 @@
         </p>
 
         <div class="hero-cta">
-          <a class="btn btn-primary" href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">
+          <a class="btn btn-primary" href="https://github.com/andorke/hammertime/releases" target="_blank" rel="noopener noreferrer">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
               <polyline points="7 10 12 15 17 10"></polyline>
@@ -91,7 +91,7 @@
             </svg>
             <span>Download v0.4.6</span>
           </a>
-          <a class="btn btn-secondary" href="https://github.com/yushman/phasm" target="_blank" rel="noopener noreferrer">
+          <a class="btn btn-secondary" href="https://github.com/andorke/hammertime" target="_blank" rel="noopener noreferrer">
             <span>View on GitHub</span>
           </a>
         </div>
@@ -101,11 +101,11 @@
             <div class="traffic-lights" aria-hidden="true">
               <span></span><span></span><span></span>
             </div>
-            <div class="window-title">Phasm — Workspaces · Editor · Ghostty</div>
+            <div class="window-title">Hammertime — Workspaces · Editor · Ghostty</div>
             <div class="window-spacer" aria-hidden="true"></div>
           </div>
           <div class="window-body">
-            <img src="./assets/screenshot.png" alt="Phasm main window showing workspaces sidebar, Tree-sitter editor, Git diff, and embedded Ghostty terminal" width="2768" height="1536">
+            <img src="./assets/screenshot.png" alt="Hammertime main window showing workspaces sidebar, Tree-sitter editor, Git diff, and embedded Ghostty terminal" width="2768" height="1536">
           </div>
         </div>
       </div>
@@ -116,7 +116,7 @@
         <div class="section-header">
           <span class="section-eyebrow">Core Pillars</span>
           <h2>Fast by architecture, focused on your workflow.</h2>
-          <p>Everything in Phasm is engineered around four fundamentals: native performance, instant keyboard navigation, multi-repo workspaces, and first-class CLI agent integration.</p>
+          <p>Everything in Hammertime is engineered around four fundamentals: native performance, instant keyboard navigation, multi-repo workspaces, and first-class CLI agent integration.</p>
         </div>
 
         <div class="pillars-grid">
@@ -151,7 +151,7 @@
               </svg>
             </div>
             <h3>Multiple Workspaces</h3>
-            <p>Keep multiple repositories open side by side in a single window. Each workspace maintains its own file tree, Git state, terminals, and <code class="inline-code">.phasm.toml</code> overrides, while one unified sidebar tracks every running agent.</p>
+            <p>Keep multiple repositories open side by side in a single window. Each workspace maintains its own file tree, Git state, terminals, and <code class="inline-code">.hammertime.toml</code> overrides, while one unified sidebar tracks every running agent.</p>
           </article>
 
           <article class="pillar-card">
@@ -174,16 +174,16 @@
           <div class="feature-copy">
             <span class="section-eyebrow">Multi-Workspace</span>
             <h3>Multiple Workspaces &amp; Live Terminal Sidebar</h3>
-            <p>Switch between repositories without juggling windows. Phasm groups every project's files, Git status, and terminal sessions in one place so you can supervise parallel agent runs at a glance.</p>
+            <p>Switch between repositories without juggling windows. Hammertime groups every project's files, Git status, and terminal sessions in one place so you can supervise parallel agent runs at a glance.</p>
             <ul class="feature-list">
-              <li><strong>Isolated per-repo state</strong> — dedicated file tree, Git branch/diff status, terminals, and <code class="inline-code">.phasm.toml</code> settings.</li>
+              <li><strong>Isolated per-repo state</strong> — dedicated file tree, Git branch/diff status, terminals, and <code class="inline-code">.hammertime.toml</code> settings.</li>
               <li><strong>Unified live sidebar</strong> — monitor every running terminal and agent task across all open workspaces.</li>
               <li><strong>Instant attention jump</strong> — press <kbd>⌘J</kbd> from anywhere to focus the next terminal waiting for approval or input.</li>
             </ul>
           </div>
           <div class="feature-media">
             <div class="media-card compact">
-              <img src="./assets/workspaces-terminal-works.png" alt="Phasm sidebar displaying multiple workspaces and live terminal agent statuses" width="612" height="601" loading="lazy">
+              <img src="./assets/workspaces-terminal-works.png" alt="Hammertime sidebar displaying multiple workspaces and live terminal agent statuses" width="612" height="601" loading="lazy">
             </div>
           </div>
         </div>
@@ -209,7 +209,7 @@
           </div>
 
           <div class="media-card wide">
-            <img src="./assets/unified-tabs.png" alt="Phasm unified tab bar mixing code editors, diffs, and terminals" width="2111" height="230" loading="lazy">
+            <img src="./assets/unified-tabs.png" alt="Hammertime unified tab bar mixing code editors, diffs, and terminals" width="2111" height="230" loading="lazy">
           </div>
         </div>
 
@@ -217,7 +217,7 @@
           <div class="feature-copy">
             <span class="section-eyebrow">CLI Agents</span>
             <h3>CLI Agent Hooks &amp; Context Sharing</h3>
-            <p>Phasm hooks directly into your CLI agents to surface real-time task state and highlight files modified by an agent—no proprietary cloud wrapper required.</p>
+            <p>Hammertime hooks directly into your CLI agents to surface real-time task state and highlight files modified by an agent—no proprietary cloud wrapper required.</p>
 
             <div class="status-pills" aria-label="Live agent statuses">
               <span class="pill pill-working">Working</span>
@@ -242,7 +242,7 @@
 
           <div class="feature-media">
             <div class="media-card compact">
-              <img src="./assets/agent-hooks.png" alt="Live agent hook status badges inside Phasm" width="525" height="238" loading="lazy">
+              <img src="./assets/agent-hooks.png" alt="Live agent hook status badges inside Hammertime" width="525" height="238" loading="lazy">
             </div>
           </div>
         </div>
@@ -278,12 +278,12 @@
           <div class="step-card">
             <div class="step-num">2</div>
             <h3>Or Download Zip</h3>
-            <p>Grab <code class="inline-code">Phasm-0.4.6-arm64.zip</code> from <a href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a> and drag to <code class="inline-code">/Applications</code>.</p>
+            <p>Grab <code class="inline-code">Hammertime-0.4.6-arm64.zip</code> from <a href="https://github.com/andorke/hammertime/releases" target="_blank" rel="noopener noreferrer">GitHub Releases</a> and drag to <code class="inline-code">/Applications</code>.</p>
           </div>
           <div class="step-card">
             <div class="step-num">3</div>
-            <h3>Launch Phasm</h3>
-            <p>Open <code class="inline-code">Phasm.app</code> from Applications and connect your CLI agents in onboarding.</p>
+            <h3>Launch Hammertime</h3>
+            <p>Open <code class="inline-code">Hammertime.app</code> from Applications and connect your CLI agents in onboarding.</p>
           </div>
         </div>
 
@@ -294,7 +294,7 @@
                 <span>Quick install (recommended)</span>
                 <button class="copy-btn" type="button" data-copy-target="cmd-install" data-label="Copy" data-copied-label="Copied">Copy</button>
               </div>
-              <pre><code id="cmd-install">curl -fsSL https://yushman.github.io/phasm/install.sh | bash</code></pre>
+              <pre><code id="cmd-install">curl -fsSL https://andorke.github.io/hammertime/install.sh | bash</code></pre>
             </div>
 
             <div class="code-panel">
@@ -309,7 +309,7 @@
 
           <div class="code-panel">
             <div class="code-panel-header">
-              <span>~/.config/phasm/config.toml</span>
+              <span>~/.config/hammertime/config.toml</span>
               <button class="copy-btn" type="button" data-copy-target="cfg-toml" data-label="Copy" data-copied-label="Copied">Copy</button>
             </div>
             <pre><code id="cfg-toml"><span class="tok-k">theme</span> = <span class="tok-s">"system"</span> <span class="tok-c"># "system", "dark", or "light"</span>
@@ -332,10 +332,10 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div>Phasm · MIT License · macOS 15+ Apple Silicon</div>
+      <div>Hammertime · MIT License · macOS 15+ Apple Silicon</div>
       <div class="footer-links">
-        <a href="https://github.com/yushman/phasm" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/yushman/phasm/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/andorke/hammertime" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/andorke/hammertime/releases" target="_blank" rel="noopener noreferrer">Releases</a>
         <a href="./ru/" hreflang="ru">Русский</a>
       </div>
     </div>

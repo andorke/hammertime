@@ -1,25 +1,25 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// SwiftPM package manifest for Phasm.
+// SwiftPM package manifest for Hammertime.
 
 let package = Package(
-    name: "Phasm",
+    name: "Hammertime",
     platforms: [
         .macOS(.v15),
     ],
     products: [
         .library(
-            name: "PhasmCore",
-            targets: ["PhasmCore"]
+            name: "HammertimeCore",
+            targets: ["HammertimeCore"]
         ),
         .executable(
-            name: "PhasmApp",
-            targets: ["PhasmApp"]
+            name: "HammertimeApp",
+            targets: ["HammertimeApp"]
         ),
         .executable(
-            name: "phasm",
-            targets: ["PhasmCLI"]
+            name: "hammer",
+            targets: ["HammertimeCLI"]
         ),
     ],
     dependencies: [
@@ -29,13 +29,13 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "PhasmCore",
+            name: "HammertimeCore",
             exclude: ["AGENTS.md"]
         ),
         .executableTarget(
-            name: "PhasmApp",
+            name: "HammertimeApp",
             dependencies: [
-                "PhasmCore",
+                "HammertimeCore",
                 .product(name: "GhosttyTerminal", package: "libghostty-spm"),
                 .product(name: "STTextView", package: "STTextView"),
                 .product(name: "STTextView-Plugin-Neon", package: "STTextView-Plugin-Neon"),
@@ -46,13 +46,13 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "PhasmCLI",
-            dependencies: ["PhasmCore"],
+            name: "HammertimeCLI",
+            dependencies: ["HammertimeCore"],
             exclude: ["AGENTS.md"]
         ),
         .testTarget(
-            name: "PhasmCoreTests",
-            dependencies: ["PhasmCore"]
+            name: "HammertimeCoreTests",
+            dependencies: ["HammertimeCore"]
         ),
     ]
 )

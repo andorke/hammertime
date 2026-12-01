@@ -22,8 +22,8 @@ jobs:
 
       - name: Verify bundle resources and accessors
         run: |
-          test -d dist/Phasm.app/Contents/Resources/GhosttyKit_GhosttyTerminal.bundle
-          test -d dist/Phasm.app/Contents/Resources/Phasm_PhasmApp.bundle
+          test -d dist/Hammertime.app/Contents/Resources/GhosttyKit_GhosttyTerminal.bundle
+          test -d dist/Hammertime.app/Contents/Resources/Hammertime_HammertimeApp.bundle
           ACCESSORS=$(find .build/xcode-derived-data -name 'resource_bundle_accessor.swift')
           test -n "$ACCESSORS"
           while IFS= read -r accessor; do
@@ -36,11 +36,11 @@ jobs:
       - name: Package archive & checksum
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/Phasm.app/Contents/Info.plist
-          codesign --force --deep --sign - dist/Phasm.app
-          codesign --verify --deep --strict dist/Phasm.app
-          ARCHIVE="Phasm-${VERSION}-arm64.zip"
-          ditto -c -k --sequesterRsrc --keepParent dist/Phasm.app "dist/$ARCHIVE"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/Hammertime.app/Contents/Info.plist
+          codesign --force --deep --sign - dist/Hammertime.app
+          codesign --verify --deep --strict dist/Hammertime.app
+          ARCHIVE="Hammertime-${VERSION}-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/Hammertime.app "dist/$ARCHIVE"
           (cd dist && shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256")
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
@@ -52,12 +52,12 @@ jobs:
           INSTALL_NOTES="### Installation
           Install via terminal (no Gatekeeper quarantine):
           \`\`\`bash
-          curl -fsSL https://yushman.github.io/phasm/install.sh | bash
+          curl -fsSL https://andorke.github.io/hammertime/install.sh | bash
           \`\`\`
 
-          Or download \`${ARCHIVE}\` manually, unzip it, move \`Phasm.app\` to \`/Applications\`, and clear the quarantine attribute:
+          Or download \`${ARCHIVE}\` manually, unzip it, move \`Hammertime.app\` to \`/Applications\`, and clear the quarantine attribute:
           \`\`\`bash
-          xattr -cr /Applications/Phasm.app
+          xattr -cr /Applications/Hammertime.app
           \`\`\`"
 
           CHANGELOG_BODY=""
