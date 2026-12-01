@@ -5,6 +5,8 @@ import HammertimeCore
 final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSComboBoxDelegate, HTThemeRefreshable {
     struct State {
         var editableSettings: HammertimeConfigWriter.EditableSettings
+        var keybindings: [KeybindingAction: KeybindingShortcut]
+        var allowCtrlShortcutsInTerminal: Bool
         var availablePalettes: [HammertimeColorPalette]
         var agents: [AgentPreset]
         var pluginHookAgents: [AgentPreset]
@@ -12,10 +14,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         var activeProjectConfigURL: URL?
     }
 
-    private enum Tab: Int {
+    enum Tab: Int {
         case general = 0
-        case agentsAndHooks = 1
-        case fileTypes = 2
+        case shortcuts = 1
+        case agentsAndHooks = 2
+        case fileTypes = 3
     }
 
     private static let commonMonospaceFonts: [String] = [
@@ -28,6 +31,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     ]
 
     var onUpdateSettings: ((HammertimeConfigWriter.EditableSettings) -> Void)?
+    var onUpdateKeybindings: (([KeybindingAction: KeybindingShortcut], Bool) -> Void)?
     var onUpdateAgents: (([AgentPreset]) -> Void)?
     var onToggleClaudeHooks: (() -> Void)?
     var onToggleAntigravityHooks: (() -> Void)?
@@ -44,7 +48,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private let settingsWindow: SettingsWindow
     private let rootView = SettingsRootView()
     private let tabSegment = NSSegmentedControl(
-        labels: ["General & Editor", "Agents & Hooks", "File Types"],
+        labels: ["General & Editor", "Shortcuts", "Agents & Hooks", "File Types"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -76,6 +80,26 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         target: nil,
         action: nil
     )
+
+    // Shortcuts controls
+    private let shortcutsStack = NSStackView()
+    private let shortcutsSearchField = NSTextField()
+    private let allowCtrlInTerminalCheckbox = NSButton(
+        checkboxWithTitle: "Allow custom Ctrl+* shortcuts inside terminal (e.g. Ctrl+D for Diff)",
+        target: nil,
+        action: nil
+    )
+    private let resetAllShortcutsButton = HTPillButton(
+        title: "Reset All Defaults",
+        fontSize: 11.5,
+        weight: .medium,
+        horizontalPadding: 10,
+        verticalPadding: 4
+    )
+    private let shortcutsListStack = NSStackView()
+    private let shortcutsFeedbackLabel = SettingsFeedbackLabel()
+    private var recordingAction: KeybindingAction?
+    private var shortcutKeyMonitor: Any?
 
     // Agents & Hooks controls
     private let agentsStack = NSStackView()
@@ -183,6 +207,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         settingsWindow.makeKeyAndOrderFront(nil)
     }
 
+    func selectTab(_ tab: Tab) {
+        stopShortcutRecording()
+        currentTab = tab
+        tabSegment.selectedSegment = tab.rawValue
+        updateVisibleTab(refreshContent: true)
+    }
+
     func update(state: State) {
         self.state = state
         applyState()
@@ -195,7 +226,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     }
 
     func windowWillClose(_ notification: Notification) {
+        stopShortcutRecording()
         onDismiss?()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        guard !isSyncingControls else { return }
+        if let field = obj.object as? NSTextField, field === shortcutsSearchField {
+            rebuildShortcutsList()
+        }
     }
 
     // MARK: - NSTextFieldDelegate / NSComboBoxDelegate
@@ -249,14 +288,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         documentView.addSubview(contentStack)
 
         setupGeneralTab()
+        setupShortcutsTab()
         setupAgentsTab()
         setupFileTypesTab()
         setupFooter()
 
         contentStack.addArrangedSubview(generalStack)
+        contentStack.addArrangedSubview(shortcutsStack)
         contentStack.addArrangedSubview(agentsStack)
         contentStack.addArrangedSubview(fileTypesStack)
         generalStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        shortcutsStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         agentsStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         fileTypesStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
 
@@ -436,6 +478,77 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         generalStack.addArrangedSubview(editorHeader)
         generalStack.addArrangedSubview(editorCard)
         editorCard.widthAnchor.constraint(equalTo: generalStack.widthAnchor).isActive = true
+    }
+
+    private func setupShortcutsTab() {
+        shortcutsStack.orientation = .vertical
+        shortcutsStack.alignment = .leading
+        shortcutsStack.spacing = 12
+        shortcutsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerRow = NSView()
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let sectionHeader = SettingsSectionHeader(title: "Keyboard Shortcuts")
+        resetAllShortcutsButton.target = self
+        resetAllShortcutsButton.action = #selector(resetAllShortcutsTapped)
+
+        headerRow.addSubview(sectionHeader)
+        headerRow.addSubview(resetAllShortcutsButton)
+        NSLayoutConstraint.activate([
+            sectionHeader.leadingAnchor.constraint(equalTo: headerRow.leadingAnchor),
+            sectionHeader.topAnchor.constraint(equalTo: headerRow.topAnchor),
+            sectionHeader.bottomAnchor.constraint(equalTo: headerRow.bottomAnchor),
+            resetAllShortcutsButton.centerYAnchor.constraint(equalTo: headerRow.centerYAnchor),
+            resetAllShortcutsButton.trailingAnchor.constraint(equalTo: headerRow.trailingAnchor),
+        ])
+        shortcutsStack.addArrangedSubview(headerRow)
+        headerRow.widthAnchor.constraint(equalTo: shortcutsStack.widthAnchor).isActive = true
+
+        let optionsCard = SettingsCardView()
+
+        shortcutsSearchField.placeholderString = "Filter actions or shortcuts (e.g. Diff, Stage, Ctrl+D)..."
+        shortcutsSearchField.font = .systemFont(ofSize: 12.5)
+        shortcutsSearchField.delegate = self
+        shortcutsSearchField.translatesAutoresizingMaskIntoConstraints = false
+
+        allowCtrlInTerminalCheckbox.font = .systemFont(ofSize: 12.5, weight: .regular)
+        allowCtrlInTerminalCheckbox.target = self
+        allowCtrlInTerminalCheckbox.action = #selector(allowCtrlInTerminalToggled)
+        allowCtrlInTerminalCheckbox.translatesAutoresizingMaskIntoConstraints = false
+
+        let ctrlHint = SettingsLabel(
+            text: "When disabled, Esc and Ctrl+* stay routed to the terminal PTY (e.g. Ctrl+D sends EOF in shells). Enable if you want Ctrl+D to open Diff even from inside a terminal.",
+            size: 11,
+            weight: .regular,
+            role: .tertiary
+        )
+
+        let ctrlStack = NSStackView(views: [allowCtrlInTerminalCheckbox, ctrlHint])
+        ctrlStack.orientation = .vertical
+        ctrlStack.alignment = .leading
+        ctrlStack.spacing = 4
+        ctrlStack.translatesAutoresizingMaskIntoConstraints = false
+
+        optionsCard.addRow(shortcutsSearchField)
+        shortcutsSearchField.widthAnchor.constraint(equalTo: optionsCard.contentWidthAnchor).isActive = true
+        optionsCard.addDivider()
+        optionsCard.addRow(ctrlStack)
+        ctrlStack.widthAnchor.constraint(equalTo: optionsCard.contentWidthAnchor).isActive = true
+
+        shortcutsStack.addArrangedSubview(optionsCard)
+        optionsCard.widthAnchor.constraint(equalTo: shortcutsStack.widthAnchor).isActive = true
+
+        shortcutsFeedbackLabel.isHidden = true
+        shortcutsStack.addArrangedSubview(shortcutsFeedbackLabel)
+        shortcutsFeedbackLabel.widthAnchor.constraint(equalTo: shortcutsStack.widthAnchor).isActive = true
+
+        shortcutsListStack.orientation = .vertical
+        shortcutsListStack.alignment = .leading
+        shortcutsListStack.spacing = 12
+        shortcutsListStack.translatesAutoresizingMaskIntoConstraints = false
+        shortcutsStack.addArrangedSubview(shortcutsListStack)
+        shortcutsListStack.widthAnchor.constraint(equalTo: shortcutsStack.widthAnchor).isActive = true
     }
 
     private func setupAgentsTab() {
@@ -726,6 +839,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             // Format on save
             formatOnSaveCheckbox.state = settings.formatOnSave ? .on : .off
 
+        case .shortcuts:
+            allowCtrlInTerminalCheckbox.state = state.allowCtrlShortcutsInTerminal ? .on : .off
+            rebuildShortcutsList()
+
         case .agentsAndHooks:
             // Agent control
             agentControlCheckbox.state = settings.enableAgentControl ? .on : .off
@@ -994,8 +1111,185 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         customExtensionField.isEnabled = isBundleAvailable && !isUpdatingFileTypes
     }
 
+    private func rebuildShortcutsList() {
+        for view in shortcutsListStack.arrangedSubviews {
+            shortcutsListStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        let query = shortcutsSearchField.stringValue
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        let effective: [KeybindingAction: KeybindingShortcut] = Dictionary(
+            uniqueKeysWithValues: KeybindingAction.allCases.map { action in
+                (action, state.keybindings[action] ?? action.defaultShortcut)
+            }
+        )
+
+        var countsByShortcut: [KeybindingShortcut: Int] = [:]
+        for shortcut in effective.values {
+            countsByShortcut[shortcut, default: 0] += 1
+        }
+
+        let categories = ["Git", "View & Layout", "File & Navigation", "Editing & Search", "Terminal & Agents"]
+        for category in categories {
+            let matching = KeybindingAction.allCases.filter { action in
+                guard action.category == category else { return false }
+                guard !query.isEmpty else { return true }
+                let shortcut = effective[action] ?? action.defaultShortcut
+                return action.title.lowercased().contains(query)
+                    || action.rawValue.lowercased().contains(query)
+                    || category.lowercased().contains(query)
+                    || shortcut.canonicalString.lowercased().contains(query)
+                    || shortcut.displayString.lowercased().contains(query)
+            }
+            guard !matching.isEmpty else { continue }
+
+            let header = SettingsSectionHeader(title: category)
+            shortcutsListStack.addArrangedSubview(header)
+
+            let card = SettingsCardView()
+            for (index, action) in matching.enumerated() {
+                if index > 0 {
+                    card.addDivider()
+                }
+                let currentShortcut = effective[action] ?? action.defaultShortcut
+                let isCustomized = state.keybindings[action] != nil && currentShortcut != action.defaultShortcut
+                let isRecording = recordingAction == action
+                let hasConflict = (countsByShortcut[currentShortcut] ?? 0) > 1
+
+                let row = ShortcutBindingRowView(
+                    action: action,
+                    shortcut: currentShortcut,
+                    isRecording: isRecording,
+                    isCustomized: isCustomized,
+                    hasConflict: hasConflict,
+                    onStartRecord: { [weak self] in
+                        self?.beginShortcutRecording(for: action)
+                    },
+                    onReset: { [weak self] in
+                        self?.resetShortcut(for: action)
+                    }
+                )
+                card.addRow(row)
+                row.widthAnchor.constraint(equalTo: card.contentWidthAnchor).isActive = true
+            }
+
+            shortcutsListStack.addArrangedSubview(card)
+            card.widthAnchor.constraint(equalTo: shortcutsListStack.widthAnchor).isActive = true
+        }
+
+        let hasAnyCustom = !state.keybindings.isEmpty || state.allowCtrlShortcutsInTerminal
+        resetAllShortcutsButton.isEnabled = hasAnyCustom
+    }
+
+    private func beginShortcutRecording(for action: KeybindingAction) {
+        if recordingAction == action {
+            stopShortcutRecording()
+            rebuildShortcutsList()
+            return
+        }
+        stopShortcutRecording()
+        recordingAction = action
+        shortcutsFeedbackLabel.set(
+            text: "Press a key combination for \"\(action.title)\" (Esc to cancel)…",
+            style: .neutral
+        )
+        shortcutsFeedbackLabel.isHidden = false
+        rebuildShortcutsList()
+
+        shortcutKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let targetAction = self.recordingAction else {
+                return event
+            }
+            if event.keyCode == 53 {
+                self.stopShortcutRecording()
+                self.shortcutsFeedbackLabel.isHidden = true
+                self.rebuildShortcutsList()
+                return nil
+            }
+            guard let captured = KeybindingShortcut.from(event: event) else {
+                self.shortcutsFeedbackLabel.set(
+                    text: "Use a modifier key (⌘, ⌃, or ⌥) with a letter/number, or a function key (F1–F12).",
+                    style: .error
+                )
+                self.shortcutsFeedbackLabel.isHidden = false
+                return nil
+            }
+            self.stopShortcutRecording()
+            self.applyRecordedShortcut(captured, for: targetAction)
+            return nil
+        }
+    }
+
+    private func stopShortcutRecording() {
+        if let monitor = shortcutKeyMonitor {
+            NSEvent.removeMonitor(monitor)
+            shortcutKeyMonitor = nil
+        }
+        recordingAction = nil
+    }
+
+    private func applyRecordedShortcut(_ shortcut: KeybindingShortcut, for action: KeybindingAction) {
+        if shortcut == action.defaultShortcut {
+            state.keybindings.removeValue(forKey: action)
+        } else {
+            state.keybindings[action] = shortcut
+        }
+        let conflicting = KeybindingAction.allCases.filter { other in
+            other != action && (state.keybindings[other] ?? other.defaultShortcut) == shortcut
+        }
+        if let firstConflict = conflicting.first {
+            shortcutsFeedbackLabel.set(
+                text: "Assigned \(shortcut.displayString) to \"\(action.title)\" (note: also used by \"\(firstConflict.title)\").",
+                style: .error
+            )
+            shortcutsFeedbackLabel.isHidden = false
+        } else {
+            shortcutsFeedbackLabel.set(
+                text: "Saved \(shortcut.displayString) for \"\(action.title)\".",
+                style: .positive
+            )
+            shortcutsFeedbackLabel.isHidden = false
+        }
+        rebuildShortcutsList()
+        onUpdateKeybindings?(state.keybindings, state.allowCtrlShortcutsInTerminal)
+    }
+
+    private func resetShortcut(for action: KeybindingAction) {
+        stopShortcutRecording()
+        state.keybindings.removeValue(forKey: action)
+        shortcutsFeedbackLabel.set(
+            text: "Restored default (\(action.defaultShortcut.displayString)) for \"\(action.title)\".",
+            style: .positive
+        )
+        shortcutsFeedbackLabel.isHidden = false
+        rebuildShortcutsList()
+        onUpdateKeybindings?(state.keybindings, state.allowCtrlShortcutsInTerminal)
+    }
+
+    @objc private func allowCtrlInTerminalToggled() {
+        guard !isSyncingControls else { return }
+        state.allowCtrlShortcutsInTerminal = (allowCtrlInTerminalCheckbox.state == .on)
+        onUpdateKeybindings?(state.keybindings, state.allowCtrlShortcutsInTerminal)
+    }
+
+    @objc private func resetAllShortcutsTapped() {
+        stopShortcutRecording()
+        state.keybindings = [:]
+        state.allowCtrlShortcutsInTerminal = false
+        allowCtrlInTerminalCheckbox.state = .off
+        shortcutsFeedbackLabel.set(text: "All keyboard shortcuts reset to defaults.", style: .positive)
+        shortcutsFeedbackLabel.isHidden = false
+        rebuildShortcutsList()
+        onUpdateKeybindings?(state.keybindings, state.allowCtrlShortcutsInTerminal)
+    }
+
     private func updateVisibleTab(refreshContent: Bool = true) {
+        stopShortcutRecording()
         generalStack.isHidden = currentTab != .general
+        shortcutsStack.isHidden = currentTab != .shortcuts
         agentsStack.isHidden = currentTab != .agentsAndHooks
         fileTypesStack.isHidden = currentTab != .fileTypes
         if refreshContent {
@@ -2185,5 +2479,158 @@ private final class AgentPromptPanel: NSPanel {
 
     override func cancelOperation(_ sender: Any?) {
         onCancel?()
+    }
+}
+
+@MainActor
+private final class ShortcutBindingRowView: NSView, HTThemeRefreshable {
+    private let titleLabel: SettingsLabel
+    private let subtitleLabel: SettingsLabel?
+    private let recordButton: HTPillButton
+    private let resetButton: HTHoverButton
+    private let isRecording: Bool
+    private let hasConflict: Bool
+    private let onStartRecord: () -> Void
+    private let onReset: () -> Void
+
+    init(
+        action: KeybindingAction,
+        shortcut: KeybindingShortcut,
+        isRecording: Bool,
+        isCustomized: Bool,
+        hasConflict: Bool,
+        onStartRecord: @escaping () -> Void,
+        onReset: @escaping () -> Void
+    ) {
+        self.isRecording = isRecording
+        self.hasConflict = hasConflict
+        self.onStartRecord = onStartRecord
+        self.onReset = onReset
+
+        self.titleLabel = SettingsLabel(
+            text: action.title,
+            size: 12.5,
+            weight: .medium,
+            role: .primary,
+            wraps: false
+        )
+        if hasConflict {
+            self.subtitleLabel = SettingsLabel(
+                text: "Conflict: assigned to more than one action",
+                size: 11,
+                weight: .regular,
+                role: .tertiary,
+                wraps: false
+            )
+        } else if isCustomized {
+            self.subtitleLabel = SettingsLabel(
+                text: "Default: \(action.defaultShortcut.displayString)",
+                size: 11,
+                weight: .regular,
+                role: .tertiary,
+                wraps: false
+            )
+        } else {
+            self.subtitleLabel = nil
+        }
+
+        self.recordButton = HTPillButton(
+            title: isRecording ? "Press keys…" : shortcut.displayString,
+            fontSize: 11.5,
+            weight: .semibold,
+            cornerRadius: HTDesignTokens.Radius.s,
+            horizontalPadding: 10,
+            verticalPadding: 3,
+            toolTip: isRecording ? "Press desired key combination (Esc to cancel)" : "Click to change shortcut"
+        )
+        self.resetButton = HTHoverButton(
+            symbolName: "arrow.counterclockwise",
+            iconSize: 11,
+            pointSize: 11,
+            weight: .medium,
+            cornerRadius: HTDesignTokens.Radius.xs,
+            toolTip: "Reset to default (\(action.defaultShortcut.displayString))"
+        )
+
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        recordButton.target = self
+        recordButton.action = #selector(recordTapped)
+        recordButton.setContentHuggingPriority(.required, for: .horizontal)
+        recordButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        resetButton.target = self
+        resetButton.action = #selector(resetTapped)
+        resetButton.isHidden = !isCustomized
+
+        let textStack = NSStackView()
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.addArrangedSubview(titleLabel)
+        if let subtitleLabel {
+            textStack.addArrangedSubview(subtitleLabel)
+        }
+
+        addSubview(textStack)
+        addSubview(recordButton)
+        addSubview(resetButton)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(greaterThanOrEqualToConstant: subtitleLabel == nil ? 28 : 36),
+
+            textStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            textStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            textStack.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 2),
+            textStack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -2),
+
+            resetButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            resetButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            resetButton.widthAnchor.constraint(equalToConstant: 22),
+            resetButton.heightAnchor.constraint(equalToConstant: 22),
+
+            recordButton.trailingAnchor.constraint(equalTo: resetButton.leadingAnchor, constant: -6),
+            recordButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            recordButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 64),
+
+            textStack.trailingAnchor.constraint(lessThanOrEqualTo: recordButton.leadingAnchor, constant: -10),
+        ])
+
+        applyAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func recordTapped() {
+        onStartRecord()
+    }
+
+    @objc private func resetTapped() {
+        onReset()
+    }
+
+    func refreshTheme() {
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        titleLabel.refreshTheme()
+        subtitleLabel?.refreshTheme()
+        if hasConflict {
+            subtitleLabel?.textColor = HTColors.signalAttention
+        }
+        recordButton.refreshTheme()
+        if isRecording {
+            recordButton.layer?.borderColor = HTColors.accent.resolvedCGColor(in: recordButton)
+            recordButton.layer?.backgroundColor = HTColors.accent.withAlphaComponent(0.18).resolvedCGColor(in: recordButton)
+        } else if hasConflict {
+            recordButton.layer?.borderColor = HTColors.signalAttention.resolvedCGColor(in: recordButton)
+        }
+        resetButton.refreshTheme()
     }
 }

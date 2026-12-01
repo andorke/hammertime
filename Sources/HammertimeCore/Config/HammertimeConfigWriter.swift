@@ -57,6 +57,20 @@ public enum HammertimeConfigWriter: Sendable {
         try writeAtomically(updated, to: url)
     }
 
+    public static func updateGlobalKeybindings(
+        _ keybindings: [KeybindingAction: KeybindingShortcut],
+        allowCtrlShortcutsInTerminal: Bool,
+        at url: URL = HammertimeConfigLoader.defaultGlobalConfigURL
+    ) throws {
+        let existing = try readExistingConfig(at: url)
+        let updated = updatingKeybindings(
+            keybindings,
+            allowCtrlShortcutsInTerminal: allowCtrlShortcutsInTerminal,
+            in: existing
+        )
+        try writeAtomically(updated, to: url)
+    }
+
     private static func readExistingConfig(at url: URL) throws -> String {
         do {
             return try String(contentsOf: url, encoding: .utf8)
@@ -312,6 +326,121 @@ public enum HammertimeConfigWriter: Sendable {
 
         lines = collapseExcessiveBlankLines(lines)
         return finalizeLines(lines)
+    }
+
+    private static func updatingKeybindings(
+        _ keybindings: [KeybindingAction: KeybindingShortcut],
+        allowCtrlShortcutsInTerminal: Bool,
+        in source: String
+    ) -> String {
+        var lines = splitLines(source)
+        var bracketDepth = 0
+        var braceDepth = 0
+        var blockRanges: [Range<Int>] = []
+        var activeStart: Int?
+        var activeLastCode: Int?
+
+        func closeActive() {
+            guard let start = activeStart else { return }
+            var end = (activeLastCode ?? start) + 1
+            while end < lines.count && lines[end].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                end += 1
+            }
+            blockRanges.append(start..<end)
+            activeStart = nil
+            activeLastCode = nil
+        }
+
+        for index in lines.indices {
+            let (code, _) = splitCodeAndComment(lines[index])
+            let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if bracketDepth > 0 || braceDepth > 0 {
+                updateDelimiterDepth(code, bracketDepth: &bracketDepth, braceDepth: &braceDepth)
+                if activeStart != nil {
+                    activeLastCode = index
+                }
+                continue
+            }
+
+            if trimmed.isEmpty { continue }
+
+            if let header = parseHeader(trimmed) {
+                switch header {
+                case .table(let name):
+                    let normalized = normalizeIdentifier(name)
+                    if normalized == "keybindings" || normalized == "shortcuts" {
+                        if activeStart == nil {
+                            activeStart = index
+                        }
+                        activeLastCode = index
+                    } else {
+                        closeActive()
+                    }
+                case .array:
+                    closeActive()
+                }
+                continue
+            }
+
+            if let eqIndex = findAssignmentEquals(in: code) {
+                let valuePart = String(code[code.index(after: eqIndex)...])
+                updateDelimiterDepth(valuePart, bracketDepth: &bracketDepth, braceDepth: &braceDepth)
+            }
+
+            if activeStart != nil {
+                activeLastCode = index
+            }
+        }
+        closeActive()
+
+        let renderedLines = renderKeybindings(
+            keybindings,
+            allowCtrlShortcutsInTerminal: allowCtrlShortcutsInTerminal
+        )
+
+        if blockRanges.isEmpty {
+            guard !renderedLines.isEmpty else {
+                return source.isEmpty ? "" : finalizeLines(lines)
+            }
+            while let last = lines.last, last.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.removeLast()
+            }
+            if !lines.isEmpty {
+                lines.append("")
+            }
+            lines.append(contentsOf: renderedLines)
+            return finalizeLines(lines)
+        }
+
+        let insertionIndex = blockRanges[0].lowerBound
+        for range in blockRanges.reversed() {
+            lines.removeSubrange(range)
+        }
+        if !renderedLines.isEmpty {
+            let safeIndex = min(insertionIndex, lines.count)
+            lines.insert(contentsOf: renderedLines, at: safeIndex)
+        }
+
+        lines = collapseExcessiveBlankLines(lines)
+        return finalizeLines(lines)
+    }
+
+    private static func renderKeybindings(
+        _ keybindings: [KeybindingAction: KeybindingShortcut],
+        allowCtrlShortcutsInTerminal: Bool
+    ) -> [String] {
+        var entries: [String] = []
+        if allowCtrlShortcutsInTerminal {
+            entries.append("allow_ctrl_shortcuts_in_terminal = true")
+        }
+        for action in KeybindingAction.allCases {
+            if let custom = keybindings[action], custom != action.defaultShortcut {
+                entries.append("\(action.rawValue) = \(quoteTOMLString(custom.canonicalString))")
+            }
+        }
+        guard !entries.isEmpty else { return [] }
+        return ["[keybindings]"] + entries
     }
 
     private static func renderAgents(_ agents: [AgentPreset]) -> [String] {

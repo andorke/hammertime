@@ -30,7 +30,9 @@ final class LeftSidebarViewController: NSViewController {
 
     var onOpenDiff: ((URL, Bool) -> Void)?
     var onOpenDiffInSplit: ((URL, Bool) -> Void)?
+    var onOpenDiffInStage: ((URL, Bool) -> Void)?
     var onOpenFile: ((URL) -> Void)?
+    var onOpenFileInStage: ((URL) -> Void)?
     var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
     var onSendFileToTerminal: ((URL, UUID) -> Void)?
     var onStagePath: ((String) -> Void)?
@@ -1260,7 +1262,11 @@ final class LeftSidebarViewController: NSViewController {
             return
         }
         let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
-        onOpenDiff?(fileURL, staged)
+        if NSEvent.modifierFlags.contains(.option) {
+            onOpenDiffInStage?(fileURL, staged)
+        } else {
+            onOpenDiff?(fileURL, staged)
+        }
     }
 
     private func applyAmendCheckboxAppearance() {
@@ -1439,9 +1445,19 @@ final class LeftSidebarViewController: NSViewController {
         onOpenDiffInSplit?(payload.fileURL, payload.staged)
     }
 
+    @objc private func contextOpenDiffInStageTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? GitEntryContextPayload else { return }
+        onOpenDiffInStage?(payload.fileURL, payload.staged)
+    }
+
     @objc private func contextOpenFileTapped(_ sender: NSMenuItem) {
         guard let fileURL = sender.representedObject as? URL else { return }
         onOpenFile?(fileURL)
+    }
+
+    @objc private func contextOpenFileInStageTapped(_ sender: NSMenuItem) {
+        guard let fileURL = sender.representedObject as? URL else { return }
+        onOpenFileInStage?(fileURL)
     }
 
     @objc private func contextSendToTerminalTapped(_ sender: NSMenuItem) {
@@ -1705,7 +1721,11 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
             recordSelectionHandled(for: tableView, row: row)
             onFocusSection?(.git)
             let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
-            onOpenDiff?(fileURL, staged)
+            if NSEvent.modifierFlags.contains(.option) {
+                onOpenDiffInStage?(fileURL, staged)
+            } else {
+                onOpenDiff?(fileURL, staged)
+            }
         }
     }
 }
@@ -1893,6 +1913,15 @@ extension LeftSidebarViewController: NSMenuDelegate {
             openDiffSplitItem.representedObject = payload
             menu.addItem(openDiffSplitItem)
 
+            let openDiffStageItem = NSMenuItem(
+                title: "Open Diff in Stage (⌥Click)",
+                action: #selector(contextOpenDiffInStageTapped(_:)),
+                keyEquivalent: ""
+            )
+            openDiffStageItem.target = self
+            openDiffStageItem.representedObject = payload
+            menu.addItem(openDiffStageItem)
+
             let openFileItem = NSMenuItem(
                 title: "Open File",
                 action: #selector(contextOpenFileTapped(_:)),
@@ -1902,6 +1931,16 @@ extension LeftSidebarViewController: NSMenuDelegate {
             openFileItem.representedObject = fileURL
             openFileItem.isEnabled = FileManager.default.fileExists(atPath: fileURL.path)
             menu.addItem(openFileItem)
+
+            let openFileStageItem = NSMenuItem(
+                title: "Open File in Stage",
+                action: #selector(contextOpenFileInStageTapped(_:)),
+                keyEquivalent: ""
+            )
+            openFileStageItem.target = self
+            openFileStageItem.representedObject = fileURL
+            openFileStageItem.isEnabled = FileManager.default.fileExists(atPath: fileURL.path)
+            menu.addItem(openFileStageItem)
 
             menu.addItem(makeSendToTerminalMenuItem(for: fileURL))
 

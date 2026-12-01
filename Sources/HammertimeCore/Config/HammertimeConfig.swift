@@ -137,6 +137,8 @@ public struct HammertimeConfig: Sendable, Equatable {
     public var largeFileThresholdBytes: Int
     public var agents: [AgentPreset]
     public var enableAgentControl: Bool
+    public var allowCtrlShortcutsInTerminal: Bool
+    public var keybindings: [KeybindingAction: KeybindingShortcut]
     public var formatOnSave: Bool
     public var formatters: [FormatterPreset]
     public var actions: [PluginAction]
@@ -155,6 +157,8 @@ public struct HammertimeConfig: Sendable, Equatable {
         largeFileThresholdBytes: Int = 1_048_576,
         agents: [AgentPreset] = HammertimeConfig.defaultAgents,
         enableAgentControl: Bool = false,
+        allowCtrlShortcutsInTerminal: Bool = false,
+        keybindings: [KeybindingAction: KeybindingShortcut] = [:],
         formatOnSave: Bool = true,
         formatters: [FormatterPreset] = [],
         actions: [PluginAction] = [],
@@ -172,11 +176,25 @@ public struct HammertimeConfig: Sendable, Equatable {
         self.largeFileThresholdBytes = largeFileThresholdBytes
         self.agents = agents
         self.enableAgentControl = enableAgentControl
+        self.allowCtrlShortcutsInTerminal = allowCtrlShortcutsInTerminal
+        self.keybindings = keybindings
         self.formatOnSave = formatOnSave
         self.formatters = formatters
         self.actions = actions
         self.themes = themes
         self.plugins = plugins
+    }
+
+    public func shortcut(for action: KeybindingAction) -> KeybindingShortcut {
+        keybindings[action] ?? action.defaultShortcut
+    }
+
+    public var effectiveKeybindings: [KeybindingAction: KeybindingShortcut] {
+        var result: [KeybindingAction: KeybindingShortcut] = [:]
+        for action in KeybindingAction.allCases {
+            result[action] = shortcut(for: action)
+        }
+        return result
     }
 
     private func mergedPresetThemes() -> [HammertimeColorPalette] {
@@ -686,6 +704,27 @@ public enum HammertimeConfigLoader {
         rawValue: String,
         to config: inout HammertimeConfig
     ) {
+        let cleanSection = section.replacingOccurrences(of: "_", with: "").lowercased()
+        if cleanSection == "keybindings" || cleanSection == "shortcuts" {
+            let cleanKey = key.replacingOccurrences(of: "_", with: "").lowercased()
+            if cleanKey == "allowctrlshortcutsinterminal" {
+                if let flag = parseBool(rawValue) {
+                    config.allowCtrlShortcutsInTerminal = flag
+                }
+                return
+            }
+            if let action = KeybindingAction.fromConfigKey(key),
+               let rawShortcut = parseString(rawValue) {
+                let trimmed = rawShortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.caseInsensitiveCompare("default") == .orderedSame {
+                    config.keybindings.removeValue(forKey: action)
+                } else if let shortcut = KeybindingShortcut.parse(trimmed) {
+                    config.keybindings[action] = shortcut
+                }
+            }
+            return
+        }
+
         let normalizedKey = normalizeKey(section: section, key: key)
 
         switch normalizedKey {
@@ -729,6 +768,10 @@ public enum HammertimeConfigLoader {
         case "enableagentcontrol":
             if let flag = parseBool(rawValue) {
                 config.enableAgentControl = flag
+            }
+        case "allowctrlshortcutsinterminal":
+            if let flag = parseBool(rawValue) {
+                config.allowCtrlShortcutsInTerminal = flag
             }
         case "formatonsave":
             if let flag = parseBool(rawValue) {

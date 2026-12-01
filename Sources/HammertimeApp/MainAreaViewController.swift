@@ -11,6 +11,7 @@ final class MainAreaViewController: NSViewController {
     var onMoveTab: ((UUID, UUID, UUID, Int?) -> Void)?
     var onSplitGroup: ((UUID, TerminalSplitAxis) -> Void)?
     var onSplitTab: ((UUID, UUID, TerminalSplitAxis) -> Void)?
+    var onOpenTabInStage: ((UUID, UUID) -> Void)?
     var onNewFile: (() -> Void)?
     var onNewTerminal: (() -> Void)?
     var onOpenProjectTree: ((UUID) -> Void)?
@@ -21,6 +22,7 @@ final class MainAreaViewController: NSViewController {
     var onBifrostTapped: (() -> Void)?
 
     var onOpenFile: ((URL) -> Void)?
+    var onOpenFileInStage: ((URL) -> Void)?
     var onOpenInTerminal: ((URL) -> Void)?
     var onWillMutateFileTreePaths: (([URL]) -> Void)?
     var onDidRenameFileTreeItem: ((URL, URL) -> Void)?
@@ -608,6 +610,9 @@ final class MainAreaViewController: NSViewController {
         controller.onSplitTab = { [weak self] gID, tID, axis in
             self?.onSplitTab?(gID, tID, axis)
         }
+        controller.onOpenTabInStage = { [weak self] gID, tID in
+            self?.onOpenTabInStage?(gID, tID)
+        }
         controller.onNewFile = { [weak self] in
             self?.onNewFile?()
         }
@@ -644,6 +649,9 @@ final class MainAreaViewController: NSViewController {
         let controller = ProjectTreeViewController()
         controller.onOpenFile = { [weak self] url in
             self?.onOpenFile?(url)
+        }
+        controller.onOpenInStage = { [weak self] url in
+            self?.onOpenFileInStage?(url)
         }
         controller.onOpenInTerminal = { [weak self] url in
             self?.onOpenInTerminal?(url)
@@ -833,6 +841,7 @@ final class MainTabGroupViewController: NSViewController {
     var onMoveTab: ((UUID, UUID, UUID, Int?) -> Void)?
     var onSplitGroup: ((UUID, TerminalSplitAxis) -> Void)?
     var onSplitTab: ((UUID, UUID, TerminalSplitAxis) -> Void)?
+    var onOpenTabInStage: ((UUID, UUID) -> Void)?
     var onNewFile: (() -> Void)?
     var onNewTerminal: (() -> Void)?
     var onOpenProjectTree: ((UUID) -> Void)?
@@ -1273,6 +1282,10 @@ final class MainTabGroupViewController: NSViewController {
                     onSplitTab: { [weak self] axis in
                         guard let self else { return }
                         self.onSplitTab?(self.groupID, tab.id, axis)
+                    },
+                    onOpenInStage: { [weak self] in
+                        guard let self else { return }
+                        self.onOpenTabInStage?(self.groupID, tab.id)
                     }
                 )
                 pillViewsByTabID[tab.id] = created
@@ -1695,6 +1708,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
     private let onClose: () -> Void
     private let onCloseOthers: () -> Void
     private let onSplitTab: (TerminalSplitAxis) -> Void
+    private let onOpenInStage: () -> Void
 
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -1710,7 +1724,8 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         onSelect: @escaping () -> Void,
         onClose: @escaping () -> Void,
         onCloseOthers: @escaping () -> Void,
-        onSplitTab: @escaping (TerminalSplitAxis) -> Void
+        onSplitTab: @escaping (TerminalSplitAxis) -> Void,
+        onOpenInStage: @escaping () -> Void
     ) {
         self.tabID = tab.id
         self.groupID = groupID
@@ -1723,6 +1738,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         self.onClose = onClose
         self.onCloseOthers = onCloseOthers
         self.onSplitTab = onSplitTab
+        self.onOpenInStage = onOpenInStage
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -1851,6 +1867,21 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         splitDownItem.target = self
         menu.addItem(splitDownItem)
 
+        switch tab.kind {
+        case .file, .diff:
+            if tab.fileURL != nil {
+                let stageItem = NSMenuItem(
+                    title: "Open in Right Stage",
+                    action: #selector(contextOpenInStageTapped),
+                    keyEquivalent: ""
+                )
+                stageItem.target = self
+                menu.addItem(stageItem)
+            }
+        case .terminal, .projectTree:
+            break
+        }
+
         menu.addItem(.separator())
 
         let closeItem = NSMenuItem(
@@ -1879,6 +1910,10 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
 
     @objc private func contextSplitDownTapped() {
         onSplitTab(.horizontal)
+    }
+
+    @objc private func contextOpenInStageTapped() {
+        onOpenInStage()
     }
 
     @objc private func contextCloseOthersTapped() {

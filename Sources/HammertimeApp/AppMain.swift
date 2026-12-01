@@ -34,6 +34,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     private var pendingSessionSaveWorkItem: DispatchWorkItem?
     private var themeMenu: NSMenu?
     private var newWindowMenu: NSMenu?
+    private var actionMenuItems: [KeybindingAction: NSMenuItem] = [:]
 
     private var globalConfig: HammertimeConfig = HammertimeConfigLoader.load()
     private var controlServer: ControlSocketServer?
@@ -72,6 +73,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     func applicationDidFinishLaunching(_ notification: Notification) {
         globalConfig = HammertimeConfigLoader.load()
         NSApp.mainMenu = makeMainMenu()
+        applyKeybindingsToApp()
         syncAgentControlServer()
         refreshInstalledHooksIfNeeded()
 
@@ -608,6 +610,8 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     private func makeSettingsState() -> SettingsWindowController.State {
         SettingsWindowController.State(
             editableSettings: HammertimeConfigWriter.EditableSettings(config: globalConfig),
+            keybindings: globalConfig.keybindings,
+            allowCtrlShortcutsInTerminal: globalConfig.allowCtrlShortcutsInTerminal,
             availablePalettes: availableThemePalettes,
             agents: globalConfig.agents,
             pluginHookAgents: activeWindowController?.pluginAgentsWithHooks()
@@ -615,6 +619,42 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             isAgentControlEffective: isAgentControlEnabled,
             activeProjectConfigURL: activeWindowController?.activeProjectConfigURL
         )
+    }
+
+    private func applyGlobalKeybindingsUpdate(
+        _ keybindings: [KeybindingAction: KeybindingShortcut],
+        allowCtrlShortcutsInTerminal: Bool
+    ) {
+        do {
+            try HammertimeConfigWriter.updateGlobalKeybindings(
+                keybindings,
+                allowCtrlShortcutsInTerminal: allowCtrlShortcutsInTerminal
+            )
+        } catch {
+            showAppErrorAlert(error)
+            return
+        }
+
+        globalConfig.keybindings = keybindings
+        globalConfig.allowCtrlShortcutsInTerminal = allowCtrlShortcutsInTerminal
+        for controller in windowControllers {
+            controller.applyBroadcastKeybindingsUpdate(
+                keybindings,
+                allowCtrlShortcutsInTerminal: allowCtrlShortcutsInTerminal
+            )
+        }
+        applyKeybindingsToApp()
+        refreshSettingsWindow()
+    }
+
+    private func applyKeybindingsToApp() {
+        for action in KeybindingAction.allCases {
+            if let item = actionMenuItems[action] {
+                globalConfig.shortcut(for: action).apply(to: item)
+            }
+        }
+        TerminalShortcutYieldRegistry.shared.update(from: globalConfig)
+        keymapsController?.updateKeybindings(globalConfig.keybindings)
     }
 
     private func refreshSettingsWindow() {
@@ -1145,8 +1185,15 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     @objc private func showSettings(_ sender: Any?) {
+        presentSettings(initialTab: nil)
+    }
+
+    private func presentSettings(initialTab: SettingsWindowController.Tab?) {
         if let existing = settingsController {
             existing.update(state: makeSettingsState())
+            if let initialTab {
+                existing.selectTab(initialTab)
+            }
             existing.present(relativeTo: activeWindowController?.window)
             return
         }
@@ -1154,6 +1201,9 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         let controller = SettingsWindowController(state: makeSettingsState())
         controller.onUpdateSettings = { [weak self] editable in
             self?.applyGlobalSettingsUpdate(editable)
+        }
+        controller.onUpdateKeybindings = { [weak self] keybindings, allowCtrl in
+            self?.applyGlobalKeybindingsUpdate(keybindings, allowCtrlShortcutsInTerminal: allowCtrl)
         }
         controller.onUpdateAgents = { [weak self] agents in
             self?.applyGlobalAgentsUpdate(agents)
@@ -1180,6 +1230,9 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             self?.settingsController = nil
         }
         settingsController = controller
+        if let initialTab {
+            controller.selectTab(initialTab)
+        }
         controller.present(relativeTo: activeWindowController?.window)
     }
 
@@ -1221,10 +1274,15 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
     @objc private func showKeymaps(_ sender: Any?) {
         guard keymapsController == nil else {
+            keymapsController?.updateKeybindings(globalConfig.keybindings)
             keymapsController?.window?.makeKeyAndOrderFront(nil)
             return
         }
         let controller = KeymapsWindowController()
+        controller.updateKeybindings(globalConfig.keybindings)
+        controller.onCustomizeShortcuts = { [weak self] in
+            self?.presentSettings(initialTab: .shortcuts)
+        }
         controller.onDismiss = { [weak self] in
             self?.keymapsController = nil
         }
@@ -1304,6 +1362,14 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         activeWindowController?.toggleRightStagePanel()
     }
 
+    @objc private func openActiveInRightStage(_ sender: Any?) {
+        activeWindowController?.openActiveInRightStage()
+    }
+
+    @objc private func openActiveOrFirstDiff(_ sender: Any?) {
+        activeWindowController?.openActiveOrFirstDiff()
+    }
+
     @objc private func splitMainPaneRight(_ sender: Any?) {
         activeWindowController?.splitActiveMainGroup(axis: .vertical)
     }
@@ -1313,6 +1379,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     private func makeMainMenu() -> NSMenu {
+        actionMenuItems.removeAll()
         let mainMenu = NSMenu()
 
         let appMenuItem = NSMenuItem()
@@ -1338,8 +1405,10 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         fileMenu.addItem(withTitle: "Open...", action: #selector(openProject(_:)), keyEquivalent: "o")
         let quickOpenItem = fileMenu.addItem(withTitle: "Quick Open...", action: #selector(quickOpen(_:)), keyEquivalent: "o")
         quickOpenItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.quickOpen] = quickOpenItem
         let recentFilesItem = fileMenu.addItem(withTitle: "Recent & Agent Files...", action: #selector(showRecentAndAgentFiles(_:)), keyEquivalent: "e")
         recentFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.recentFiles] = recentFilesItem
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Save", action: #selector(saveActiveFile(_:)), keyEquivalent: "s")
         fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeActiveTab(_:)), keyEquivalent: "w")
@@ -1388,6 +1457,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             keyEquivalent: "f"
         )
         findInFilesItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.findInFiles] = findInFilesItem
         editMenu.addItem(.separator())
         let sendSelectionItem = editMenu.addItem(
             withTitle: "Send Selection to Agent",
@@ -1395,12 +1465,14 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             keyEquivalent: "l"
         )
         sendSelectionItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.sendSelectionToAgent] = sendSelectionItem
         let formatDocumentItem = editMenu.addItem(
             withTitle: "Format Document",
             action: #selector(formatDocument(_:)),
             keyEquivalent: "f"
         )
         formatDocumentItem.keyEquivalentModifierMask = [.option, .shift]
+        actionMenuItems[.formatDocument] = formatDocumentItem
         editMenu.addItem(.separator())
         let toggleCommentItem = editMenu.addItem(
             withTitle: "Toggle Comment",
@@ -1433,6 +1505,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             keyEquivalent: "p"
         )
         commandPaletteItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.commandPalette] = commandPaletteItem
         let themeMenuItem = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
         let themeMenu = NSMenu(title: "Theme")
         themeMenu.delegate = self
@@ -1440,23 +1513,37 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         themeMenuItem.submenu = themeMenu
         viewMenu.addItem(themeMenuItem)
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "Workspaces & Terminals", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
-        viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
+        let projectFilesItem = viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
+        actionMenuItems[.toggleProjectTree] = projectFilesItem
+        let workspacesItem = viewMenu.addItem(withTitle: "Workspaces & Terminals", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
+        actionMenuItems[.toggleWorkspaces] = workspacesItem
+        let gitSidebarItem = viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
+        actionMenuItems[.toggleGitSidebar] = gitSidebarItem
         let gitLogViewItem = viewMenu.addItem(withTitle: "Git Log", action: #selector(toggleGitLogDock(_:)), keyEquivalent: "9")
         gitLogViewItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.toggleGitLog] = gitLogViewItem
         let stageViewItem = viewMenu.addItem(withTitle: "Stage Panel", action: #selector(toggleRightStagePanel(_:)), keyEquivalent: "e")
         stageViewItem.keyEquivalentModifierMask = [.command]
+        actionMenuItems[.toggleStagePanel] = stageViewItem
+        let openInStageItem = viewMenu.addItem(withTitle: "Open File / Diff in Stage", action: #selector(openActiveInRightStage(_:)), keyEquivalent: "e")
+        openInStageItem.keyEquivalentModifierMask = [.command, .option]
+        actionMenuItems[.openInStage] = openInStageItem
         viewMenu.addItem(.separator())
-        viewMenu.addItem(withTitle: "Split Pane Right", action: #selector(splitMainPaneRight(_:)), keyEquivalent: "\\")
+        let splitRightItem = viewMenu.addItem(withTitle: "Split Pane Right", action: #selector(splitMainPaneRight(_:)), keyEquivalent: "\\")
+        actionMenuItems[.splitPaneRight] = splitRightItem
         let splitDownItem = viewMenu.addItem(withTitle: "Split Pane Down", action: #selector(splitMainPaneDown(_:)), keyEquivalent: "\\")
         splitDownItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.splitPaneDown] = splitDownItem
         viewMenuItem.submenu = viewMenu
         mainMenu.addItem(viewMenuItem)
 
         let gitMenuItem = NSMenuItem()
         let gitMenu = NSMenu(title: "Git")
-        gitMenu.addItem(withTitle: "Commit", action: #selector(commitChanges(_:)), keyEquivalent: "k")
+        let openDiffMenuItem = gitMenu.addItem(withTitle: "Open / Toggle Diff", action: #selector(openActiveOrFirstDiff(_:)), keyEquivalent: "d")
+        openDiffMenuItem.keyEquivalentModifierMask = [.control]
+        actionMenuItems[.openDiff] = openDiffMenuItem
+        let commitMenuItem = gitMenu.addItem(withTitle: "Commit", action: #selector(commitChanges(_:)), keyEquivalent: "k")
+        actionMenuItems[.commitChanges] = commitMenuItem
         gitMenu.addItem(withTitle: "Amend Last Commit", action: #selector(gitAmendLastCommit(_:)), keyEquivalent: "")
         gitMenu.addItem(.separator())
         gitMenu.addItem(withTitle: "Fetch", action: #selector(gitFetch(_:)), keyEquivalent: "")
@@ -1493,20 +1580,24 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
         let terminalMenuItem = NSMenuItem()
         let terminalMenu = NSMenu(title: "Terminal")
-        terminalMenu.addItem(withTitle: "New Terminal Tab", action: #selector(newTerminalTab(_:)), keyEquivalent: "t")
-        terminalMenu.addItem(withTitle: "Split Vertically", action: #selector(splitTerminalVertically(_:)), keyEquivalent: "d")
+        let newTermItem = terminalMenu.addItem(withTitle: "New Terminal Tab", action: #selector(newTerminalTab(_:)), keyEquivalent: "t")
+        actionMenuItems[.newTerminal] = newTermItem
+        let splitVertTermItem = terminalMenu.addItem(withTitle: "Split Vertically", action: #selector(splitTerminalVertically(_:)), keyEquivalent: "d")
+        actionMenuItems[.splitTerminalVertically] = splitVertTermItem
         let splitHorizItem = terminalMenu.addItem(
             withTitle: "Split Horizontally",
             action: #selector(splitTerminalHorizontally(_:)),
             keyEquivalent: "d"
         )
         splitHorizItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.splitTerminalHorizontally] = splitHorizItem
         terminalMenu.addItem(.separator())
-        terminalMenu.addItem(
+        let nextAttnItem = terminalMenu.addItem(
             withTitle: "Next Attention Terminal",
             action: #selector(jumpToNextAttentionTerminal(_:)),
             keyEquivalent: "j"
         )
+        actionMenuItems[.nextAttentionTerminal] = nextAttnItem
         terminalMenuItem.submenu = terminalMenu
         mainMenu.addItem(terminalMenuItem)
 
@@ -1693,6 +1784,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var busyGitRemoteWorkspaces: Set<UUID> = []
     private var gitRefreshGenerations: [UUID: UInt64] = [:]
     private var diffLoadGenerations: [UUID: UInt64] = [:]
+    private var stageDiffLoadGeneration: UInt64 = 0
     private var gitGutterGenerations: [UUID: UInt64] = [:]
     private var configs: [UUID: HammertimeConfig] = [:]
     private var diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)] = [:]
@@ -2978,6 +3070,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         syncUI()
     }
 
+    func applyBroadcastKeybindingsUpdate(
+        _ keybindings: [KeybindingAction: KeybindingShortcut],
+        allowCtrlShortcutsInTerminal: Bool
+    ) {
+        globalConfig.keybindings = keybindings
+        globalConfig.allowCtrlShortcutsInTerminal = allowCtrlShortcutsInTerminal
+        for workspaceID in Array(configs.keys) {
+            configs[workspaceID]?.keybindings = keybindings
+            configs[workspaceID]?.allowCtrlShortcutsInTerminal = allowCtrlShortcutsInTerminal
+        }
+    }
+
     func applyBroadcastTheme(_ theme: HammertimeTheme) {
         globalConfig.theme = theme
         for workspaceID in Array(configs.keys) {
@@ -3453,6 +3557,43 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self, let wsID = self.appState.activeWorkspaceID else { return }
             _ = self.pasteTextToTerminal(ref, tabID: tabID, in: wsID)
         }
+        rightStageController.gitChangesProvider = { [weak self] in
+            guard let self,
+                  let wsID = self.appState.activeWorkspaceID,
+                  let workspace = self.appState.activeWorkspace,
+                  let status = self.gitStatuses[wsID] else {
+                return []
+            }
+            var items: [(path: String, fileURL: URL, staged: Bool)] = []
+            for entry in status.unstagedEntries {
+                items.append((entry.path, workspace.rootURL.appendingPathComponent(entry.path), false))
+            }
+            for entry in status.stagedEntries {
+                items.append((entry.path, workspace.rootURL.appendingPathComponent(entry.path), true))
+            }
+            return items
+        }
+        rightStageController.openFilesProvider = { [weak self] in
+            guard let workspace = self?.appState.activeWorkspace else { return [] }
+            var seen: Set<String> = []
+            var items: [(title: String, fileURL: URL)] = []
+            for group in workspace.mainPaneRoot.allTabGroups {
+                for tab in group.tabs {
+                    guard case .file = tab.kind, let url = tab.fileURL else { continue }
+                    let key = url.standardizedFileURL.path
+                    if seen.insert(key).inserted {
+                        items.append((tab.title, url))
+                    }
+                }
+            }
+            return items
+        }
+        rightStageController.onRequestLoadDiffInStage = { [weak self] fileURL, staged in
+            self?.openDiffInRightStage(fileURL: fileURL, staged: staged)
+        }
+        rightStageController.onRequestOpenFileInStage = { [weak self] fileURL in
+            self?.openFileInRightStage(fileURL: fileURL)
+        }
 
         gitLogController.onGitMutationCompleted = { [weak self] rootURL in
             guard let self else { return }
@@ -3584,6 +3725,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.loadDiff(for: createdTab, in: wsID)
             }
         }
+        leftController.onOpenDiffInStage = { [weak self] url, staged in
+            self?.openDiffInRightStage(fileURL: url, staged: staged)
+        }
         leftController.onOpenFile = { [weak self] url in
             guard let self else { return }
             self.appState.stageLayoutMode = .terminal
@@ -3591,6 +3735,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 context.openFile(url)
             }
             self.syncUI()
+        }
+        leftController.onOpenFileInStage = { [weak self] url in
+            self?.openFileInRightStage(fileURL: url)
         }
         leftController.openTerminalTargetsProvider = { [weak self] in
             guard let workspace = self?.appState.activeWorkspace else { return [] }
@@ -3720,6 +3867,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             self.syncUI()
         }
+        mainAreaController.onOpenTabInStage = { [weak self] _, tabID in
+            guard let self,
+                  let tab = self.appState.activeWorkspace?.mainPaneRoot.tab(withID: tabID),
+                  let fileURL = tab.fileURL else {
+                return
+            }
+            switch tab.kind {
+            case .diff(let staged):
+                self.openDiffInRightStage(fileURL: fileURL, staged: staged)
+            case .file:
+                self.openFileInRightStage(fileURL: fileURL)
+            case .terminal, .projectTree:
+                break
+            }
+        }
         mainAreaController.onNewFile = { [weak self] in
             self?.promptNewFile()
         }
@@ -3762,6 +3924,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 context.openFile(url)
             }
             self.syncUI()
+        }
+        mainAreaController.onOpenFileInStage = { [weak self] url in
+            self?.openFileInRightStage(fileURL: url)
         }
         mainAreaController.onOpenInTerminal = { [weak self] directoryURL in
             self?.addTerminalSession(workingDirectory: directoryURL)
@@ -5271,6 +5436,239 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func toggleRightStagePanel() {
         mainHostController.toggleRightStage()
         rightStageController.setWideState(mainHostController.isRightStageWideMode)
+    }
+
+    func openActiveOrFirstDiff() {
+        guard let workspace = appState.activeWorkspace,
+              let wsID = appState.activeWorkspaceID else {
+            NSSound.beep()
+            return
+        }
+
+        if let activeTab = workspace.activeTab {
+            switch activeTab.kind {
+            case .diff:
+                if let activeGroup = workspace.activeGroup {
+                    let fallbackInGroup = activeGroup.tabs.first(where: {
+                        if case .terminal = $0.kind { return true }
+                        return false
+                    }) ?? activeGroup.tabs.first(where: {
+                        if case .diff = $0.kind { return false }
+                        return true
+                    })
+                    if let targetTab = fallbackInGroup {
+                        appState.updateActiveWorkspace { context in
+                            _ = context.selectTab(id: targetTab.id, inGroup: activeGroup.id)
+                        }
+                        syncUI()
+                        if case .terminal = targetTab.kind, let refreshed = appState.activeWorkspace {
+                            mainAreaController.focusActiveTerminal(in: refreshed)
+                        }
+                        return
+                    }
+                }
+                if let terminalTabID = workspace.preferredTerminalTabID() {
+                    appState.focusTerminal(tabID: terminalTabID, in: wsID)
+                    syncUI()
+                    if let refreshed = appState.activeWorkspace {
+                        mainAreaController.focusActiveTerminal(in: refreshed)
+                    }
+                    return
+                }
+                loadDiff(for: activeTab, in: wsID)
+                return
+
+            case .file:
+                if let fileURL = activeTab.fileURL {
+                    let staged = preferredStagedFlag(for: fileURL, in: workspace, workspaceID: wsID)
+                    openDiffInMainTab(fileURL: fileURL, staged: staged, workspaceID: wsID)
+                    return
+                }
+
+            case .terminal, .projectTree:
+                break
+            }
+        }
+
+        if let activeGroup = workspace.activeGroup,
+           let existingDiff = activeGroup.tabs.first(where: {
+               if case .diff = $0.kind { return true }
+               return false
+           }) {
+            appState.stageLayoutMode = .terminal
+            appState.updateActiveWorkspace { context in
+                _ = context.selectTab(id: existingDiff.id, inGroup: activeGroup.id)
+            }
+            syncUI()
+            loadDiff(for: existingDiff, in: wsID)
+            return
+        }
+
+        if let status = gitStatuses[wsID] {
+            if let entry = status.unstagedEntries.first {
+                let url = workspace.rootURL.appendingPathComponent(entry.path)
+                openDiffInMainTab(fileURL: url, staged: false, workspaceID: wsID)
+                return
+            }
+            if let entry = status.stagedEntries.first {
+                let url = workspace.rootURL.appendingPathComponent(entry.path)
+                openDiffInMainTab(fileURL: url, staged: true, workspaceID: wsID)
+                return
+            }
+        }
+
+        for group in workspace.mainPaneRoot.allTabGroups {
+            if let existingDiff = group.tabs.first(where: {
+                if case .diff = $0.kind { return true }
+                return false
+            }) {
+                appState.stageLayoutMode = .terminal
+                appState.updateActiveWorkspace { context in
+                    _ = context.selectTab(id: existingDiff.id, inGroup: group.id)
+                }
+                syncUI()
+                loadDiff(for: existingDiff, in: wsID)
+                return
+            }
+        }
+
+        NSSound.beep()
+    }
+
+    func openActiveInRightStage() {
+        guard let workspace = appState.activeWorkspace,
+              let wsID = appState.activeWorkspaceID else {
+            mainHostController.setRightStageVisible(true)
+            rightStageController.setWideState(mainHostController.isRightStageWideMode)
+            syncUI()
+            return
+        }
+
+        if let activeTab = workspace.activeTab, let fileURL = activeTab.fileURL {
+            switch activeTab.kind {
+            case .diff(let staged):
+                openDiffInRightStage(fileURL: fileURL, staged: staged)
+                return
+            case .file:
+                if let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL),
+                   let entry = gitStatuses[wsID]?.entries.first(where: { $0.path == relPath }) {
+                    let staged = entry.isStaged && !entry.isUnstaged && !entry.isUntracked
+                    openDiffInRightStage(fileURL: fileURL, staged: staged)
+                } else {
+                    openFileInRightStage(fileURL: fileURL)
+                }
+                return
+            case .terminal, .projectTree:
+                break
+            }
+        }
+
+        if let status = gitStatuses[wsID] {
+            if let entry = status.unstagedEntries.first {
+                openDiffInRightStage(fileURL: workspace.rootURL.appendingPathComponent(entry.path), staged: false)
+                return
+            }
+            if let entry = status.stagedEntries.first {
+                openDiffInRightStage(fileURL: workspace.rootURL.appendingPathComponent(entry.path), staged: true)
+                return
+            }
+        }
+
+        mainHostController.setRightStageVisible(true)
+        rightStageController.setWideState(mainHostController.isRightStageWideMode)
+        syncUI()
+    }
+
+    func openDiffInRightStage(fileURL: URL, staged: Bool) {
+        guard let workspace = appState.activeWorkspace,
+              let wsID = appState.activeWorkspaceID else { return }
+        guard let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL) else {
+            openFileInRightStage(fileURL: fileURL)
+            return
+        }
+
+        let isUntracked = !staged && (gitStatuses[wsID]?.entries.first { $0.path == relPath }?.isUntracked ?? false)
+        let service = gitService
+        let rootURL = workspace.rootURL
+        let terminals = workspace.terminalTabs().map { DiffTerminalTarget(tabID: $0.id, title: $0.title) }
+        let preferredTerminal = workspace.preferredTerminalTabID()
+        let title = staged ? "\(fileURL.lastPathComponent) (Staged)" : fileURL.lastPathComponent
+
+        stageDiffLoadGeneration &+= 1
+        let generation = stageDiffLoadGeneration
+
+        mainHostController.setRightStageVisible(true)
+        rightStageController.setWideState(mainHostController.isRightStageWideMode)
+
+        Task { [weak self] in
+            let parsed: GitFileDiff?
+            do {
+                let rawDiff: String
+                if isUntracked {
+                    rawDiff = try await service.untrackedDiff(in: rootURL, path: relPath)
+                } else {
+                    rawDiff = try await service.diff(in: rootURL, path: relPath, staged: staged)
+                }
+                parsed = GitDiffParser.parseSingle(rawDiff)
+            } catch {
+                parsed = nil
+            }
+            await MainActor.run {
+                guard let self,
+                      self.stageDiffLoadGeneration == generation,
+                      self.appState.activeWorkspaceID == wsID else {
+                    return
+                }
+                self.rightStageController.showDiff(
+                    workspaceRootURL: rootURL,
+                    fileURL: fileURL,
+                    title: title,
+                    diff: parsed,
+                    staged: staged,
+                    isUntracked: isUntracked,
+                    isReadOnly: true,
+                    availableTerminals: terminals,
+                    preferredTerminalTabID: preferredTerminal
+                )
+                self.mainHostController.setRightStageVisible(true)
+                self.rightStageController.setWideState(self.mainHostController.isRightStageWideMode)
+                self.syncUI()
+            }
+        }
+    }
+
+    func openFileInRightStage(fileURL: URL) {
+        let wsID = appState.activeWorkspaceID
+        let wsRoot = appState.activeWorkspace?.rootURL
+        rightStageController.openTarget(
+            .localFile(fileURL),
+            requestedTab: .auto,
+            workspaceID: wsID,
+            workspaceRootURL: wsRoot
+        )
+        mainHostController.setRightStageVisible(true)
+        rightStageController.setWideState(mainHostController.isRightStageWideMode)
+        syncUI()
+    }
+
+    private func preferredStagedFlag(for fileURL: URL, in workspace: WorkspaceContext, workspaceID: UUID) -> Bool {
+        guard let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL),
+              let entry = gitStatuses[workspaceID]?.entries.first(where: { $0.path == relPath }) else {
+            return false
+        }
+        return entry.isStaged && !entry.isUnstaged && !entry.isUntracked
+    }
+
+    private func openDiffInMainTab(fileURL: URL, staged: Bool, workspaceID: UUID) {
+        appState.stageLayoutMode = .terminal
+        var createdTab: MainTabItem?
+        appState.updateActiveWorkspace { context in
+            createdTab = context.openDiff(fileURL, staged: staged)
+        }
+        syncUI()
+        if let createdTab {
+            loadDiff(for: createdTab, in: workspaceID)
+        }
     }
 
     func handleControlOpenStage(

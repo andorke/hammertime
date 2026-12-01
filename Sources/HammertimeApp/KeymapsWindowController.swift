@@ -23,98 +23,114 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
     }
 
     var onDismiss: (() -> Void)?
+    var onCustomizeShortcuts: (() -> Void)?
 
-    private static let categories: [ShortcutCategory] = [
-        ShortcutCategory(
-            title: "File & Navigation",
-            lucideName: "folder-open",
-            fallbackSymbol: "doc",
-            items: [
-                ShortcutItem(action: "New File", keys: ["⌘N"]),
-                ShortcutItem(action: "New Window", keys: ["⌘⇧N"], keywords: "window"),
-                ShortcutItem(action: "Open Workspace / File", keys: ["⌘O"]),
-                ShortcutItem(action: "Quick Open", keys: ["⌘⇧O"], keywords: "fuzzy file finder"),
-                ShortcutItem(action: "Recent & Agent Files", keys: ["⌘⇧E"], keywords: "history touched"),
-                ShortcutItem(action: "Save", keys: ["⌘S"]),
-                ShortcutItem(action: "Close Tab", keys: ["⌘W"]),
-                ShortcutItem(action: "Settings", keys: ["⌘,"], keywords: "preferences config theme hooks"),
-                ShortcutItem(action: "Quit Hammertime", keys: ["⌘Q"]),
-            ]
-        ),
-        ShortcutCategory(
-            title: "Editing & Search",
-            lucideName: "file-text",
-            fallbackSymbol: "pencil",
-            items: [
-                ShortcutItem(action: "Undo", keys: ["⌘Z"]),
-                ShortcutItem(action: "Redo", keys: ["⌘⇧Z"]),
-                ShortcutItem(action: "Cut / Copy / Paste", keys: ["⌘X", "⌘C", "⌘V"]),
-                ShortcutItem(action: "Select All", keys: ["⌘A"]),
-                ShortcutItem(action: "Find", keys: ["⌘F"]),
-                ShortcutItem(action: "Find and Replace", keys: ["⌘⌥F"]),
-                ShortcutItem(action: "Find Next", keys: ["⌘G"]),
-                ShortcutItem(action: "Find Previous", keys: ["⌘⇧G"]),
-                ShortcutItem(action: "Find in Files", keys: ["⌘⇧F"], keywords: "ripgrep search project"),
-                ShortcutItem(action: "Toggle Comment", keys: ["⌘/"], keywords: "line comment"),
-                ShortcutItem(action: "Move Line Up", keys: ["⌥↑"]),
-                ShortcutItem(action: "Move Line Down", keys: ["⌥↓"]),
-                ShortcutItem(action: "Format Document", keys: ["⌥⇧F"], keywords: "prettier swiftformat"),
-                ShortcutItem(action: "Send Selection to Agent", keys: ["⌘⇧L"], keywords: "terminal context"),
-                ShortcutItem(action: "Add Cursor (Multi-cursor)", keys: ["⌘Click", "⌥⇧Click"]),
-            ]
-        ),
-        ShortcutCategory(
-            title: "View & Layout",
-            lucideName: "layers",
-            fallbackSymbol: "rectangle.split.2x1",
-            items: [
-                ShortcutItem(action: "Command Palette", keys: ["⌘⇧P"], keywords: "actions commands"),
-                ShortcutItem(action: "Project Files", keys: ["⌘1"], keywords: "tree explorer"),
-                ShortcutItem(action: "Workspaces & Terminals Pods", keys: ["⌘2"], keywords: "sidebar pods agents"),
-                ShortcutItem(action: "Git Sidebar", keys: ["⌘9"]),
-                ShortcutItem(action: "Git Log Tree Dock", keys: ["⌘⇧9"], keywords: "history graph commits branches"),
-                ShortcutItem(action: "Right Stage Panel", keys: ["⌘E"], keywords: "stage preview web diff source"),
-                ShortcutItem(action: "Split Pane Right", keys: ["⌘\\"]),
-                ShortcutItem(action: "Split Pane Down", keys: ["⌘⇧\\"]),
-            ]
-        ),
-        ShortcutCategory(
-            title: "Git",
-            lucideName: "git-branch",
-            fallbackSymbol: "arrow.triangle.branch",
-            items: [
-                ShortcutItem(action: "Commit", keys: ["⌘K"]),
-                ShortcutItem(action: "Next Change", keys: ["F7"], keywords: "diff hunk"),
-                ShortcutItem(action: "Previous Change", keys: ["⇧F7"], keywords: "diff hunk"),
-                ShortcutItem(action: "Git Log: Go to Parent / Child", keys: ["→", "←"], keywords: "graph history navigate"),
-                ShortcutItem(action: "Git Log: Focus Search", keys: ["⌘L"], keywords: "filter commits"),
-                ShortcutItem(action: "Git Log: Back / Forward History", keys: ["⌘[", "⌘]"], keywords: "navigation history"),
-            ]
-        ),
-        ShortcutCategory(
-            title: "Terminal & Agents",
-            lucideName: "terminal",
-            fallbackSymbol: "terminal",
-            items: [
-                ShortcutItem(action: "New Terminal Tab", keys: ["⌘T"]),
-                ShortcutItem(action: "Split Terminal Vertically", keys: ["⌘D"]),
-                ShortcutItem(action: "Split Terminal Horizontally", keys: ["⌘⇧D"]),
-                ShortcutItem(action: "Next Attention Terminal", keys: ["⌘J"], keywords: "needs input agent bell"),
-            ]
-        ),
-        ShortcutCategory(
-            title: "Project Files Tree",
-            lucideName: "folder",
-            fallbackSymbol: "folder",
-            items: [
-                ShortcutItem(action: "Duplicate", keys: ["⌘D"]),
-                ShortcutItem(action: "Rename", keys: ["⇧F6"]),
-                ShortcutItem(action: "Delete", keys: ["⌘⌫"]),
-                ShortcutItem(action: "Copy Absolute Path", keys: ["⌘⇧C"]),
-                ShortcutItem(action: "Copy Relative Path", keys: ["⌘⌥⇧C"]),
-            ]
-        ),
-    ]
+    private var customKeybindings: [KeybindingAction: KeybindingShortcut] = [:]
+
+    private func resolvedCategories() -> [ShortcutCategory] {
+        func key(_ action: KeybindingAction) -> String {
+            (customKeybindings[action] ?? action.defaultShortcut).displayString
+        }
+
+        return [
+            ShortcutCategory(
+                title: "File & Navigation",
+                lucideName: "folder-open",
+                fallbackSymbol: "doc",
+                items: [
+                    ShortcutItem(action: "New File", keys: ["⌘N"]),
+                    ShortcutItem(action: "New Window", keys: ["⌘⇧N"], keywords: "window"),
+                    ShortcutItem(action: "Open Workspace / File", keys: ["⌘O"]),
+                    ShortcutItem(action: "Quick Open", keys: [key(.quickOpen)], keywords: "fuzzy file finder"),
+                    ShortcutItem(action: "Recent & Agent Files", keys: [key(.recentFiles)], keywords: "history touched"),
+                    ShortcutItem(action: "Save", keys: ["⌘S"]),
+                    ShortcutItem(action: "Close Tab", keys: ["⌘W"]),
+                    ShortcutItem(action: "Settings", keys: ["⌘,"], keywords: "preferences config theme hooks shortcuts"),
+                    ShortcutItem(action: "Quit Hammertime", keys: ["⌘Q"]),
+                ]
+            ),
+            ShortcutCategory(
+                title: "Editing & Search",
+                lucideName: "file-text",
+                fallbackSymbol: "pencil",
+                items: [
+                    ShortcutItem(action: "Undo", keys: ["⌘Z"]),
+                    ShortcutItem(action: "Redo", keys: ["⌘⇧Z"]),
+                    ShortcutItem(action: "Cut / Copy / Paste", keys: ["⌘X", "⌘C", "⌘V"]),
+                    ShortcutItem(action: "Select All", keys: ["⌘A"]),
+                    ShortcutItem(action: "Find", keys: ["⌘F"]),
+                    ShortcutItem(action: "Find and Replace", keys: ["⌘⌥F"]),
+                    ShortcutItem(action: "Find Next", keys: ["⌘G"]),
+                    ShortcutItem(action: "Find Previous", keys: ["⌘⇧G"]),
+                    ShortcutItem(action: "Find in Files", keys: [key(.findInFiles)], keywords: "ripgrep search project"),
+                    ShortcutItem(action: "Toggle Comment", keys: ["⌘/"], keywords: "line comment"),
+                    ShortcutItem(action: "Move Line Up", keys: ["⌥↑"]),
+                    ShortcutItem(action: "Move Line Down", keys: ["⌥↓"]),
+                    ShortcutItem(action: "Format Document", keys: [key(.formatDocument)], keywords: "prettier swiftformat"),
+                    ShortcutItem(action: "Send Selection to Agent", keys: [key(.sendSelectionToAgent)], keywords: "terminal context"),
+                    ShortcutItem(action: "Add Cursor (Multi-cursor)", keys: ["⌘Click", "⌥⇧Click"]),
+                ]
+            ),
+            ShortcutCategory(
+                title: "View & Layout",
+                lucideName: "layers",
+                fallbackSymbol: "rectangle.split.2x1",
+                items: [
+                    ShortcutItem(action: "Command Palette", keys: [key(.commandPalette)], keywords: "actions commands"),
+                    ShortcutItem(action: "Project Files", keys: [key(.toggleProjectTree)], keywords: "tree explorer"),
+                    ShortcutItem(action: "Workspaces & Terminals Pods", keys: [key(.toggleWorkspaces)], keywords: "sidebar pods agents"),
+                    ShortcutItem(action: "Git Sidebar", keys: [key(.toggleGitSidebar)]),
+                    ShortcutItem(action: "Git Log Tree Dock", keys: [key(.toggleGitLog)], keywords: "history graph commits branches"),
+                    ShortcutItem(action: "Right Stage Panel", keys: [key(.toggleStagePanel)], keywords: "stage preview web diff source"),
+                    ShortcutItem(action: "Open File / Diff in Stage", keys: [key(.openInStage)], keywords: "stage right panel diff"),
+                    ShortcutItem(action: "Split Pane Right", keys: [key(.splitPaneRight)]),
+                    ShortcutItem(action: "Split Pane Down", keys: [key(.splitPaneDown)]),
+                ]
+            ),
+            ShortcutCategory(
+                title: "Git",
+                lucideName: "git-branch",
+                fallbackSymbol: "arrow.triangle.branch",
+                items: [
+                    ShortcutItem(action: "Open / Toggle Diff", keys: [key(.openDiff)], keywords: "diff changes compare"),
+                    ShortcutItem(action: "Commit", keys: [key(.commitChanges)]),
+                    ShortcutItem(action: "Next Change", keys: ["F7"], keywords: "diff hunk"),
+                    ShortcutItem(action: "Previous Change", keys: ["⇧F7"], keywords: "diff hunk"),
+                    ShortcutItem(action: "Git Log: Go to Parent / Child", keys: ["→", "←"], keywords: "graph history navigate"),
+                    ShortcutItem(action: "Git Log: Focus Search", keys: ["⌘L"], keywords: "filter commits"),
+                    ShortcutItem(action: "Git Log: Back / Forward History", keys: ["⌘[", "⌘]"], keywords: "navigation history"),
+                ]
+            ),
+            ShortcutCategory(
+                title: "Terminal & Agents",
+                lucideName: "terminal",
+                fallbackSymbol: "terminal",
+                items: [
+                    ShortcutItem(action: "New Terminal Tab", keys: [key(.newTerminal)]),
+                    ShortcutItem(action: "Split Terminal Vertically", keys: [key(.splitTerminalVertically)]),
+                    ShortcutItem(action: "Split Terminal Horizontally", keys: [key(.splitTerminalHorizontally)]),
+                    ShortcutItem(action: "Next Attention Terminal", keys: [key(.nextAttentionTerminal)], keywords: "needs input agent bell"),
+                ]
+            ),
+            ShortcutCategory(
+                title: "Project Files Tree",
+                lucideName: "folder",
+                fallbackSymbol: "folder",
+                items: [
+                    ShortcutItem(action: "Duplicate", keys: ["⌘D"]),
+                    ShortcutItem(action: "Rename", keys: ["⇧F6"]),
+                    ShortcutItem(action: "Delete", keys: ["⌘⌫"]),
+                    ShortcutItem(action: "Copy Absolute Path", keys: ["⌘⇧C"]),
+                    ShortcutItem(action: "Copy Relative Path", keys: ["⌘⌥⇧C"]),
+                ]
+            ),
+        ]
+    }
+
+    func updateKeybindings(_ keybindings: [KeybindingAction: KeybindingShortcut]) {
+        customKeybindings = keybindings
+        rebuildShortcutColumns(filter: searchContainer.textField.stringValue)
+    }
 
     private let panel: KeymapsPanel
     private let rootView = KeymapsRootView()
@@ -275,6 +291,16 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
             role: .tertiary,
             wraps: false
         )
+        let customizeButton = HTPillButton(
+            title: "Customize Shortcuts…",
+            fontSize: 12,
+            weight: .medium,
+            horizontalPadding: 12,
+            verticalPadding: 5
+        )
+        customizeButton.target = self
+        customizeButton.action = #selector(customizeTapped)
+
         let closeButton = HTPillButton(
             title: "Close",
             fontSize: 12,
@@ -287,6 +313,7 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
 
         footerView.translatesAutoresizingMaskIntoConstraints = false
         footerView.addSubview(hintLabel)
+        footerView.addSubview(customizeButton)
         footerView.addSubview(closeButton)
 
         rootView.addSubview(header)
@@ -332,6 +359,9 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
             hintLabel.leadingAnchor.constraint(equalTo: footerView.leadingAnchor, constant: 24),
             hintLabel.centerYAnchor.constraint(equalTo: footerView.centerYAnchor),
 
+            customizeButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -8),
+            customizeButton.centerYAnchor.constraint(equalTo: footerView.centerYAnchor),
+
             closeButton.trailingAnchor.constraint(equalTo: footerView.trailingAnchor, constant: -24),
             closeButton.centerYAnchor.constraint(equalTo: footerView.centerYAnchor),
         ])
@@ -351,7 +381,7 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
         let lowerQuery = trimmed.lowercased()
         let normalizedQuery = Self.normalizeSearchText(trimmed)
 
-        let filteredCategories: [ShortcutCategory] = Self.categories.compactMap { category in
+        let filteredCategories: [ShortcutCategory] = resolvedCategories().compactMap { category in
             if lowerQuery.isEmpty {
                 return category
             }
@@ -432,6 +462,12 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
         guard !hasDismissed else { return }
         hasDismissed = true
         onDismiss?()
+    }
+
+    @objc private func customizeTapped() {
+        let handler = onCustomizeShortcuts
+        dismiss()
+        handler?()
     }
 
     @objc private func closeTapped() {

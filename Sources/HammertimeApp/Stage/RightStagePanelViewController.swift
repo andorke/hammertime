@@ -18,6 +18,10 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     var onSendTextToAgent: ((String) -> Void)?
     var onOpenFileInMainEditor: ((URL) -> Void)?
     var onSendReferenceToTerminal: ((String, UUID) -> Void)?
+    var gitChangesProvider: (() -> [(path: String, fileURL: URL, staged: Bool)])?
+    var openFilesProvider: (() -> [(title: String, fileURL: URL)])?
+    var onRequestLoadDiffInStage: ((URL, Bool) -> Void)?
+    var onRequestOpenFileInStage: ((URL) -> Void)?
 
     private let islandView = HTIslandView(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
     private let headerBar = NSView()
@@ -37,7 +41,16 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     // Diff & Source host
     private let diffSourceContainer = NSView()
     private let diffSubHeader = NSView()
-    private let fileTitleLabel = NSTextField(labelWithString: "No file or diff selected")
+    private let fileTitleLabel = NSTextField(labelWithString: "Файл или diff не выбран")
+    private let pickSourceButton = HTHoverButton(
+        symbolName: "chevron.down.circle",
+        iconSize: 12,
+        pointSize: 11.5,
+        weight: .medium,
+        title: "Выбрать",
+        cornerRadius: 4,
+        toolTip: "Открыть файл или Git diff в Stage"
+    )
     private let subModeSwitcher = HTSegmentedPillView(
         items: [
             .init(id: DiffSourceSubMode.diff.rawValue, title: "Diff"),
@@ -49,7 +62,11 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     private let subDivider = HTHairlineView(orientation: .horizontal)
     private let diffSourceBody = NSView()
     private let diffView = DiffContentView()
-    private let emptyDiffLabel = NSTextField(wrappingLabelWithString: "Open a file, Git diff, or run `hammer open-stage <url-or-file>` to inspect here.")
+    private let emptyStateStack = NSStackView()
+    private let emptyDiffLabel = NSTextField(
+        wrappingLabelWithString: "Правая панель Stage — diff, код или веб-превью рядом с терминалом, без переключения вкладок.\n\n• ⌥+клик или ПКМ по файлу в Git → «Open Diff in Stage»\n• ПКМ по файлу в Files или по вкладке → «Open in Stage»\n• Шорткат ⌘⌥E или кнопка «Выбрать» сверху\n• Из терминала: hammer open-stage <файл или URL>"
+    )
+    private let emptyPickButton = HTActionButton(title: "Выбрать файл или diff", role: .primary, symbolName: "doc.text.magnifyingglass")
     private var sourceEditorController: EditorDocumentViewController?
 
     // Lazy WKWebView Preview (0 MB until first switch to Preview!)
@@ -154,11 +171,18 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
             self?.selectDiffSourceSubMode(mode)
         }
 
+        pickSourceButton.font = HTTypography.caption
+        pickSourceButton.target = self
+        pickSourceButton.action = #selector(pickSourceTapped(_:))
+        pickSourceButton.setContentHuggingPriority(.required, for: .horizontal)
+        pickSourceButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         openMainButton.target = self
         openMainButton.action = #selector(openMainEditorTapped)
         openMainButton.isHidden = true
 
         diffSubHeader.addSubview(fileTitleLabel)
+        diffSubHeader.addSubview(pickSourceButton)
         diffSubHeader.addSubview(subModeSwitcher)
         diffSubHeader.addSubview(openMainButton)
 
@@ -173,11 +197,21 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
 
         emptyDiffLabel.translatesAutoresizingMaskIntoConstraints = false
         emptyDiffLabel.font = HTTypography.caption
-        emptyDiffLabel.alignment = .center
-        emptyDiffLabel.maximumNumberOfLines = 4
+        emptyDiffLabel.alignment = .left
+        emptyDiffLabel.maximumNumberOfLines = 10
+
+        emptyPickButton.target = self
+        emptyPickButton.action = #selector(pickSourceTapped(_:))
+
+        emptyStateStack.orientation = .vertical
+        emptyStateStack.alignment = .centerX
+        emptyStateStack.spacing = 14
+        emptyStateStack.translatesAutoresizingMaskIntoConstraints = false
+        emptyStateStack.addArrangedSubview(emptyDiffLabel)
+        emptyStateStack.addArrangedSubview(emptyPickButton)
 
         diffSourceBody.addSubview(diffView)
-        diffSourceBody.addSubview(emptyDiffLabel)
+        diffSourceBody.addSubview(emptyStateStack)
 
         diffSourceContainer.addSubview(diffSubHeader)
         diffSourceContainer.addSubview(subDivider)
@@ -206,7 +240,12 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
 
             subModeSwitcher.trailingAnchor.constraint(equalTo: openMainButton.leadingAnchor, constant: -6),
             subModeSwitcher.centerYAnchor.constraint(equalTo: diffSubHeader.centerYAnchor),
-            fileTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: subModeSwitcher.leadingAnchor, constant: -8),
+
+            pickSourceButton.trailingAnchor.constraint(equalTo: subModeSwitcher.leadingAnchor, constant: -6),
+            pickSourceButton.centerYAnchor.constraint(equalTo: diffSubHeader.centerYAnchor),
+            pickSourceButton.heightAnchor.constraint(equalToConstant: 22),
+
+            fileTitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: pickSourceButton.leadingAnchor, constant: -6),
 
             subDivider.topAnchor.constraint(equalTo: diffSubHeader.bottomAnchor),
             subDivider.leadingAnchor.constraint(equalTo: diffSourceContainer.leadingAnchor),
@@ -222,10 +261,11 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
             diffView.trailingAnchor.constraint(equalTo: diffSourceBody.trailingAnchor),
             diffView.bottomAnchor.constraint(equalTo: diffSourceBody.bottomAnchor),
 
-            emptyDiffLabel.centerXAnchor.constraint(equalTo: diffSourceBody.centerXAnchor),
-            emptyDiffLabel.centerYAnchor.constraint(equalTo: diffSourceBody.centerYAnchor),
-            emptyDiffLabel.leadingAnchor.constraint(greaterThanOrEqualTo: diffSourceBody.leadingAnchor, constant: 24),
-            emptyDiffLabel.trailingAnchor.constraint(lessThanOrEqualTo: diffSourceBody.trailingAnchor, constant: -24),
+            emptyStateStack.centerXAnchor.constraint(equalTo: diffSourceBody.centerXAnchor),
+            emptyStateStack.centerYAnchor.constraint(equalTo: diffSourceBody.centerYAnchor),
+            emptyStateStack.leadingAnchor.constraint(greaterThanOrEqualTo: diffSourceBody.leadingAnchor, constant: 24),
+            emptyStateStack.trailingAnchor.constraint(lessThanOrEqualTo: diffSourceBody.trailingAnchor, constant: -24),
+            emptyDiffLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 360),
         ])
     }
 
@@ -276,7 +316,7 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
         selectTopTab(.diffSource)
         selectDiffSourceSubMode(.diff)
         diffView.isHidden = false
-        emptyDiffLabel.isHidden = true
+        emptyStateStack.isHidden = true
     }
 
     func showSource(fileURL: URL, workspaceRootURL: URL?) {
@@ -359,21 +399,21 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
             sourceEditorController?.view.isHidden = true
             if currentFileURL != nil {
                 diffView.isHidden = false
-                emptyDiffLabel.isHidden = true
+                emptyStateStack.isHidden = true
             } else {
                 diffView.isHidden = true
-                emptyDiffLabel.isHidden = false
+                emptyStateStack.isHidden = false
             }
 
         case .source:
             diffView.isHidden = true
             if let fileURL = currentFileURL {
-                emptyDiffLabel.isHidden = true
+                emptyStateStack.isHidden = true
                 mountSourceEditor(for: fileURL)
                 sourceEditorController?.view.isHidden = false
             } else {
                 sourceEditorController?.view.isHidden = true
-                emptyDiffLabel.isHidden = false
+                emptyStateStack.isHidden = false
             }
         }
     }
@@ -451,6 +491,68 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
         onOpenFileInMainEditor?(url)
     }
 
+    @objc private func pickSourceTapped(_ sender: NSView) {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let changes = gitChangesProvider?() ?? []
+        if !changes.isEmpty {
+            let header = NSMenuItem(title: "Git Changes (Diff)", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for item in changes.prefix(30) {
+                let suffix = item.staged ? " (Staged)" : ""
+                let menuItem = NSMenuItem(
+                    title: "\(item.path)\(suffix)",
+                    action: #selector(pickStageDiffItemTapped(_:)),
+                    keyEquivalent: ""
+                )
+                menuItem.target = self
+                menuItem.representedObject = StagePickerDiffPayload(fileURL: item.fileURL, staged: item.staged)
+                menu.addItem(menuItem)
+            }
+        }
+
+        let openFiles = openFilesProvider?() ?? []
+        if !openFiles.isEmpty {
+            if !changes.isEmpty {
+                menu.addItem(.separator())
+            }
+            let header = NSMenuItem(title: "Открытые файлы (Source)", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            for item in openFiles.prefix(20) {
+                let menuItem = NSMenuItem(
+                    title: item.title,
+                    action: #selector(pickStageFileItemTapped(_:)),
+                    keyEquivalent: ""
+                )
+                menuItem.target = self
+                menuItem.representedObject = item.fileURL
+                menu.addItem(menuItem)
+            }
+        }
+
+        if changes.isEmpty && openFiles.isEmpty {
+            let emptyItem = NSMenuItem(title: "Нет изменённых или открытых файлов", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            menu.addItem(emptyItem)
+        }
+
+        let anchor = NSPoint(x: 0, y: sender.bounds.height + 4)
+        menu.popUp(positioning: nil, at: anchor, in: sender)
+    }
+
+    @objc private func pickStageDiffItemTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? StagePickerDiffPayload else { return }
+        onRequestLoadDiffInStage?(payload.fileURL, payload.staged)
+    }
+
+    @objc private func pickStageFileItemTapped(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL else { return }
+        onRequestOpenFileInStage?(url)
+    }
+
     // MARK: - Theme
 
     func refreshTheme(theme: HammertimeTheme, palette: HammertimeColorPalette?) {
@@ -467,9 +569,21 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
         diffSubHeader.layer?.backgroundColor = HTColors.islandSurface.resolvedCGColor(in: diffSubHeader)
         fileTitleLabel.textColor = HTColors.textPrimary
         emptyDiffLabel.textColor = HTColors.textSecondary
+        pickSourceButton.applyAppearance()
+        emptyPickButton.refreshTheme()
         tabSwitcher.refreshTheme()
         subModeSwitcher.refreshTheme()
         diffView.refreshTheme()
         webPreviewController?.refreshTheme()
+    }
+}
+
+private final class StagePickerDiffPayload: NSObject {
+    let fileURL: URL
+    let staged: Bool
+
+    init(fileURL: URL, staged: Bool) {
+        self.fileURL = fileURL
+        self.staged = staged
     }
 }

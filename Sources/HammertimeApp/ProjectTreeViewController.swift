@@ -4,6 +4,7 @@ import HammertimeCore
 @MainActor
 final class ProjectTreeViewController: NSViewController {
     var onOpenFile: ((URL) -> Void)?
+    var onOpenInStage: ((URL) -> Void)?
     var onOpenInTerminal: ((URL) -> Void)?
     var onWillMutatePaths: (([URL]) -> Void)?
     var onDidRenameItem: ((URL, URL) -> Void)?
@@ -1268,6 +1269,12 @@ extension ProjectTreeViewController: NSMenuDelegate {
         terminalItem.target = self
         openInSubmenu.addItem(terminalItem)
 
+        if isSingleTarget, let single = targets.first, !single.node.isDirectory {
+            let stageItem = NSMenuItem(title: "Right Stage", action: #selector(contextOpenInStage), keyEquivalent: "")
+            stageItem.target = self
+            openInSubmenu.addItem(stageItem)
+        }
+
         openInItem.submenu = openInSubmenu
         menu.addItem(openInItem)
 
@@ -1342,6 +1349,11 @@ extension ProjectTreeViewController: NSMenuDelegate {
         let urls = activeContextNodes.map(\.node.url)
         guard !urls.isEmpty else { return }
         onSendURLsToTerminal?(urls, targetTerminalTabID)
+    }
+
+    @objc private func contextOpenInStage() {
+        guard let target = activeContextNodes.first, !target.node.isDirectory else { return }
+        onOpenInStage?(target.node.url)
     }
 
     @objc private func contextRunPluginAction(_ sender: NSMenuItem) {

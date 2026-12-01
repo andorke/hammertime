@@ -101,8 +101,7 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     private let statusDescriptionLabel = NSTextField(labelWithString: "")
     private let statusSeparatorLabel = NSTextField(labelWithString: "·")
     private let isolationDetailLabel = NSTextField(labelWithString: "")
-    private let isolationActionsStack = NSStackView()
-    private let promoteButton = HTPillButton(title: "→ В Worktree", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Перенести сессию и незакоммиченные изменения в изолированный Git Worktree на основе папки текущего терминала")
+    private let promoteButton = HTPillButton(title: "→ В Worktree", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Move local session and uncommitted changes into an isolated Git Worktree")
     private let mergeWorktreeButton = HTPillButton(title: "Squash & Merge", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Squash & merge this worktree back into its base branch")
     private let headerDivider = HTHairlineView(orientation: .horizontal)
     private let splitHostContainer = NSView()
@@ -150,13 +149,6 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         isolationDetailLabel.lineBreakMode = .byTruncatingMiddle
         isolationDetailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        isolationActionsStack.orientation = .horizontal
-        isolationActionsStack.alignment = .centerY
-        isolationActionsStack.spacing = 6
-        isolationActionsStack.translatesAutoresizingMaskIntoConstraints = false
-        isolationActionsStack.setContentHuggingPriority(.required, for: .horizontal)
-        isolationActionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
-
         promoteButton.target = self
         promoteButton.action = #selector(promoteToWorktreeTapped)
         promoteButton.isHidden = true
@@ -165,15 +157,13 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         mergeWorktreeButton.action = #selector(mergeWorktreeTapped)
         mergeWorktreeButton.isHidden = true
 
-        isolationActionsStack.addArrangedSubview(promoteButton)
-        isolationActionsStack.addArrangedSubview(mergeWorktreeButton)
-
         isolationHeaderBar.addSubview(isolationChip)
         isolationHeaderBar.addSubview(statusDot)
         isolationHeaderBar.addSubview(statusDescriptionLabel)
         isolationHeaderBar.addSubview(statusSeparatorLabel)
         isolationHeaderBar.addSubview(isolationDetailLabel)
-        isolationHeaderBar.addSubview(isolationActionsStack)
+        isolationHeaderBar.addSubview(promoteButton)
+        isolationHeaderBar.addSubview(mergeWorktreeButton)
 
         addSubview(isolationHeaderBar)
         addSubview(headerDivider)
@@ -204,10 +194,13 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             isolationDetailLabel.leadingAnchor.constraint(equalTo: statusSeparatorLabel.trailingAnchor, constant: 6),
             isolationDetailLabel.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
 
-            isolationActionsStack.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
-            isolationActionsStack.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+            mergeWorktreeButton.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
+            mergeWorktreeButton.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
 
-            isolationDetailLabel.trailingAnchor.constraint(lessThanOrEqualTo: isolationActionsStack.leadingAnchor, constant: -8),
+            promoteButton.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
+            promoteButton.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            isolationDetailLabel.trailingAnchor.constraint(lessThanOrEqualTo: promoteButton.leadingAnchor, constant: -8),
 
             headerDivider.topAnchor.constraint(equalTo: isolationHeaderBar.bottomAnchor),
             headerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -625,7 +618,8 @@ private final class TerminalLeafHost:
             envVars: envVars,
             command: command,
             waitAfterCommand: command == nil ? nil : false,
-            context: context
+            context: context,
+            resizeThrottleMilliseconds: 64
         )
         self.terminalView = terminalView
         self.containerView = TerminalPaneContainerView(terminalView: terminalView, controller: controller)
@@ -883,31 +877,7 @@ final class HammertimeTerminalSurfaceView: AppTerminalView {
     }
 
     private func shouldYieldToMainMenu(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown else { return false }
-        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        let rawKey = event.charactersIgnoringModifiers ?? ""
-        let lowerKey = rawKey.lowercased()
-        let f12Key = String(UnicodeScalar(NSF12FunctionKey)!)
-
-        if mods == .option && rawKey == f12Key {
-            return true
-        }
-
-        guard mods.contains(.command), !mods.contains(.control), !mods.contains(.option) else {
-            return false
-        }
-
-        if mods == .command {
-            let keys: Set<String> = ["t", "d", "w", "k", "j", "o", "e", "s", "n", "\\", "1", "2", "9", "q", "h", "m", "c", "v", "x", "a", "z", ","]
-            let keyCodes: Set<UInt16> = [17, 2, 13, 40, 38, 31, 14, 1, 45, 42, 18, 19, 25, 12, 4, 46, 8, 9, 7, 0, 6, 43]
-            return keys.contains(lowerKey) || keyCodes.contains(event.keyCode)
-        }
-        if mods == [.command, .shift] {
-            let keys: Set<String> = ["d", "o", "e", "f", "n", "p", "\\", "z", "9"]
-            let keyCodes: Set<UInt16> = [2, 31, 14, 3, 45, 35, 42, 6, 25]
-            return keys.contains(lowerKey) || keyCodes.contains(event.keyCode) || rawKey == f12Key
-        }
-        return false
+        TerminalShortcutYieldRegistry.shared.shouldYieldToMainMenu(event)
     }
 }
 
