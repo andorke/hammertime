@@ -160,13 +160,11 @@
         override open func setFrameSize(_ newSize: NSSize) {
             super.setFrameSize(newSize)
             core.fitToSize()
-            core.requestImmediateTick()
         }
 
         override open func layout() {
             super.layout()
             core.fitToSize()
-            core.requestImmediateTick()
         }
 
         override open func viewDidChangeBackingProperties() {
@@ -183,38 +181,42 @@
         func updateMetalLayerMetrics() {
             guard bounds.width > 0, bounds.height > 0 else { return }
             let scale = core.scaleFactor()
-            // Write to the actually-attached backing layer (not just the
-            // cached `metalLayer` ivar). The render pipeline can swap
-            // `self.layer` to an IOSurfaceLayer for IOSurface-backed
-            // compositing; once that happens the cached CAMetalLayer
-            // reference is detached from the view tree and writes to its
-            // contentsScale are no-ops as far as what's visible. The
-            // observable symptom is text rendered at half size after the
-            // window crosses to a display with a different
-            // backingScaleFactor.
-            layer?.contentsScale = scale
-            if let metal = layer as? CAMetalLayer {
-                metal.drawableSize = CGSize(
-                    width: bounds.width * scale,
-                    height: bounds.height * scale
-                )
-            }
-            // Mirror to the cached ivar in case anything else still
-            // reads through it during a transitional layout pass.
-            metalLayer?.contentsScale = scale
-            metalLayer?.drawableSize = CGSize(
+            let targetDrawableSize = CGSize(
                 width: bounds.width * scale,
                 height: bounds.height * scale
             )
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            if let layer, abs(layer.contentsScale - scale) > 0.001 {
+                layer.contentsScale = scale
+            }
+            if let metal = layer as? CAMetalLayer, metal.drawableSize != targetDrawableSize {
+                metal.drawableSize = targetDrawableSize
+            }
+            if let metalLayer {
+                if abs(metalLayer.contentsScale - scale) > 0.001 {
+                    metalLayer.contentsScale = scale
+                }
+                if metalLayer.drawableSize != targetDrawableSize {
+                    metalLayer.drawableSize = targetDrawableSize
+                }
+            }
         }
 
         func enforceMetalLayerScale() {
             let scale = core.scaleFactor()
-            if let layer, layer.contentsScale != scale {
-                layer.contentsScale = scale
+            let needsLayerUpdate = layer.map { abs($0.contentsScale - scale) > 0.001 } ?? false
+            let needsMetalUpdate = metalLayer.map { abs($0.contentsScale - scale) > 0.001 } ?? false
+            guard needsLayerUpdate || needsMetalUpdate else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            if needsLayerUpdate {
+                layer?.contentsScale = scale
             }
-            if let metalLayer, metalLayer.contentsScale != scale {
-                metalLayer.contentsScale = scale
+            if needsMetalUpdate {
+                metalLayer?.contentsScale = scale
             }
         }
 

@@ -184,14 +184,24 @@ final class MainWorkspaceHostViewController: NSViewController, HTThemeRefreshabl
     }
 
     private func applyDockedSplitHeight() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.dockMode == .docked else { return }
-            let split = self.verticalSplitViewController.splitView
-            let totalH = split.bounds.height
-            guard totalH > 360 else { return }
-            let desiredDockH = min(max(240, self.lastDockedHeight), totalH * 0.6)
-            split.setPosition(totalH - desiredDockH, ofDividerAt: 0)
+        if applyDockedSplitHeightNow() {
+            return
         }
+        DispatchQueue.main.async { [weak self] in
+            _ = self?.applyDockedSplitHeightNow()
+        }
+    }
+
+    @discardableResult
+    private func applyDockedSplitHeightNow() -> Bool {
+        guard dockMode == .docked else { return true }
+        let split = verticalSplitViewController.splitView
+        split.layoutSubtreeIfNeeded()
+        let totalH = split.bounds.height
+        guard totalH > 360 else { return false }
+        let desiredDockH = min(max(240, lastDockedHeight), totalH * 0.6)
+        split.setPosition(totalH - desiredDockH, ofDividerAt: 0)
+        return true
     }
 
     // MARK: - Right Stage Panel Slot (Extension Point for Change 4)
@@ -247,18 +257,21 @@ final class MainWorkspaceHostViewController: NSViewController, HTThemeRefreshabl
     var isRightStageWideMode: Bool { isRightStageWide }
 
     private func applyRightStageWidth() {
-        applyRightStageWidthNow()
+        if applyRightStageWidthNow() {
+            return
+        }
         DispatchQueue.main.async { [weak self] in
-            self?.applyRightStageWidthNow()
+            _ = self?.applyRightStageWidthNow()
         }
     }
 
-    private func applyRightStageWidthNow() {
-        guard isRightStageVisible else { return }
+    @discardableResult
+    private func applyRightStageWidthNow() -> Bool {
+        guard isRightStageVisible else { return true }
         let split = topSplitViewController.splitView
         split.layoutSubtreeIfNeeded()
         let totalW = split.bounds.width
-        guard totalW > 420 else { return }
+        guard totalW > 420 else { return false }
         let dividerW = split.dividerThickness
         let maxStageW = max(320, totalW - 280 - dividerW)
         let desiredRaw = isRightStageWide
@@ -267,6 +280,7 @@ final class MainWorkspaceHostViewController: NSViewController, HTThemeRefreshabl
         let desired = min(desiredRaw, maxStageW)
         let dividerX = max(280, totalW - desired - dividerW)
         split.setPosition(dividerX, ofDividerAt: 0)
+        return true
     }
 
     func refreshTheme() {

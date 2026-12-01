@@ -70,6 +70,9 @@ final class TerminalSurfaceCoordinator {
     var onPostRender: (() -> Void)?
 
     private var lastMetrics: TerminalViewportMetrics?
+    private var lastSyncedGeometry: (pixelWidth: UInt32, pixelHeight: UInt32, scale: Double)?
+    private var lastAppliedOcclusion: Bool?
+    private var lastAppliedFocus: Bool?
 
     /// The view size, in points, the surface was last sized to. While a
     /// resize throttle window is open this trails the live bounds: the
@@ -203,7 +206,9 @@ final class TerminalSurfaceCoordinator {
         let newSurface = TerminalSurface(rawSurface)
         surface = newSurface
         surfaceSession = configuration.inMemorySession
-        newSurface.setOcclusion(effectiveSurfaceVisible)
+        let visible = effectiveSurfaceVisible
+        newSurface.setOcclusion(visible)
+        lastAppliedOcclusion = visible
         // Wakeups must keep draining while the surface is merely occluded:
         // the app mailbox (titles, pwd, bell, child-exit) only empties in
         // ghostty_app_tick, and a full mailbox blocks the session's write
@@ -276,34 +281,51 @@ final class TerminalSurfaceCoordinator {
     /// `synchronizeMetrics` as soon as the view has a usable size again.
     private var pendingRebuild = false
 
-    func synchronizeMetrics() {
+    @discardableResult
+    func synchronizeMetrics() -> Bool {
         // Redeem a rebuild the zero-size guard deferred. Every caller that
         // could restore a usable size lands here, so this is the one place
         // that reliably observes the transition.
         if pendingRebuild, hasValidViewSize {
             pendingRebuild = false
             rebuildIfReady()
-            return
+            return true
+        }
+
+        if hasMatchingSyncedGeometry() {
+            return false
         }
 
         guard effectiveResizeThrottle > 0 else {
-            performMetricsSync()
-            return
+            return performMetricsSync()
         }
 
         guard !resizeThrottleArmed else {
             // Newest wins: the trailing fire re-reads the live view size,
             // so nothing needs to be captured here.
             resizeThrottleTrailing = true
-            return
+            return false
         }
 
         // Arm only behind a size the surface actually received. The
         // creation-time cell_size callback lands here while `surface` is still
         // nil; arming then would make the new surface's own first sync wait
         // out a full window as a trailing edge.
-        guard performMetricsSync() else { return }
+        guard performMetricsSync() else { return false }
         armResizeThrottle()
+        return true
+    }
+
+    private func hasMatchingSyncedGeometry() -> Bool {
+        guard surface != nil, let last = lastSyncedGeometry else { return false }
+        let scale = scaleFactor()
+        let size = viewSize()
+        guard size.width > 0, size.height > 0 else { return false }
+        let pixelWidth = UInt32((size.width * scale).rounded(.down))
+        let pixelHeight = UInt32((size.height * scale).rounded(.down))
+        return pixelWidth == last.pixelWidth
+            && pixelHeight == last.pixelHeight
+            && abs(scale - last.scale) < 0.001
     }
 
     private func armResizeThrottle() {
@@ -322,6 +344,7 @@ final class TerminalSurfaceCoordinator {
             guard resizeThrottleTrailing else { return }
             resizeThrottleTrailing = false
             guard performMetricsSync() else { return }
+            requestImmediateTick()
             armResizeThrottle()
         }
     }
@@ -354,6 +377,14 @@ final class TerminalSurfaceCoordinator {
             return false
         }
 
+        if let last = lastSyncedGeometry,
+           last.pixelWidth == pixelWidth,
+           last.pixelHeight == pixelHeight,
+           abs(last.scale - scale) < 0.001
+        {
+            return false
+        }
+
         TerminalDebugLog.log(
             .metrics,
             "sync view=\(String(format: "%.2f", size.width))x\(String(format: "%.2f", size.height)) scale=\(String(format: "%.2f", scale)) pixels=\(pixelWidth)x\(pixelHeight)"
@@ -361,6 +392,7 @@ final class TerminalSurfaceCoordinator {
 
         surface.setContentScale(x: scale, y: scale)
         surface.setSize(width: pixelWidth, height: pixelHeight)
+        lastSyncedGeometry = (pixelWidth, pixelHeight, scale)
         syncedViewSize = size
 
         guard let surfaceSize = surface.size(),
@@ -415,22 +447,25 @@ final class TerminalSurfaceCoordinator {
     func fitToSize() {
         if surface == nil {
             rebuildIfReady()
-        } else {
-            synchronizeMetrics()
+            if surface != nil {
+                requestImmediateTick()
+            }
+            return
         }
-        if surface != nil {
+        if synchronizeMetrics() {
             requestImmediateTick()
         }
     }
 
     func setDisplayVisible(_ visible: Bool) {
-        guard isDisplayVisible != visible else {
-            surface?.setOcclusion(effectiveSurfaceVisible)
-            return
-        }
-
+        let wasVisible = isDisplayVisible
         isDisplayVisible = visible
-        surface?.setOcclusion(effectiveSurfaceVisible)
+        let effective = effectiveSurfaceVisible
+        if lastAppliedOcclusion != effective {
+            surface?.setOcclusion(effective)
+            lastAppliedOcclusion = effective
+        }
+        guard wasVisible != visible else { return }
 
         if canRenderFrame {
             requestImmediateTick()
@@ -440,12 +475,15 @@ final class TerminalSurfaceCoordinator {
     }
 
     func setApplicationActive(_ active: Bool) {
+        let effective = isDisplayVisible && active
         guard isApplicationActive != active else {
             // Same state, but not necessarily the same surface: one built
             // between two syncs still wears the occlusion stamped at its
-            // birth. Re-stamp — a surface born occluded that never hears
-            // otherwise skips every draw and shows as a blank pane.
-            surface?.setOcclusion(effectiveSurfaceVisible)
+            // birth. Re-stamp only if needed.
+            if lastAppliedOcclusion != effective {
+                surface?.setOcclusion(effective)
+                lastAppliedOcclusion = effective
+            }
             if active {
                 renderImmediately()
             } else {
@@ -455,7 +493,11 @@ final class TerminalSurfaceCoordinator {
         }
 
         isApplicationActive = active
-        surface?.setOcclusion(effectiveSurfaceVisible)
+        let nextEffective = effectiveSurfaceVisible
+        if lastAppliedOcclusion != nextEffective {
+            surface?.setOcclusion(nextEffective)
+            lastAppliedOcclusion = nextEffective
+        }
 
         if active {
             synchronizeMetrics()
@@ -491,6 +533,8 @@ final class TerminalSurfaceCoordinator {
     // MARK: - Focus
 
     func setFocus(_ focused: Bool) {
+        guard lastAppliedFocus != focused else { return }
+        lastAppliedFocus = focused
         requestImmediateTick()
         TerminalDebugLog.log(.lifecycle, "focus=\(focused)")
         surface?.setFocus(focused)
@@ -550,6 +594,9 @@ final class TerminalSurfaceCoordinator {
         surface?.free()
         surface = nil
         lastMetrics = nil
+        lastSyncedGeometry = nil
+        lastAppliedOcclusion = nil
+        lastAppliedFocus = nil
         syncedViewSize = nil
         // Retire any armed timer with the surface it was armed for, and
         // clear the gate so the replacement surface sizes immediately
@@ -570,6 +617,7 @@ final class TerminalSurfaceCoordinator {
             .metrics,
             "cell size changed width=\(width) height=\(height)"
         )
+        lastSyncedGeometry = nil
         synchronizeMetrics()
         requestImmediateTick()
         onCellSizeDidChange?()
