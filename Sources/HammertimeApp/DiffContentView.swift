@@ -279,6 +279,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
 
     func refreshTheme() {
         applyAppearance()
+        hunkCards.forEach { $0.refreshTheme() }
     }
 
     private func applyAppearance() {
@@ -372,7 +373,12 @@ final class DiffContentView: NSView, HTThemeRefreshable {
         }
 
         let modeTitle = currentStaged ? "Staged" : (currentIsUntracked ? "Untracked" : "Unstaged")
-        headerLabel.stringValue = "\(currentFileName) — \(modeTitle)"
+        let detectedURL = currentFileURL ?? URL(fileURLWithPath: currentFileName)
+        if let lang = SyntaxLanguage.detect(for: detectedURL) {
+            headerLabel.stringValue = "\(currentFileName) — \(modeTitle) · \(lang.displayName)"
+        } else {
+            headerLabel.stringValue = "\(currentFileName) — \(modeTitle)"
+        }
 
         stackView.arrangedSubviews.forEach {
             stackView.removeArrangedSubview($0)
@@ -729,12 +735,14 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
 
     private let hunk: GitDiffHunk
     private let fileURL: URL
+    private let syntaxLanguage: SyntaxLanguage?
     private let workspaceRootURL: URL?
     private let staged: Bool
     private let isUntracked: Bool
     private let isReadOnly: Bool
     private let viewMode: DiffViewMode
     private let sideBySideRows: [GitSideBySideRow]
+    private var lastRenderedIsDark: Bool?
     private let headerBar = NSView()
     private let hunkTitleLabel: NSTextField
     private let headerSeparator = HTHairlineView(orientation: .horizontal)
@@ -784,6 +792,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
     ) {
         self.hunk = hunk
         self.fileURL = fileURL
+        self.syntaxLanguage = SyntaxLanguage.detect(for: fileURL)
         self.workspaceRootURL = workspaceRootURL
         self.staged = staged
         self.isUntracked = isUntracked
@@ -959,19 +968,44 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         super.mouseDown(with: event)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        let isDark = HammertimeIcons.isDark(for: self)
+        if lastRenderedIsDark != isDark {
+            rerenderCodeContent()
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyCardAppearance()
+        let isDark = HammertimeIcons.isDark(for: self)
+        if lastRenderedIsDark != isDark {
+            rerenderCodeContent()
+        }
     }
 
     func refreshTheme() {
         applyCardAppearance()
         hunkTitleLabel.textColor = HTColors.textSecondary
+        rerenderCodeContent()
+    }
+
+    private func rerenderCodeContent() {
+        let isDark = HammertimeIcons.isDark(for: self)
+        lastRenderedIsDark = isDark
+        let palette = DiffSyntaxPalette.resolve(isDark: isDark)
+
         switch viewMode {
         case .unified:
             if let codeView = unifiedCodeView {
                 let savedSelection = codeView.selectedRange()
-                let content = Self.attributedUnifiedLines(for: hunk.lines)
+                let content = Self.attributedUnifiedLines(
+                    for: hunk.lines,
+                    language: syntaxLanguage,
+                    palette: palette
+                )
                 codeView.setDiffContent(text: content.text, rowBackgrounds: content.backgrounds)
                 let length = (codeView.string as NSString).length
                 if savedSelection.location != NSNotFound, NSMaxRange(savedSelection) <= length {
@@ -981,7 +1015,12 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         case .sideBySide:
             if let leftCodeView {
                 let savedSelection = leftCodeView.selectedRange()
-                let leftContent = Self.attributedSideColumn(rows: sideBySideRows, isLeft: true)
+                let leftContent = Self.attributedSideColumn(
+                    rows: sideBySideRows,
+                    isLeft: true,
+                    language: syntaxLanguage,
+                    palette: palette
+                )
                 leftCodeView.setDiffContent(text: leftContent.text, rowBackgrounds: leftContent.backgrounds)
                 let length = (leftCodeView.string as NSString).length
                 if savedSelection.location != NSNotFound, NSMaxRange(savedSelection) <= length {
@@ -990,7 +1029,12 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
             }
             if let rightCodeView {
                 let savedSelection = rightCodeView.selectedRange()
-                let rightContent = Self.attributedSideColumn(rows: sideBySideRows, isLeft: false)
+                let rightContent = Self.attributedSideColumn(
+                    rows: sideBySideRows,
+                    isLeft: false,
+                    language: syntaxLanguage,
+                    palette: palette
+                )
                 rightCodeView.setDiffContent(text: rightContent.text, rowBackgrounds: rightContent.backgrounds)
                 let length = (rightCodeView.string as NSString).length
                 if savedSelection.location != NSNotFound, NSMaxRange(savedSelection) <= length {
@@ -1015,25 +1059,38 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
     }
 
     private func makeBodyView() -> NSView {
+        let isDark = HammertimeIcons.isDark(for: self)
+        lastRenderedIsDark = isDark
+        let palette = DiffSyntaxPalette.resolve(isDark: isDark)
+
         switch viewMode {
         case .unified:
             let codeView = Self.makeCodeTextView(wrapLines: true)
-            let content = Self.attributedUnifiedLines(for: hunk.lines)
+            let content = Self.attributedUnifiedLines(
+                for: hunk.lines,
+                language: syntaxLanguage,
+                palette: palette
+            )
             codeView.setDiffContent(text: content.text, rowBackgrounds: content.backgrounds)
             configureContextMenu(for: codeView)
             unifiedCodeView = codeView
             return codeView
         case .sideBySide:
-            return makeSideBySideBodyView(rows: sideBySideRows)
+            return makeSideBySideBodyView(rows: sideBySideRows, palette: palette)
         }
     }
 
-    private func makeSideBySideBodyView(rows: [GitSideBySideRow]) -> NSView {
+    private func makeSideBySideBodyView(rows: [GitSideBySideRow], palette: DiffSyntaxPalette) -> NSView {
         let container = NSView()
         container.translatesAutoresizingMaskIntoConstraints = false
 
         let leftCodeView = Self.makeCodeTextView(wrapLines: false)
-        let leftContent = Self.attributedSideColumn(rows: rows, isLeft: true)
+        let leftContent = Self.attributedSideColumn(
+            rows: rows,
+            isLeft: true,
+            language: syntaxLanguage,
+            palette: palette
+        )
         leftCodeView.setDiffContent(text: leftContent.text, rowBackgrounds: leftContent.backgrounds)
         configureContextMenu(for: leftCodeView)
         self.leftCodeView = leftCodeView
@@ -1041,7 +1098,12 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         let divider = HTHairlineView(orientation: .vertical)
 
         let rightCodeView = Self.makeCodeTextView(wrapLines: false)
-        let rightContent = Self.attributedSideColumn(rows: rows, isLeft: false)
+        let rightContent = Self.attributedSideColumn(
+            rows: rows,
+            isLeft: false,
+            language: syntaxLanguage,
+            palette: palette
+        )
         rightCodeView.setDiffContent(text: rightContent.text, rowBackgrounds: rightContent.backgrounds)
         configureContextMenu(for: rightCodeView)
         self.rightCodeView = rightCodeView
@@ -1292,38 +1354,206 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         return codeView
     }
 
+    private struct DiffSyntaxPalette {
+        let plain: NSColor
+        let gutter: NSColor
+        let addedMarker: NSColor
+        let deletedMarker: NSColor
+        let addedLineBackground: NSColor
+        let deletedLineBackground: NSColor
+        let addedWordBackground: NSColor
+        let deletedWordBackground: NSColor
+        let keyword: NSColor
+        let type: NSColor
+        let function: NSColor
+        let string: NSColor
+        let comment: NSColor
+        let number: NSColor
+        let constant: NSColor
+        let property: NSColor
+        let tag: NSColor
+        let punctuation: NSColor
+
+        @MainActor
+        static func resolve(isDark: Bool) -> DiffSyntaxPalette {
+            let source = HTColors.activePalette
+                ?? (isDark ? HammertimeThemePresets.islandsDark : HammertimeThemePresets.islandsLight)
+            let plain = NSColor.htHex(source.foreground) ?? HTColors.textPrimary
+            let keyword = NSColor.htHex(source.keyword) ?? HTColors.accentBlue
+            return DiffSyntaxPalette(
+                plain: plain,
+                gutter: HTColors.textTertiary,
+                addedMarker: HTColors.gitAdded,
+                deletedMarker: HTColors.gitDeleted,
+                addedLineBackground: HTColors.gitAdded.withAlphaComponent(0.11),
+                deletedLineBackground: HTColors.gitDeleted.withAlphaComponent(0.11),
+                addedWordBackground: HTColors.gitAdded.withAlphaComponent(0.28),
+                deletedWordBackground: HTColors.gitDeleted.withAlphaComponent(0.28),
+                keyword: keyword,
+                type: NSColor.htHex(source.type) ?? plain,
+                function: NSColor.htHex(source.function) ?? plain,
+                string: NSColor.htHex(source.string) ?? plain,
+                comment: NSColor.htHex(source.comment) ?? HTColors.textTertiary,
+                number: NSColor.htHex(source.number) ?? plain,
+                constant: NSColor.htHex(source.constant) ?? plain,
+                property: NSColor.htHex(source.property) ?? plain,
+                tag: keyword,
+                punctuation: NSColor.htHex(source.punctuation) ?? HTColors.textSecondary
+            )
+        }
+
+        func color(for kind: SyntaxTokenKind) -> NSColor {
+            switch kind {
+            case .keyword: return keyword
+            case .type: return type
+            case .function: return function
+            case .string: return string
+            case .comment: return comment
+            case .number: return number
+            case .constant: return constant
+            case .property: return property
+            case .tag: return tag
+            case .punctuation: return punctuation
+            }
+        }
+
+        func isBold(_ kind: SyntaxTokenKind) -> Bool {
+            switch kind {
+            case .keyword, .tag:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func appendStyledDiffLine(
+        to result: NSMutableAttributedString,
+        gutterText: String,
+        marker: String,
+        markerColor: NSColor,
+        markerBold: Bool,
+        content: String,
+        suffix: String,
+        tokens: [SyntaxToken],
+        intralineRange: NSRange?,
+        intralineBackground: NSColor?,
+        font: NSFont,
+        boldFont: NSFont,
+        paragraph: NSParagraphStyle?,
+        palette: DiffSyntaxPalette
+    ) {
+        var gutterAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: palette.gutter,
+        ]
+        var markerAttrs: [NSAttributedString.Key: Any] = [
+            .font: markerBold ? boldFont : font,
+            .foregroundColor: markerColor,
+        ]
+        var codeBaseAttrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: palette.plain,
+        ]
+        if let paragraph {
+            gutterAttrs[.paragraphStyle] = paragraph
+            markerAttrs[.paragraphStyle] = paragraph
+            codeBaseAttrs[.paragraphStyle] = paragraph
+        }
+
+        result.append(NSAttributedString(string: gutterText, attributes: gutterAttrs))
+        result.append(NSAttributedString(string: marker, attributes: markerAttrs))
+
+        let codeStartOffset = result.length
+        result.append(NSAttributedString(string: content + suffix, attributes: codeBaseAttrs))
+
+        let contentLength = (content as NSString).length
+        guard contentLength > 0 else { return }
+
+        for token in tokens {
+            guard token.range.location >= 0,
+                  token.range.length > 0,
+                  NSMaxRange(token.range) <= contentLength else {
+                continue
+            }
+            let targetRange = NSRange(location: codeStartOffset + token.range.location, length: token.range.length)
+            result.addAttribute(.foregroundColor, value: palette.color(for: token.kind), range: targetRange)
+            if palette.isBold(token.kind) {
+                result.addAttribute(.font, value: boldFont, range: targetRange)
+            }
+        }
+
+        if let intralineRange,
+           let intralineBackground,
+           intralineRange.location >= 0,
+           intralineRange.length > 0,
+           NSMaxRange(intralineRange) <= contentLength {
+            let targetRange = NSRange(location: codeStartOffset + intralineRange.location, length: intralineRange.length)
+            result.addAttribute(.backgroundColor, value: intralineBackground, range: targetRange)
+        }
+    }
+
     private static func attributedUnifiedLines(
-        for lines: [GitDiffLine]
+        for lines: [GitDiffLine],
+        language: SyntaxLanguage?,
+        palette: DiffSyntaxPalette
     ) -> (text: NSAttributedString, backgrounds: [NSColor]) {
         let result = NSMutableAttributedString()
         var backgrounds: [NSColor] = []
+        backgrounds.reserveCapacity(lines.count)
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let boldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
+
+        let tokensPerLine = DiffSyntaxHighlighter.highlightHunkLines(lines, language: language)
+        let intralineRanges = DiffIntralineMatcher.unifiedIntralineRanges(for: lines)
 
         for (index, line) in lines.enumerated() {
             let oldStr = line.oldLineNumber.map { String(format: "%4d", $0) } ?? "    "
             let newStr = line.newLineNumber.map { String(format: "%4d", $0) } ?? "    "
             let marker: String
+            let markerColor: NSColor
+            let markerBold: Bool
             let bgColor: NSColor
+            let wordBg: NSColor?
 
             switch line.kind {
             case .context:
                 marker = " "
+                markerColor = palette.gutter
+                markerBold = false
                 bgColor = .clear
+                wordBg = nil
             case .added:
                 marker = "+"
-                bgColor = HTColors.gitAdded.withAlphaComponent(0.12)
+                markerColor = palette.addedMarker
+                markerBold = true
+                bgColor = palette.addedLineBackground
+                wordBg = palette.addedWordBackground
             case .deleted:
                 marker = "-"
-                bgColor = HTColors.gitDeleted.withAlphaComponent(0.12)
+                markerColor = palette.deletedMarker
+                markerBold = true
+                bgColor = palette.deletedLineBackground
+                wordBg = palette.deletedWordBackground
             }
 
             let suffix = index + 1 < lines.count ? "\n" : ""
-            let formatted = "\(oldStr) \(newStr) \(marker)\(line.content)\(suffix)"
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: font,
-                .foregroundColor: HTColors.textPrimary,
-            ]
-            result.append(NSAttributedString(string: formatted, attributes: attrs))
+            appendStyledDiffLine(
+                to: result,
+                gutterText: "\(oldStr) \(newStr) ",
+                marker: marker,
+                markerColor: markerColor,
+                markerBold: markerBold,
+                content: line.content,
+                suffix: suffix,
+                tokens: index < tokensPerLine.count ? tokensPerLine[index] : [],
+                intralineRange: intralineRanges[index],
+                intralineBackground: wordBg,
+                font: font,
+                boldFont: boldFont,
+                paragraph: nil,
+                palette: palette
+            )
             backgrounds.append(bgColor)
         }
 
@@ -1332,13 +1562,28 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
 
     private static func attributedSideColumn(
         rows: [GitSideBySideRow],
-        isLeft: Bool
+        isLeft: Bool,
+        language: SyntaxLanguage?,
+        palette: DiffSyntaxPalette
     ) -> (text: NSAttributedString, backgrounds: [NSColor]) {
         let result = NSMutableAttributedString()
         var backgrounds: [NSColor] = []
+        backgrounds.reserveCapacity(rows.count)
         let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        let boldFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
+
+        // Highlight the continuous non-empty code stream for this side so multi-line constructs stay in sync
+        var streamLines: [String] = []
+        var rowToStreamIndex: [Int?] = Array(repeating: nil, count: rows.count)
+        for (idx, row) in rows.enumerated() {
+            if let line = isLeft ? row.left : row.right {
+                rowToStreamIndex[idx] = streamLines.count
+                streamLines.append(line.content)
+            }
+        }
+        let tokensByStream = DiffSyntaxHighlighter.highlightLines(streamLines, language: language)
 
         for (index, row) in rows.enumerated() {
             let line = isLeft ? row.left : row.right
@@ -1348,27 +1593,61 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
                 let lineNumber = isLeft ? line.oldLineNumber : line.newLineNumber
                 let numStr = lineNumber.map { String(format: "%4d", $0) } ?? "    "
                 let marker: String
+                let markerColor: NSColor
+                let markerBold: Bool
                 let bgColor: NSColor
+                let wordBg: NSColor?
 
                 switch line.kind {
                 case .context:
                     marker = " "
+                    markerColor = palette.gutter
+                    markerBold = false
                     bgColor = .clear
+                    wordBg = nil
                 case .added:
                     marker = "+"
-                    bgColor = HTColors.gitAdded.withAlphaComponent(0.12)
+                    markerColor = palette.addedMarker
+                    markerBold = true
+                    bgColor = palette.addedLineBackground
+                    wordBg = palette.addedWordBackground
                 case .deleted:
                     marker = "-"
-                    bgColor = HTColors.gitDeleted.withAlphaComponent(0.12)
+                    markerColor = palette.deletedMarker
+                    markerBold = true
+                    bgColor = palette.deletedLineBackground
+                    wordBg = palette.deletedWordBackground
                 }
 
-                let formatted = "\(numStr) \(marker)\(line.content)\(suffix)"
-                let attrs: [NSAttributedString.Key: Any] = [
-                    .font: font,
-                    .foregroundColor: HTColors.textPrimary,
-                    .paragraphStyle: paragraph,
-                ]
-                result.append(NSAttributedString(string: formatted, attributes: attrs))
+                var intralineRange: NSRange? = nil
+                if let leftLine = row.left,
+                   let rightLine = row.right,
+                   leftLine.kind == .deleted,
+                   rightLine.kind == .added {
+                    let (oldRange, newRange) = DiffIntralineMatcher.changedRanges(
+                        old: leftLine.content,
+                        new: rightLine.content
+                    )
+                    intralineRange = isLeft ? oldRange : newRange
+                }
+
+                let tokens = rowToStreamIndex[index].flatMap { $0 < tokensByStream.count ? tokensByStream[$0] : nil } ?? []
+                appendStyledDiffLine(
+                    to: result,
+                    gutterText: "\(numStr) ",
+                    marker: marker,
+                    markerColor: markerColor,
+                    markerBold: markerBold,
+                    content: line.content,
+                    suffix: suffix,
+                    tokens: tokens,
+                    intralineRange: intralineRange,
+                    intralineBackground: wordBg,
+                    font: font,
+                    boldFont: boldFont,
+                    paragraph: paragraph,
+                    palette: palette
+                )
                 backgrounds.append(bgColor)
             } else {
                 let attrs: [NSAttributedString.Key: Any] = [

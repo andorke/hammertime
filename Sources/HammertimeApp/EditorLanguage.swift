@@ -117,13 +117,13 @@ struct EditorLanguageInfo: Equatable {
             return EditorLanguageInfo(displayName: "TypeScript", syntax: .typescript)
         case "js", "jsx", "mjs", "cjs":
             return EditorLanguageInfo(displayName: "JavaScript", syntax: .javascript)
-        case "json", "jsonc":
+        case "json", "jsonc", "json5":
             return EditorLanguageInfo(displayName: "JSON", syntax: .json)
         case "toml":
             return EditorLanguageInfo(displayName: "TOML", syntax: .toml)
         case "yaml", "yml":
             return EditorLanguageInfo(displayName: "YAML", syntax: .yaml)
-        case "md", "markdown":
+        case "md", "markdown", "mdx":
             return EditorLanguageInfo(displayName: "Markdown", syntax: .markdown)
         case "sh", "bash", "zsh", "ksh":
             return EditorLanguageInfo(displayName: "Bash", syntax: .bash)
@@ -133,7 +133,7 @@ struct EditorLanguageInfo: Equatable {
             return EditorLanguageInfo(displayName: "C++", syntax: .cpp)
         case "cs":
             return EditorLanguageInfo(displayName: "C#", syntax: .csharp)
-        case "css", "scss":
+        case "css", "scss", "less":
             return EditorLanguageInfo(displayName: "CSS", syntax: .css)
         case "html", "htm":
             return EditorLanguageInfo(displayName: "HTML", syntax: .html)
@@ -141,6 +141,10 @@ struct EditorLanguageInfo: Equatable {
             return EditorLanguageInfo(displayName: "Go", syntax: .go)
         case "java":
             return EditorLanguageInfo(displayName: "Java", syntax: .java)
+        case "kt", "kts":
+            return EditorLanguageInfo(displayName: "Kotlin", syntax: nil)
+        case "scala", "sc", "sbt":
+            return EditorLanguageInfo(displayName: "Scala", syntax: nil)
         case "php":
             return EditorLanguageInfo(displayName: "PHP", syntax: .php)
         case "rb", "rake", "gemspec":
@@ -148,6 +152,9 @@ struct EditorLanguageInfo: Equatable {
         case "sql":
             return EditorLanguageInfo(displayName: "SQL", syntax: .sql)
         default:
+            if let detected = SyntaxLanguage.detect(for: url) {
+                return EditorLanguageInfo(displayName: detected.displayName, syntax: nil)
+            }
             return EditorLanguageInfo(displayName: "Plain Text", syntax: nil)
         }
     }
