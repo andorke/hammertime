@@ -1,47 +1,55 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
   <defs>
     <clipPath id="sq_ht1"><path d="M285 55H739C891 55 969 133 969 285V739C969 891 891 969 739 969H285C133 969 55 891 55 739V285C55 133 133 55 285 55Z"/></clipPath>
-    <radialGradient id="ht1_bg_l" cx="24%" cy="38%" r="55%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+    <linearGradient id="ht1_canvas" x1="120" y1="70" x2="904" y2="954" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#131B2B"/>
+      <stop offset="50%" stop-color="#0D1119"/>
+      <stop offset="100%" stop-color="#1C1119"/>
+    </linearGradient>
+    <radialGradient id="ht1_bg_l" cx="22%" cy="34%" r="60%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.40"/>
       <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="ht1_bg_r" cx="78%" cy="40%" r="55%">
-      <stop offset="0%" stop-color="#F43F5E" stop-opacity="0.26"/>
+    <radialGradient id="ht1_bg_r" cx="80%" cy="36%" r="60%">
+      <stop offset="0%" stop-color="#F43F5E" stop-opacity="0.38"/>
       <stop offset="100%" stop-color="#F43F5E" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="ht1_left" x1="184" y1="210" x2="500" y2="570" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7DD3FC"/>
-      <stop offset="45%" stop-color="#38BDF8"/>
+    <linearGradient id="ht1_left" x1="134" y1="154" x2="500" y2="565" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="42%" stop-color="#38BDF8"/>
       <stop offset="100%" stop-color="#1D4ED8"/>
     </linearGradient>
-    <linearGradient id="ht1_right" x1="524" y1="210" x2="840" y2="570" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FDA4AF"/>
-      <stop offset="45%" stop-color="#FB7185"/>
+    <linearGradient id="ht1_right" x1="524" y1="154" x2="890" y2="565" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FECDD3"/>
+      <stop offset="42%" stop-color="#FB7185"/>
       <stop offset="100%" stop-color="#EA580C"/>
     </linearGradient>
-    <linearGradient id="ht1_shaft" x1="512" y1="530" x2="512" y2="854" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E2E8F0"/>
-      <stop offset="100%" stop-color="#475569"/>
+    <linearGradient id="ht1_shaft" x1="512" y1="534" x2="512" y2="896" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="55%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#64748B"/>
     </linearGradient>
   </defs>
   <g clip-path="url(#sq_ht1)">
-    <!-- Deep Obsidian Canvas -->
-    <rect x="55" y="55" width="914" height="914" fill="#08090D"/>
+    <!-- Deep Obsidian-Slate Canvas with Bifrost Glow -->
+    <rect x="55" y="55" width="914" height="914" fill="url(#ht1_canvas)"/>
     <rect x="55" y="55" width="914" height="914" fill="url(#ht1_bg_l)"/>
     <rect x="55" y="55" width="914" height="914" fill="url(#ht1_bg_r)"/>
 
-    <!-- SHAPE 1: Bold Tapered Handle (Clean Monolith) -->
-    <path d="M446 544H578L562 802C560 832 539 852 512 852C485 852 464 832 462 802L446 544Z" fill="url(#ht1_shaft)"/>
+    <!-- SHAPE 1: Bold Tapered Titanium Handle -->
+    <path d="M434 540H590L571 838C569 872 544 894 512 894C480 894 455 872 453 838L434 540Z" fill="url(#ht1_shaft)"/>
 
     <!-- SHAPE 2: Left Bifrost Facet of Hammerhead (split cleanly by negative-space lightning bolt) -->
-    <path d="M254 206H516L458 378H518L470 538H254L186 470V274L254 206Z" fill="url(#ht1_left)"/>
+    <path d="M214 148H518L449 352H519L463 542H214L134 462V228L214 148Z" fill="url(#ht1_left)"/>
 
     <!-- SHAPE 3: Right Bifrost Facet of Hammerhead (separated by razor-sharp negative-space bolt) -->
-    <path d="M564 206H770L838 274V470L770 538H518L578 366H516L564 206Z" fill="url(#ht1_right)"/>
+    <path d="M573 148H810L890 228V462L810 542H519L589 338H517L573 148Z" fill="url(#ht1_right)"/>
 
-    <!-- Subtle Specular Top Crown Sheen across both halves -->
-    <path d="M254 206H516L502 246H272L218 298V274L254 206Z" fill="#FFFFFF" fill-opacity="0.34"/>
-    <path d="M564 206H770L806 274V298L752 246H552L564 206Z" fill="#FFFFFF" fill-opacity="0.34"/>
+    <!-- Specular Top Crown Sheen across both halves -->
+    <path d="M214 148H518L502 195H235L172 256V228L214 148Z" fill="#FFFFFF" fill-opacity="0.38"/>
+    <path d="M573 148H810L852 228V256L789 195H559L573 148Z" fill="#FFFFFF" fill-opacity="0.38"/>
+
+    <!-- Subtle inset rim inside squircle so bounding box stays exact 914x914 -->
+    <path d="M286 58H738C888 58 966 136 966 286V738C966 888 888 966 738 966H286C136 966 58 888 58 738V286C58 136 136 58 286 58Z" stroke="rgba(255,255,255,0.14)" stroke-width="6"/>
   </g>
-  <path d="M285 55H739C891 55 969 133 969 285V739C969 891 891 969 739 969H285C133 969 55 891 55 739V285C55 133 133 55 285 55Z" stroke="rgba(255,255,255,0.14)" stroke-width="10"/>
 </svg>
