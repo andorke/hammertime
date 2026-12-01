@@ -9,6 +9,7 @@ public enum HammertimeCLICommand: Sendable, Equatable {
     case installHooksAgy(uninstall: Bool)
     case installHooksCodex(uninstall: Bool)
     case open(path: String, line: Int?, column: Int?, sessionID: UUID?)
+    case openStage(target: String, tab: StageTabKind, sessionID: UUID?)
     case diff(path: String, sessionID: UUID?)
     case notify(sessionID: UUID?, title: String, body: String?)
     case help
@@ -169,6 +170,51 @@ public enum HammertimeCLIParser {
             let parsed = ControlPathParser.parsePathWithLocation(rawTarget, currentDirectory: currentDirectory)
             return .open(path: parsed.path, line: parsed.line, column: parsed.column, sessionID: envSessionID)
 
+        case "open-stage":
+            guard let rawTarget = rest.first, !rawTarget.isEmpty, !rawTarget.hasPrefix("--") else {
+                throw HammertimeCLIParseError.invalidArguments("Usage: hammer open-stage <url-or-path> [--tab preview|diff|source|web] [--session <uuid>]")
+            }
+            var tab: StageTabKind = .auto
+            var sessionID = envSessionID
+            var index = 1
+            while index < rest.count {
+                let flag = rest[index]
+                let nextIndex = index + 1
+                guard nextIndex < rest.count else {
+                    throw HammertimeCLIParseError.invalidArguments("Missing value for \(flag)")
+                }
+                let value = rest[nextIndex]
+                switch flag {
+                case "--tab":
+                    guard let parsedTab = StageTabKind(rawValue: value.lowercased()) else {
+                        throw HammertimeCLIParseError.invalidArguments("Invalid --tab value '\(value)'. Expected preview, web, diff, source, or auto.")
+                    }
+                    tab = parsedTab
+                case "--session":
+                    guard let parsed = UUID(uuidString: value) else {
+                        throw HammertimeCLIParseError.invalidArguments("Invalid UUID for --session: \(value)")
+                    }
+                    sessionID = parsed
+                default:
+                    throw HammertimeCLIParseError.invalidArguments("Unknown option: \(flag)")
+                }
+                index += 2
+            }
+            let validatedTarget: StageTarget
+            do {
+                validatedTarget = try StageTargetValidator.validate(rawTarget, currentDirectory: currentDirectory)
+            } catch {
+                throw HammertimeCLIParseError.invalidArguments(error.localizedDescription)
+            }
+            let normalizedTarget: String
+            switch validatedTarget {
+            case .webURL(let url):
+                normalizedTarget = url.absoluteString
+            case .localFile(let url):
+                normalizedTarget = url.path
+            }
+            return .openStage(target: normalizedTarget, tab: tab, sessionID: sessionID)
+
         case "diff":
             guard let rawTarget = rest.first, !rawTarget.isEmpty else {
                 throw HammertimeCLIParseError.invalidArguments("Usage: hammer diff <path>")
@@ -205,7 +251,7 @@ public enum HammertimeCLIParser {
         case .event:
             explicitSocketPath = nil
             allowDefaultFallback = false
-        case .open, .diff, .notify:
+        case .open, .openStage, .diff, .notify:
             explicitSocketPath = nil
             allowDefaultFallback = true
         case .help, .installHooksClaude, .installHooksAgy, .installHooksCodex:

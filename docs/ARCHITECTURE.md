@@ -87,20 +87,20 @@ Packaging and CI:
 
 ### `Sources/HammertimeCore/` (pure Swift/Foundation)
 - **`Workspace/`**: `AppWorkspaceState` (multi-workspace state, `MainPaneNode`, `MainTabGroup`, `MainTabItem`), `AgentSessionState` (lifecycle states & subagents), `AgentChangeTracker` (500ms editor-save suppression), `FileWatcher` (`FSEvents`), `FileTreeNode`, `FileTreeOperations` (symlink-safe containment, unique copy names, path formatting), `ProjectFileIndex` & `FuzzyMatcher`, `FileContentClassifier` (large/binary/image checks), `EditorEditing` (auto-close, smart newline, comments, move lines, bracket matching), `InlineReview` (diff review comments & prompt/reference formatting), `ProjectStore` (multi-window `HammertimeProject` persistence), `CloseConfirmation`.
-- **`Control/`**: `ControlProtocol` (`ControlRequest`, `ControlAgentEvent`, `ControlResponse`, `ControlSocketPath`), `ControlSocketServer` / `ControlSocketClient` (Unix domain socket IPC on `hammertime.sock`), `HammertimeCLIParser`, `HookCommandSupport`, and native agent hook mappers/installers: `ClaudeHookSupport`, `AgyHookSupport`, `CodexHookSupport`.
-- **`Git/`**: `GitService` (async `git` runner: status, diff, hunk patch apply, stage/unstage, discard, commit/amend, fetch/pull/push, branch switch/create, stash CRUD), `GitStatusParser` (`--porcelain=v2`, C-escaped path unquoting), `GitDiffParser`, `GitGutterDiff`, `GitModels`, `GitDiagnostics`.
+- **`Control/`**: `ControlProtocol` (`ControlRequest` incl. `openStage`, `ControlAgentEvent`, `ControlResponse`, `ControlSocketPath`), `StageTargetValidator`, `ControlSocketServer` / `ControlSocketClient` (Unix domain socket IPC on `hammertime.sock`), `HammertimeCLIParser`, `HookCommandSupport`, and native agent hook mappers/installers: `ClaudeHookSupport`, `AgyHookSupport`, `CodexHookSupport`.
+- **`Git/`**: `GitService` + `GitService+Log` + `GitWorktreeService` + `GitWorktreeModels` (async `git` runner: status, diff, hunk patch apply, stage/unstage, discard, commit/amend, fetch/pull/push, branch switch/create, stash CRUD, two-phase Git Log loading, revision operations, managed `~/.hammertime/wt/` worktree lifecycle with rollback-safe local promotion and conflict-safe squash-merge), `GitStatusParser`, `GitDiffParser`, `GitGutterDiff`, `GitLogModels`, `GitLogParser`, `GitLogGraphEngine`, `GitModels`, `GitDiagnostics`.
 - **`Config/`**: `HammertimeConfig`, `HammertimeConfigWriter`, `HammertimePlugin` (`HammertimePluginLoader`, `PluginAction`), `PluginActionService` (background/terminal/hook execution), `CLIFormatterService` (stdin/stdout external formatters), `HammertimeTheme` (`HammertimeColorPalette`, `HammertimeThemePresets`, `GhosttyThemeParser`).
 - **`Search/`**: `RipgrepSearchService` (`rg --json` streaming parser with `git grep` and native Swift search fallbacks).
 - **`Terminal/`**: `TerminalLinkDetector` (`path:line[:col]` extraction).
 
 ### `Sources/HammertimeApp/` (AppKit UI & macOS integration)
 - **`AppMain.swift`**: `HammertimeAppDelegate`, menu bar, `MainWindowController` (window orchestration, save/format pipeline, git & watcher coordination, agent control server lifecycle, plugin execution, theme application).
-- **`DesignSystem/`**: Three-layer 90/8/2 Islands design system (`HTDesignTokens`, `HTColors`, `HTTypography`, `HTThemeRefreshable`, `HTChromeControls`, `HTIslandView`, `HTIsolationChipView`, `HTStatusDotView`, `HTSegmentedPillView`, `HTActionButton`).
-- **Layout & Views**: `ToolRailView`, `LeftSidebarViewController`, `MainAreaViewController`, `ProjectTreeViewController`, `EditorDocumentViewController`, `EditorLanguage`, `EditorNonTextViews`, `DiffContentView`, `TerminalTabContentView`.
+- **`DesignSystem/`**: Three-layer 90/8/2 Islands design system (`HTDesignTokens`, `HTColors`, `HTTypography`, `HTThemeRefreshable`, `HTChromeControls`, `HTIslandView`, `HTIsolationChipView`, `HTStatusDotView`, `HTSegmentedPillView`, `HTActionButton`, `HTBifrostHammerView` + `HTSplitFlapAnimator`).
+- **Layout & Views**: `Shell/` (`MainShellToolbarView`, `TerminalStageDeckViewController`), `Sidebar/` (`WorkspacePodsListViewController`, `WorkspacePodCardView`, `WorkspacePodTerminalRowView`), `Worktrees/` (`WorktreeMergeSheetController`, `WorktreeOverlayBridge`), `Stage/` (`RightStagePanelViewController`, `StageWebPreviewViewController`, `StageMarkdownRenderer`, `StageBridgeScript`), `ToolRailView`, `LeftSidebarViewController`, `MainWorkspaceHostViewController`, `MainAreaViewController`, `GitLog/` (`GitLogDockViewController`, `GitLogBranchesViewController`, `GitLogTableViewController`, `GitLogInspectorViewController`, `GitLogGraphCellView`, `GitLogGeometry`), `ProjectTreeViewController`, `EditorDocumentViewController`, `EditorLanguage`, `EditorNonTextViews`, `DiffContentView`, `TerminalTabContentView`.
 - **Panels & System Services**: `QuickOpenPanelController`, `FindInFilesPanelController`, `CommandPalettePanelController`, `SettingsWindowController`, `OnboardingWindowController`, `KeymapsWindowController`, `GitConsoleWindowController`, `HammertimeNamePrompt`, `AgentNotificationManager`, `FileAssociationService`, `HammertimeIcons`.
 
 ### `Sources/HammertimeCLI/`
-- **`main.swift`**: `hammer` CLI dispatching `event`, `hook <claude|agy|codex>`, `install-hooks <claude|agy|codex> [--uninstall]`, `open`, `diff`, and `notify`.
+- **`main.swift`**: `hammer` CLI dispatching `event`, `hook <claude|agy|codex>`, `install-hooks <claude|agy|codex> [--uninstall]`, `open`, `open-stage`, `diff`, and `notify`.
 
 ---
 
@@ -163,14 +163,14 @@ Configuration layers merge in ascending precedence:
 
 Entrypoints:
 - **GUI**: `File -> Open...` (`⌘O`), `+ Add ▾` in sidebar, Recent Projects / saved `HammertimeProject`, folder/file Drag & Drop, and macOS document/folder handlers (`Info.plist`).
-- **CLI**: `hammer open <path[:line[:col]]>`, `hammer diff <path>`, `hammer notify`, `hammer event`, `hammer hook <claude|agy|codex>`, `hammer install-hooks <claude|agy|codex> [--uninstall]`.
+- **CLI**: `hammer open <path[:line[:col]]>`, `hammer open-stage <url-or-path> [--tab preview|diff|source|web]`, `hammer diff <path>`, `hammer notify`, `hammer event`, `hammer hook <claude|agy|codex>`, `hammer install-hooks <claude|agy|codex> [--uninstall]`.
 
 Key shortcuts (full searchable reference in-app via **Help → Keyboard Shortcuts**):
 
 | Shortcut | Scope | Action |
 | --- | --- | --- |
-| `⌘1` / `⌘2` (`⌥F12`) / `⌘9` | Global | Toggle / focus Workspaces, Terminal Works, or Git sidebar |
-| `⌘⇧O` / `⌘E` / `⌘⇧F` | Global | Quick Open / Recent & Agent Files / Find in Files (`rg`) |
+| `⌘1` / `⌘2` (`⌥F12`) / `⌘9` / `⌘⇧9` | Global | Project Files / Unified Workspaces & Terminals Pods / Git sidebar / Git Log Tree dock |
+| `⌘⇧O` / `⌘E` / `⌘⇧E` / `⌘⇧F` | Global | Quick Open / Right Stage Panel / Recent & Agent Files / Find in Files (`rg`) |
 | `⌘⇧P` | Global | Command Palette (plugin actions & live theme switcher) |
 | `⌘J` | Global | Jump to next terminal needing attention |
 | `⌘⇧L` | Editor / Diff | Send selection reference (`@path:Lstart-Lend`) to agent terminal |

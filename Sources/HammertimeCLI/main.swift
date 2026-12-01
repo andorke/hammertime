@@ -11,6 +11,7 @@ private func printUsage() {
       hook <claude|agy|codex> [--session <uuid>] [--socket <path>]
       install-hooks <claude|agy|codex> [--uninstall]
       open <path[:line[:col]]>
+      open-stage <url-or-path> [--tab preview|diff|source|web] [--session <uuid>]
       diff <path>
       notify <title> [body]
     """
@@ -150,6 +151,27 @@ private func run() -> Int32 {
         do {
             let response = try ControlSocketClient.send(
                 .open(path: path, line: line, column: column, sessionID: sessionID),
+                socketPath: socketPath,
+                timeoutSeconds: 1.0
+            )
+            if !response.ok {
+                fputs("hammer: \(response.error ?? "request failed")\n", stderr)
+                return 1
+            }
+            return 0
+        } catch {
+            fputs("hammer: \(error.localizedDescription)\n", stderr)
+            return 1
+        }
+
+    case .openStage(let target, let tab, let sessionID):
+        guard let socketPath = HammertimeCLIParser.resolveSocketPath(for: command, environment: environment) else {
+            fputs("hammer: Hammertime control socket is not available\n", stderr)
+            return 1
+        }
+        do {
+            let response = try ControlSocketClient.send(
+                .openStage(target: target, tab: tab, sessionID: sessionID),
                 socketPath: socketPath,
                 timeoutSeconds: 1.0
             )

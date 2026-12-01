@@ -4,6 +4,28 @@ public enum SidebarSection: String, Sendable, Equatable, Codable, CaseIterable {
     case workspaces
     case terminals
     case git
+
+    /// Active sidebar sections in the unified Workspace Pods layout (`terminals` is retained for legacy decoding only).
+    public static let activeCases: [SidebarSection] = [.workspaces, .git]
+
+    /// Maps legacy `.terminals` section references onto `.workspaces`.
+    public var normalizedActiveSection: SidebarSection {
+        self == .terminals ? .workspaces : self
+    }
+}
+
+public enum MainStageLayoutMode: String, Sendable, Equatable, Codable, CaseIterable {
+    case terminal
+    case split
+    case swarm
+
+    public var displayName: String {
+        switch self {
+        case .terminal: return "Terminal"
+        case .split: return "Split"
+        case .swarm: return "Swarm"
+        }
+    }
 }
 
 public enum MainTabKind: Sendable, Equatable {
@@ -1052,14 +1074,20 @@ public struct AppWorkspaceState: Sendable {
     public var visibleSections: Set<SidebarSection>
     public var focusedSection: SidebarSection?
     public var sidebarWidth: Double
+    public var collapsedWorkspaceIDs: Set<UUID>
+    public var stageLayoutMode: MainStageLayoutMode
+    public var secondarySplitTerminalID: UUID?
 
     public init(
         workspaces: [WorkspaceContext] = [],
         activeWorkspaceID: UUID? = nil,
         isSidebarVisible: Bool = true,
-        visibleSections: Set<SidebarSection> = Set(SidebarSection.allCases),
+        visibleSections: Set<SidebarSection> = Set(SidebarSection.activeCases),
         focusedSection: SidebarSection? = .workspaces,
-        sidebarWidth: Double = 260
+        sidebarWidth: Double = 260,
+        collapsedWorkspaceIDs: Set<UUID> = [],
+        stageLayoutMode: MainStageLayoutMode = .terminal,
+        secondarySplitTerminalID: UUID? = nil
     ) {
         self.workspaces = workspaces
         if let activeWorkspaceID, workspaces.contains(where: { $0.id == activeWorkspaceID }) {
@@ -1068,9 +1096,14 @@ public struct AppWorkspaceState: Sendable {
             self.activeWorkspaceID = workspaces.first?.id
         }
         self.isSidebarVisible = isSidebarVisible
-        self.visibleSections = visibleSections
-        self.focusedSection = focusedSection
+        let normalizedSections = Set(visibleSections.map(\.normalizedActiveSection))
+        self.visibleSections = normalizedSections.isEmpty ? Set(SidebarSection.activeCases) : normalizedSections
+        self.focusedSection = focusedSection?.normalizedActiveSection
         self.sidebarWidth = sidebarWidth
+        let validIDs = Set(workspaces.map(\.id))
+        self.collapsedWorkspaceIDs = collapsedWorkspaceIDs.intersection(validIDs)
+        self.stageLayoutMode = stageLayoutMode
+        self.secondarySplitTerminalID = secondarySplitTerminalID
     }
 
     public var activeWorkspace: WorkspaceContext? {
@@ -1101,6 +1134,7 @@ public struct AppWorkspaceState: Sendable {
             return
         }
         workspaces.remove(at: index)
+        collapsedWorkspaceIDs.remove(id)
         if activeWorkspaceID == id {
             if workspaces.isEmpty {
                 activeWorkspaceID = nil
@@ -1109,6 +1143,93 @@ public struct AppWorkspaceState: Sendable {
                 activeWorkspaceID = workspaces[nextIndex].id
             }
         }
+    }
+
+    public mutating func toggleWorkspaceCollapsed(_ id: UUID) {
+        if collapsedWorkspaceIDs.contains(id) {
+            collapsedWorkspaceIDs.remove(id)
+        } else if workspaces.contains(where: { $0.id == id }) {
+            collapsedWorkspaceIDs.insert(id)
+        }
+    }
+
+    public mutating func setWorkspaceCollapsed(_ id: UUID, collapsed: Bool) {
+        if collapsed {
+            if workspaces.contains(where: { $0.id == id }) {
+                collapsedWorkspaceIDs.insert(id)
+            }
+        } else {
+            collapsedWorkspaceIDs.remove(id)
+        }
+    }
+
+    public mutating func setTerminalManualTitle(_ title: String?, tabID: UUID, in workspaceID: UUID) {
+        let cleaned = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = (cleaned?.isEmpty == false) ? cleaned : nil
+        updateWorkspace(id: workspaceID) { workspace in
+            _ = workspace.updateTerminalSession(tabID: tabID) { session in
+                session.manualTitle = normalized
+            }
+        }
+    }
+
+    public mutating func setTerminalIsolationMode(_ mode: TerminalIsolationMode, workingDirectory: URL? = nil, tabID: UUID, in workspaceID: UUID) {
+        updateWorkspace(id: workspaceID) { workspace in
+            _ = workspace.updateTerminalSession(tabID: tabID) { session in
+                session.isolationMode = mode
+                if let workingDirectory {
+                    session.workingDirectory = workingDirectory.standardizedFileURL
+                }
+            }
+        }
+    }
+
+    /// Returns active `.local` terminal sessions running in the specified workspace (used by `+ Agent` conflict guard).
+    public func conflictingLocalSessions(in workspaceID: UUID) -> [TerminalWorkItem] {
+        allTerminalWorks().filter { work in
+            work.workspaceID == workspaceID && !work.session.isolationMode.isWorktree
+        }
+    }
+
+    /// Returns all active `.worktree` terminal sessions whose `mainRepositoryURL` matches `repoURL`.
+    public func worktreeSessions(forRepository repoURL: URL) -> [TerminalWorkItem] {
+        let resolvedRepo = repoURL.standardizedFileURL.resolvingSymlinksInPath().path
+        return allTerminalWorks().filter { work in
+            guard let meta = work.session.isolationMode.worktreeMetadata else { return false }
+            return meta.mainRepositoryURL.standardizedFileURL.resolvingSymlinksInPath().path == resolvedRepo
+        }
+    }
+
+    public func attentionTerminalCount() -> Int {
+        allTerminalWorks().filter {
+            $0.session.agentState.status == .needsInput || $0.session.agentState.status == .error
+        }.count
+    }
+
+    public func swarmTerminalCandidates(limit: Int = 4) -> [TerminalWorkItem] {
+        let works = allTerminalWorks()
+        guard !works.isEmpty else { return [] }
+        let activeTabID = activeWorkspace?.activeTab?.id
+        let activeWSID = activeWorkspaceID
+
+        let ranked = works.enumerated().sorted { lhs, rhs in
+            let lItem = lhs.element
+            let rItem = rhs.element
+            let lIsActive = (lItem.tabID == activeTabID && lItem.workspaceID == activeWSID)
+            let rIsActive = (rItem.tabID == activeTabID && rItem.workspaceID == activeWSID)
+            if lIsActive != rIsActive { return lIsActive }
+
+            let lSev = TerminalSmartTitleResolver.severity(for: lItem.session)
+            let rSev = TerminalSmartTitleResolver.severity(for: rItem.session)
+            if lSev != rSev { return lSev > rSev }
+
+            let lSameWS = (lItem.workspaceID == activeWSID)
+            let rSameWS = (rItem.workspaceID == activeWSID)
+            if lSameWS != rSameWS { return lSameWS }
+
+            return lhs.offset < rhs.offset
+        }
+        return Array(ranked.prefix(max(1, limit)).map(\.element))
     }
 
     public mutating func selectWorkspace(id: UUID) {
@@ -1159,6 +1280,7 @@ public struct AppWorkspaceState: Sendable {
             return
         }
         activeWorkspaceID = workspaceID
+        collapsedWorkspaceIDs.remove(workspaceID)
         for group in workspaces[wsIndex].mainPaneRoot.allTabGroups {
             if group.tabs.contains(where: { $0.id == tabID }) {
                 workspaces[wsIndex].mainPaneRoot.selectTab(id: tabID, in: group.id)
@@ -1371,33 +1493,35 @@ public struct AppWorkspaceState: Sendable {
     public mutating func toggleSidebarCollapse() {
         isSidebarVisible.toggle()
         if isSidebarVisible && visibleSections.isEmpty {
-            visibleSections = Set(SidebarSection.allCases)
+            visibleSections = Set(SidebarSection.activeCases)
         }
     }
 
     public mutating func openOnlySection(_ section: SidebarSection) {
-        visibleSections = [section]
-        focusedSection = section
+        let normalized = section.normalizedActiveSection
+        visibleSections = [normalized]
+        focusedSection = normalized
         isSidebarVisible = true
     }
 
     public mutating func toggleSection(_ section: SidebarSection) {
+        let normalized = section.normalizedActiveSection
         if !isSidebarVisible {
-            openOnlySection(section)
+            openOnlySection(normalized)
             return
         }
-        if visibleSections.contains(section) {
+        if visibleSections.contains(normalized) {
             if visibleSections.count == 1 {
                 isSidebarVisible = false
                 return
             }
-            visibleSections.remove(section)
-            if focusedSection == section {
-                focusedSection = SidebarSection.allCases.first { visibleSections.contains($0) }
+            visibleSections.remove(normalized)
+            if focusedSection == normalized {
+                focusedSection = SidebarSection.activeCases.first { visibleSections.contains($0) }
             }
         } else {
-            visibleSections.insert(section)
-            focusedSection = section
+            visibleSections.insert(normalized)
+            focusedSection = normalized
         }
     }
 

@@ -444,6 +444,13 @@ final class HTHoverButton: NSButton {
 
 @MainActor
 final class HTPillButton: NSButton {
+    var isActiveState = false {
+        didSet {
+            guard isActiveState != oldValue else { return }
+            applyAppearance()
+        }
+    }
+
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
     private let horizontalPadding: CGFloat
@@ -558,10 +565,19 @@ final class HTPillButton: NSButton {
     }
 
     fileprivate func applyAppearance() {
-        let bg = (isHovered && isEnabled) ? HTColors.pillHover : HTColors.pillFill
+        let bg: NSColor
+        if isActiveState {
+            bg = HTColors.selectedRow
+        } else if isHovered && isEnabled {
+            bg = HTColors.pillHover
+        } else {
+            bg = HTColors.pillFill
+        }
         layer?.backgroundColor = bg.resolvedCGColor(in: self)
-        layer?.borderColor = HTColors.pillBorder.resolvedCGColor(in: self)
-        contentTintColor = isEnabled ? HTColors.textPrimary : HTColors.textTertiary
+        let border = isActiveState ? HTColors.accent.withAlphaComponent(0.55) : HTColors.pillBorder
+        layer?.borderColor = border.resolvedCGColor(in: self)
+        let tint: NSColor = !isEnabled ? HTColors.textTertiary : (isActiveState ? HTColors.accent : HTColors.textPrimary)
+        contentTintColor = tint
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.alignment = .center
@@ -569,7 +585,7 @@ final class HTPillButton: NSButton {
             string: title,
             attributes: [
                 .font: font ?? HTTypography.control,
-                .foregroundColor: isEnabled ? HTColors.textPrimary : HTColors.textTertiary,
+                .foregroundColor: tint,
                 .paragraphStyle: paragraph,
             ]
         )

@@ -166,6 +166,7 @@ public enum TerminalLeafCloseOutcome: Sendable, Equatable {
 public struct TerminalSession: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var title: String
+    public var manualTitle: String?
     public var workingDirectory: URL
     public var foregroundProcess: String?
     public var activity: TerminalActivityState
@@ -174,10 +175,12 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
     public var lastCommandDurationNanos: UInt64?
     public var lastExitCode: Int?
     public var agentState: AgentSessionState
+    public var isolationMode: TerminalIsolationMode
 
     public init(
         id: UUID = UUID(),
         title: String = "Terminal",
+        manualTitle: String? = nil,
         workingDirectory: URL,
         foregroundProcess: String? = nil,
         activity: TerminalActivityState = .idle,
@@ -185,10 +188,13 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         initialCommand: String? = nil,
         lastCommandDurationNanos: UInt64? = nil,
         lastExitCode: Int? = nil,
-        agentState: AgentSessionState = AgentSessionState()
+        agentState: AgentSessionState = AgentSessionState(),
+        isolationMode: TerminalIsolationMode = .local
     ) {
         self.id = id
         self.title = title
+        let cleanedManual = manualTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.manualTitle = (cleanedManual?.isEmpty == false) ? cleanedManual : nil
         self.workingDirectory = workingDirectory.standardizedFileURL
         self.foregroundProcess = foregroundProcess
         self.activity = activity
@@ -197,6 +203,7 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         self.lastCommandDurationNanos = lastCommandDurationNanos
         self.lastExitCode = lastExitCode
         self.agentState = agentState
+        self.isolationMode = isolationMode
     }
 
     public mutating func applyAgentEvent(_ event: ControlAgentEvent) {

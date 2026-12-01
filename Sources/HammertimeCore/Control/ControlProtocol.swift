@@ -90,6 +90,7 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
 public enum ControlRequest: Sendable, Equatable, Codable {
     case event(ControlAgentEvent)
     case open(path: String, line: Int? = nil, column: Int? = nil, sessionID: UUID? = nil)
+    case openStage(target: String, tab: StageTabKind = .auto, sessionID: UUID? = nil)
     case diff(path: String, sessionID: UUID? = nil)
     case notify(sessionID: UUID? = nil, title: String, body: String? = nil)
 
@@ -105,6 +106,8 @@ public enum ControlRequest: Sendable, Equatable, Codable {
         case cwd
         case timestamp
         case path
+        case target
+        case tab
         case line
         case column
         case body
@@ -136,6 +139,11 @@ public enum ControlRequest: Sendable, Equatable, Codable {
             let line = try container.decodeIfPresent(Int.self, forKey: .line)
             let column = try container.decodeIfPresent(Int.self, forKey: .column)
             self = .open(path: path, line: line, column: column, sessionID: sessionID)
+
+        case "open_stage":
+            let target = try container.decode(String.self, forKey: .target)
+            let tab = try container.decodeIfPresent(StageTabKind.self, forKey: .tab) ?? .auto
+            self = .openStage(target: target, tab: tab, sessionID: sessionID)
 
         case "diff":
             let path = try container.decode(String.self, forKey: .path)
@@ -175,6 +183,12 @@ public enum ControlRequest: Sendable, Equatable, Codable {
             try container.encode(path, forKey: .path)
             try container.encodeIfPresent(line, forKey: .line)
             try container.encodeIfPresent(column, forKey: .column)
+            try container.encodeIfPresent(sessionID?.uuidString, forKey: .sessionID)
+
+        case .openStage(let target, let tab, let sessionID):
+            try container.encode("open_stage", forKey: .cmd)
+            try container.encode(target, forKey: .target)
+            try container.encode(tab, forKey: .tab)
             try container.encodeIfPresent(sessionID?.uuidString, forKey: .sessionID)
 
         case .diff(let path, let sessionID):

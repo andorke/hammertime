@@ -14,6 +14,7 @@ final class MainAreaViewController: NSViewController {
     var onLaunchAgent: ((AgentPreset) -> Void)?
     var onOpenWorkspaceFolder: (() -> Void)?
     var onQuickOpen: (() -> Void)?
+    var onBifrostTapped: (() -> Void)?
 
     var onOpenFile: ((URL) -> Void)?
     var onOpenInTerminal: ((URL) -> Void)?
@@ -53,6 +54,8 @@ final class MainAreaViewController: NSViewController {
     var onTerminalLeafFocused: ((UUID, UUID) -> Void)?
     var onTerminalCloseLeaf: ((UUID, UUID, Bool) -> Void)?
     var onTerminalOpenFileLink: ((URL, Int?, Int?) -> Void)?
+    var onPromoteTerminalToWorktree: ((UUID) -> Void)?
+    var onMergeTerminalWorktree: ((UUID) -> Void)?
 
     private let emptyStateContainer = NSView()
     private let emptyHeaderBar = HTTitlebarDragView()
@@ -64,6 +67,7 @@ final class MainAreaViewController: NSViewController {
     private var diffViews: [UUID: DiffContentView] = [:]
     private var projectTreeControllers: [UUID: ProjectTreeViewController] = [:]
     private var terminalViews: [UUID: TerminalTabContentView] = [:]
+    private var borrowedTerminalIDs: Set<UUID> = []
 
     private var renderedWorkspaceID: UUID?
     private var renderedPaneStructure: PaneStructure?
@@ -93,6 +97,7 @@ final class MainAreaViewController: NSViewController {
         emptyStateView.onOpenFolder = { [weak self] in self?.onOpenWorkspaceFolder?() }
         emptyStateView.onNewTerminal = { [weak self] in self?.onNewTerminal?() }
         emptyStateView.onQuickOpen = { [weak self] in self?.onQuickOpen?() }
+        emptyStateView.onBifrostTapped = { [weak self] in self?.onBifrostTapped?() }
 
         emptyStateContainer.addSubview(emptyHeaderBar)
         emptyStateContainer.addSubview(emptyHeaderSeparator)
@@ -124,6 +129,15 @@ final class MainAreaViewController: NSViewController {
             return false
         }
         return terminalViews.values.contains { responder.isDescendant(of: $0) }
+    }
+
+    func playMolotilkaEmptyState() {
+        if !emptyStateContainer.isHidden {
+            emptyStateView.playMolotilkaSplitFlap()
+        }
+        for group in groupControllers.values {
+            group.playMolotilkaEmptyStateIfVisible()
+        }
     }
 
     func refreshTheme(theme: HammertimeTheme, palette: HammertimeColorPalette?) {
@@ -229,7 +243,7 @@ final class MainAreaViewController: NSViewController {
                 guard let tab = group.activeTab, case .terminal = tab.kind else { return nil }
                 return tab.id
             }
-        )
+        ).union(borrowedTerminalIDs)
         for (tabID, terminalView) in terminalViews where !visibleActiveTerminalIDs.contains(tabID) {
             terminalView.setSurfaceActive(false)
         }
@@ -299,13 +313,18 @@ final class MainAreaViewController: NSViewController {
                 case .terminal(let session):
                     let terminalView = ensureTerminalView(for: tab.id)
                     let envVars = terminalEnvProvider?(workspace, session) ?? [:]
+                    let isBorrowed = borrowedTerminalIDs.contains(tab.id)
+                    terminalView.setIsolationHeaderVisible(!isBorrowed)
                     terminalView.update(
                         session: session,
                         repositoryRoot: workspace.rootURL,
-                        isActive: isTabActiveInGroup,
-                        envVars: envVars
+                        isActive: isBorrowed || isTabActiveInGroup,
+                        envVars: envVars,
+                        isGitRepository: gitStatus != nil
                     )
-                    contentViewsByTabID[tab.id] = terminalView
+                    if !isBorrowed {
+                        contentViewsByTabID[tab.id] = terminalView
+                    }
                 }
             }
 
@@ -583,6 +602,9 @@ final class MainAreaViewController: NSViewController {
         controller.onQuickOpen = { [weak self] in
             self?.onQuickOpen?()
         }
+        controller.onBifrostTapped = { [weak self] in
+            self?.onBifrostTapped?()
+        }
         addChild(controller)
         groupControllers[groupID] = controller
         return controller
@@ -703,6 +725,29 @@ final class MainAreaViewController: NSViewController {
         return diffView
     }
 
+    func setBorrowedTerminalIDs(_ ids: Set<UUID>) {
+        borrowedTerminalIDs = ids
+    }
+
+    func borrowTerminalView(
+        for tabID: UUID,
+        session: TerminalSession,
+        config: HammertimeConfig,
+        environment: [String: String]
+    ) -> TerminalTabContentView {
+        borrowedTerminalIDs.insert(tabID)
+        let terminalView = ensureTerminalView(for: tabID)
+        terminalView.setIsolationHeaderVisible(false)
+        terminalView.update(
+            session: session,
+            repositoryRoot: session.workingDirectory,
+            isActive: true,
+            envVars: environment,
+            isGitRepository: true
+        )
+        return terminalView
+    }
+
     private func ensureTerminalView(for tabID: UUID) -> TerminalTabContentView {
         if let existing = terminalViews[tabID] {
             return existing
@@ -732,6 +777,12 @@ final class MainAreaViewController: NSViewController {
         terminalView.onOpenFileLink = { [weak self] url, line, column in
             self?.onTerminalOpenFileLink?(url, line, column)
         }
+        terminalView.onPromoteToWorktree = { [weak self] tID in
+            self?.onPromoteTerminalToWorktree?(tID)
+        }
+        terminalView.onMergeWorktree = { [weak self] tID in
+            self?.onMergeTerminalWorktree?(tID)
+        }
         terminalViews[tabID] = terminalView
         return terminalView
     }
@@ -758,6 +809,7 @@ final class MainTabGroupViewController: NSViewController {
     var onLaunchAgent: ((AgentPreset) -> Void)?
     var onOpenFolder: (() -> Void)?
     var onQuickOpen: (() -> Void)?
+    var onBifrostTapped: (() -> Void)?
 
     let groupID: UUID
 
@@ -855,6 +907,7 @@ final class MainTabGroupViewController: NSViewController {
         emptyStateView.onOpenFolder = { [weak self] in self?.onOpenFolder?() }
         emptyStateView.onNewTerminal = { [weak self] in self?.onNewTerminal?() }
         emptyStateView.onQuickOpen = { [weak self] in self?.onQuickOpen?() }
+        emptyStateView.onBifrostTapped = { [weak self] in self?.onBifrostTapped?() }
 
         view.addSubview(headerBar)
         view.addSubview(headerSeparator)
@@ -928,6 +981,11 @@ final class MainTabGroupViewController: NSViewController {
         }
 
         emptyStateView.isHidden = group.activeTab != nil
+    }
+
+    func playMolotilkaEmptyStateIfVisible() {
+        guard !emptyStateView.isHidden else { return }
+        emptyStateView.playMolotilkaSplitFlap()
     }
 
     private func applyGroupAppearance() {
@@ -1759,14 +1817,130 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
 }
 
 @MainActor
+private final class MainAIDEBadgeView: NSView, HTThemeRefreshable {
+    var onTap: (() -> Void)?
+    let hammerView = HTBifrostHammerView(style: .glyph)
+    private let label = NSTextField(labelWithString: "AIDE")
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isHovered = false
+    private var isLit = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = HTDesignTokens.Radius.s
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 1
+
+        label.font = HTTypography.monoBadge
+        label.alignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentHuggingPriority(.required, for: .horizontal)
+
+        addSubview(hammerView)
+        addSubview(label)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 22),
+            hammerView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
+            hammerView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hammerView.widthAnchor.constraint(equalToConstant: 14),
+            hammerView.heightAnchor.constraint(equalToConstant: 14),
+
+            label.leadingAnchor.constraint(equalTo: hammerView.trailingAnchor, constant: 4),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        refreshTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setLit(_ lit: Bool) {
+        isLit = lit
+        applyAppearance()
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        applyAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        applyAppearance()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if bounds.contains(local) {
+            onTap?()
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        hammerView.refreshTheme()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        if isLit {
+            label.textColor = HTColors.textPrimary
+            layer?.backgroundColor = HTColors.accent.withAlphaComponent(0.16).resolvedCGColor(in: self)
+            layer?.borderColor = HTColors.accent.withAlphaComponent(0.55).resolvedCGColor(in: self)
+        } else if isHovered {
+            label.textColor = HTColors.textPrimary
+            layer?.backgroundColor = HTColors.pillHover.resolvedCGColor(in: self)
+            layer?.borderColor = HTColors.accent.withAlphaComponent(0.45).resolvedCGColor(in: self)
+        } else {
+            label.textColor = HTColors.textSecondary
+            layer?.backgroundColor = HTColors.pillFill.resolvedCGColor(in: self)
+            layer?.borderColor = HTColors.pillBorder.resolvedCGColor(in: self)
+        }
+    }
+}
+
+@MainActor
 private final class MainEmptyStateView: NSView, HTThemeRefreshable {
     var onOpenFolder: (() -> Void)?
     var onNewTerminal: (() -> Void)?
     var onQuickOpen: (() -> Void)?
+    var onBifrostTapped: (() -> Void)?
 
-    private let symbolView = NSImageView()
+    private let hammerHero = HTBifrostHammerView(style: .appIconTile)
     private let titleLabel = NSTextField(labelWithString: "Hammertime")
-    private let badgeLabel = NSTextField(labelWithString: "AIDE")
+    private let aideBadge = MainAIDEBadgeView()
+    private let splitFlapAnimator = HTSplitFlapAnimator()
     private let openFolderButton = HTPillButton(
         title: "Open Folder",
         symbolName: "folder",
@@ -1808,24 +1982,21 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
 
-        symbolView.image = HammertimeIcons.lucide("sparkles", size: 32, fallbackSymbol: "terminal")
-        symbolView.imageScaling = .scaleProportionallyDown
-        symbolView.contentTintColor = HTColors.textTertiary
-        symbolView.translatesAutoresizingMaskIntoConstraints = false
+        hammerHero.toolTip = "Hammertime"
+        hammerHero.onTap = { [weak self] in
+            self?.onBifrostTapped?()
+        }
 
-        titleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 21, weight: .semibold)
         titleLabel.textColor = HTColors.textPrimary
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        badgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
-        badgeLabel.textColor = HTColors.textSecondary
-        badgeLabel.alignment = .center
-        badgeLabel.wantsLayer = true
-        badgeLabel.layer?.cornerRadius = HTDesignTokens.Radius.s
-        badgeLabel.layer?.borderWidth = 1
-        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        aideBadge.toolTip = "Hammertime AIDE"
+        aideBadge.onTap = { [weak self] in
+            self?.onBifrostTapped?()
+        }
 
-        let titleRow = NSStackView(views: [titleLabel, badgeLabel])
+        let titleRow = NSStackView(views: [titleLabel, aideBadge])
         titleRow.orientation = .horizontal
         titleRow.alignment = .centerY
         titleRow.spacing = HTDesignTokens.Spacing.s
@@ -1844,21 +2015,18 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
         actionsRow.spacing = HTDesignTokens.Spacing.s
         actionsRow.translatesAutoresizingMaskIntoConstraints = false
 
-        addSubview(symbolView)
+        addSubview(hammerHero)
         addSubview(titleRow)
         addSubview(actionsRow)
 
         NSLayoutConstraint.activate([
-            symbolView.topAnchor.constraint(equalTo: topAnchor),
-            symbolView.centerXAnchor.constraint(equalTo: centerXAnchor),
-            symbolView.widthAnchor.constraint(equalToConstant: 36),
-            symbolView.heightAnchor.constraint(equalToConstant: 36),
+            hammerHero.topAnchor.constraint(equalTo: topAnchor),
+            hammerHero.centerXAnchor.constraint(equalTo: centerXAnchor),
+            hammerHero.widthAnchor.constraint(equalToConstant: 60),
+            hammerHero.heightAnchor.constraint(equalToConstant: 60),
 
-            titleRow.topAnchor.constraint(equalTo: symbolView.bottomAnchor, constant: HTDesignTokens.Spacing.sm),
+            titleRow.topAnchor.constraint(equalTo: hammerHero.bottomAnchor, constant: HTDesignTokens.Spacing.sm),
             titleRow.centerXAnchor.constraint(equalTo: centerXAnchor),
-
-            badgeLabel.widthAnchor.constraint(equalToConstant: 44),
-            badgeLabel.heightAnchor.constraint(equalToConstant: 20),
 
             actionsRow.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: HTDesignTokens.Spacing.m),
             actionsRow.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -1874,6 +2042,30 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func playMolotilkaSplitFlap() {
+        hammerHero.playSplitFlapNod()
+        aideBadge.hammerView.playSplitFlapNod()
+        let titleFont = NSFont.systemFont(ofSize: 21, weight: .semibold)
+        splitFlapAnimator.run(
+            originalText: "Hammertime",
+            targetText: "МОЛОТИЛКА",
+            font: titleFont,
+            baseColor: { HTColors.textPrimary },
+            applyAttributed: { [weak self] attributed in
+                self?.titleLabel.attributedStringValue = attributed
+            },
+            onPeakStart: { [weak self] in
+                self?.aideBadge.setLit(true)
+            },
+            onFinish: { [weak self] in
+                guard let self else { return }
+                self.aideBadge.setLit(false)
+                self.titleLabel.stringValue = "Hammertime"
+                self.titleLabel.textColor = HTColors.textPrimary
+            }
+        )
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyAppearance()
@@ -1884,11 +2076,11 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
     }
 
     private func applyAppearance() {
-        symbolView.contentTintColor = HTColors.textTertiary
-        titleLabel.textColor = HTColors.textPrimary
-        badgeLabel.textColor = HTColors.textSecondary
-        badgeLabel.layer?.backgroundColor = HTColors.pillFill.resolvedCGColor(in: self)
-        badgeLabel.layer?.borderColor = HTColors.pillBorder.resolvedCGColor(in: self)
+        hammerHero.refreshTheme()
+        if !splitFlapAnimator.isAnimating {
+            titleLabel.textColor = HTColors.textPrimary
+        }
+        aideBadge.refreshTheme()
     }
 
     @objc private func openFolderTapped() {

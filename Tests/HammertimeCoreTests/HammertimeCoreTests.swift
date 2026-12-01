@@ -1031,11 +1031,9 @@ struct HammertimeCoreTests {
         let repoB = URL(fileURLWithPath: "/tmp/repo-b")
         var state = AppWorkspaceState()
 
-        #expect(state.visibleSections == Set(SidebarSection.allCases))
+        #expect(state.visibleSections == Set(SidebarSection.activeCases))
+        // Toggling legacy `.terminals` maps to unified `.workspaces`
         state.toggleSection(.terminals)
-        #expect(state.isSidebarVisible)
-        #expect(state.visibleSections == [.workspaces, .git])
-        state.toggleSection(.workspaces)
         #expect(state.isSidebarVisible)
         #expect(state.visibleSections == [.git])
         // Hiding last visible section collapses sidebar while preserving visibleSections
@@ -1046,18 +1044,18 @@ struct HammertimeCoreTests {
         state.toggleSidebarCollapse()
         #expect(state.isSidebarVisible)
         #expect(state.visibleSections == [.git])
-        // Clicking section while collapsed opens only that section
+        // Clicking section while collapsed opens only that section (`.terminals` normalizes to `.workspaces`)
         state.toggleSidebarCollapse()
         #expect(!state.isSidebarVisible)
         state.toggleSection(.terminals)
         #expect(state.isSidebarVisible)
-        #expect(state.visibleSections == [.terminals])
-        #expect(state.focusedSection == .terminals)
-        // openOnlySection selects single section and expands sidebar
-        state.openOnlySection(.workspaces)
-        #expect(state.isSidebarVisible)
         #expect(state.visibleSections == [.workspaces])
         #expect(state.focusedSection == .workspaces)
+        // openOnlySection selects single section and expands sidebar
+        state.openOnlySection(.git)
+        #expect(state.isSidebarVisible)
+        #expect(state.visibleSections == [.git])
+        #expect(state.focusedSection == .git)
 
         let wsA = state.addOrSelectWorkspace(rootURL: repoA)
         let wsB = state.addOrSelectWorkspace(rootURL: repoB)

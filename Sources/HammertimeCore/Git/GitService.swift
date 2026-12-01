@@ -275,12 +275,18 @@ public actor GitService {
         _ = try await runGit(["stash", "drop", validated], in: repoURL, logOutput: true)
     }
 
-    private func validateBranchName(_ name: String) throws -> String {
+    func validateBranchName(_ name: String) throws -> String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw GitServiceError.invalidOutput("Branch name cannot be empty.")
         }
         guard !trimmed.hasPrefix("-") else {
+            throw GitServiceError.invalidOutput("Invalid branch name: \(trimmed)")
+        }
+        guard !trimmed.contains(".."),
+              !trimmed.contains("\0"),
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil else {
             throw GitServiceError.invalidOutput("Invalid branch name: \(trimmed)")
         }
         return trimmed
@@ -297,13 +303,13 @@ public actor GitService {
         return trimmed
     }
 
-    private struct CommandOutput: Sendable {
+    struct CommandOutput: Sendable {
         let stdout: String
         let stderr: String
         let exitCode: Int32
     }
 
-    private func runGit(
+    func runGit(
         _ arguments: [String],
         in repoURL: URL,
         stdinData: Data? = nil,

@@ -1,0 +1,493 @@
+import AppKit
+import HammertimeCore
+
+struct WorkspacePodCardModel: Equatable {
+    let workspaceID: UUID
+    let name: String
+    let rootPath: String
+    let branchName: String?
+    let isActiveWorkspace: Bool
+    let isCollapsed: Bool
+    let summary: WorkspacePodStatusSummary
+    let terminalRows: [WorkspacePodTerminalRowModel]
+    let agents: [AgentPreset]
+}
+
+@MainActor
+final class WorkspacePodCardView: HTIslandView {
+    var onSelectWorkspace: (() -> Void)?
+    var onToggleCollapse: (() -> Void)?
+    var onNewTerminal: (() -> Void)?
+    var onNewWorktree: (() -> Void)?
+    var onLaunchAgent: ((AgentPreset) -> Void)?
+    var onCloseWorkspace: (() -> Void)?
+    var onFocusTerminal: ((UUID) -> Void)?
+    var onSplitTerminal: ((UUID) -> Void)?
+    var onCloseTerminal: ((UUID) -> Void)?
+    var onRenameTerminal: ((UUID) -> Void)?
+    var onClearManualTitle: ((UUID) -> Void)?
+    var onPromoteTerminalToWorktree: ((UUID) -> Void)?
+    var onMergeTerminalWorktree: ((UUID) -> Void)?
+
+    private let rootStack = NSStackView()
+    private let headerContainer = NSView()
+    private let folderIconView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let branchLabel = NSTextField(labelWithString: "")
+
+    private let chipsStack = NSStackView()
+    private let hoverActionsStack = NSStackView()
+    private let addTerminalButton = HTHoverButton(symbolName: "plus", lucideName: "plus", iconSize: 12, pointSize: 11.5, cornerRadius: 5, toolTip: "New Terminal in Workspace")
+    private let launchAgentButton = HTHoverButton(symbolName: "sparkles", lucideName: "bot", iconSize: 12, pointSize: 11.5, cornerRadius: 5, toolTip: "Launch Agent in Workspace…")
+    private let chevronButton = HTHoverButton(symbolName: "chevron.down", iconSize: 10, pointSize: 10, cornerRadius: 5, toolTip: "Collapse / Expand Pod")
+
+    private let bodyDivider = HTHairlineView(orientation: .horizontal)
+    private let bodyContainer = NSView()
+    private let terminalsStack = NSStackView()
+    private let emptyContainer = NSStackView()
+    private let emptyLabel = NSTextField(labelWithString: "Нет терминалов")
+    private let emptyAddButton = HTPillButton(title: "+ Терминал", fontSize: 11, weight: .medium, cornerRadius: 6, horizontalPadding: 8, verticalPadding: 2)
+
+    private var rowViewsByTabID: [UUID: WorkspacePodTerminalRowView] = [:]
+    private var currentModel: WorkspacePodCardModel?
+    private var isHeaderHovered = false
+    private var headerTrackingArea: NSTrackingArea?
+
+    init() {
+        super.init(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
+        setupUI()
+        refreshTheme()
+    }
+
+    private func setupUI() {
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 0
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rootStack)
+
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
+        folderIconView.translatesAutoresizingMaskIntoConstraints = false
+        folderIconView.imageScaling = .scaleProportionallyDown
+
+        nameLabel.translatesAutoresizingMaskIntoConstraints = false
+        nameLabel.font = HTTypography.bodySemibold
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        branchLabel.translatesAutoresizingMaskIntoConstraints = false
+        branchLabel.font = HTTypography.monoBadge
+        branchLabel.lineBreakMode = .byTruncatingMiddle
+        branchLabel.wantsLayer = true
+        branchLabel.layer?.cornerRadius = 4
+        branchLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        branchLabel.setContentHuggingPriority(.required, for: .horizontal)
+        branchLabel.isHidden = true
+
+        chipsStack.orientation = .horizontal
+        chipsStack.alignment = .centerY
+        chipsStack.spacing = 4
+        chipsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        hoverActionsStack.orientation = .horizontal
+        hoverActionsStack.alignment = .centerY
+        hoverActionsStack.spacing = 2
+        hoverActionsStack.translatesAutoresizingMaskIntoConstraints = false
+        hoverActionsStack.isHidden = true
+
+        addTerminalButton.target = self
+        addTerminalButton.action = #selector(newTerminalTapped)
+
+        launchAgentButton.target = self
+        launchAgentButton.action = #selector(launchAgentTapped(_:))
+
+        chevronButton.target = self
+        chevronButton.action = #selector(toggleCollapseTapped)
+
+        hoverActionsStack.addArrangedSubview(addTerminalButton)
+        hoverActionsStack.addArrangedSubview(launchAgentButton)
+
+        headerContainer.addSubview(folderIconView)
+        headerContainer.addSubview(nameLabel)
+        headerContainer.addSubview(branchLabel)
+        headerContainer.addSubview(chipsStack)
+        headerContainer.addSubview(hoverActionsStack)
+        headerContainer.addSubview(chevronButton)
+
+        bodyDivider.translatesAutoresizingMaskIntoConstraints = false
+        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        terminalsStack.orientation = .vertical
+        terminalsStack.alignment = .leading
+        terminalsStack.spacing = 2
+        terminalsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        emptyContainer.orientation = .horizontal
+        emptyContainer.alignment = .centerY
+        emptyContainer.distribution = .gravityAreas
+        emptyContainer.spacing = 6
+        emptyContainer.translatesAutoresizingMaskIntoConstraints = false
+        emptyLabel.font = HTTypography.caption
+        emptyAddButton.target = self
+        emptyAddButton.action = #selector(newTerminalTapped)
+        emptyContainer.addView(emptyLabel, in: .leading)
+        emptyContainer.addView(emptyAddButton, in: .trailing)
+        emptyContainer.isHidden = true
+
+        bodyContainer.addSubview(terminalsStack)
+        bodyContainer.addSubview(emptyContainer)
+
+        rootStack.addArrangedSubview(headerContainer)
+        rootStack.addArrangedSubview(bodyDivider)
+        rootStack.addArrangedSubview(bodyContainer)
+
+        NSLayoutConstraint.activate([
+            rootStack.topAnchor.constraint(equalTo: topAnchor),
+            rootStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            headerContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            headerContainer.heightAnchor.constraint(equalToConstant: 34),
+
+            folderIconView.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 10),
+            folderIconView.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            folderIconView.widthAnchor.constraint(equalToConstant: 14),
+            folderIconView.heightAnchor.constraint(equalToConstant: 14),
+
+            nameLabel.leadingAnchor.constraint(equalTo: folderIconView.trailingAnchor, constant: 6),
+            nameLabel.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+
+            branchLabel.leadingAnchor.constraint(equalTo: nameLabel.trailingAnchor, constant: 6),
+            branchLabel.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            branchLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 96),
+
+            chevronButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -6),
+            chevronButton.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            chevronButton.widthAnchor.constraint(equalToConstant: 20),
+            chevronButton.heightAnchor.constraint(equalToConstant: 20),
+
+            chipsStack.trailingAnchor.constraint(equalTo: chevronButton.leadingAnchor, constant: -4),
+            chipsStack.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+
+            hoverActionsStack.trailingAnchor.constraint(equalTo: chevronButton.leadingAnchor, constant: -2),
+            hoverActionsStack.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+
+            addTerminalButton.widthAnchor.constraint(equalToConstant: 20),
+            addTerminalButton.heightAnchor.constraint(equalToConstant: 20),
+            launchAgentButton.widthAnchor.constraint(equalToConstant: 20),
+            launchAgentButton.heightAnchor.constraint(equalToConstant: 20),
+
+            branchLabel.trailingAnchor.constraint(lessThanOrEqualTo: chipsStack.leadingAnchor, constant: -6),
+            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: chipsStack.leadingAnchor, constant: -6),
+
+            bodyDivider.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            bodyContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+
+            terminalsStack.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 4),
+            terminalsStack.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 5),
+            terminalsStack.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -5),
+            terminalsStack.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor, constant: -5),
+
+            emptyContainer.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 8),
+            emptyContainer.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 10),
+            emptyContainer.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -8),
+            emptyContainer.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor, constant: -8),
+        ])
+    }
+
+    func update(_ model: WorkspacePodCardModel) {
+        let prev = currentModel
+        currentModel = model
+
+        surfaceStep = model.isActiveWorkspace ? .islandElevated : .islandSurface
+        if model.isActiveWorkspace {
+            customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.45) }
+        } else {
+            customBorderColorProvider = nil
+        }
+
+        let iconName = model.isCollapsed ? "folder" : "folder.fill"
+        folderIconView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: model.name)
+        folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
+
+        nameLabel.stringValue = model.name
+        nameLabel.toolTip = model.rootPath
+
+        if let branch = model.branchName, !branch.isEmpty {
+            branchLabel.stringValue = " \(branch) "
+            branchLabel.toolTip = branch
+            branchLabel.isHidden = false
+        } else {
+            branchLabel.isHidden = true
+        }
+
+        chevronButton.image = NSImage(
+            systemSymbolName: model.isCollapsed ? "chevron.right" : "chevron.down",
+            accessibilityDescription: model.isCollapsed ? "Expand" : "Collapse"
+        )
+
+        if prev?.summary != model.summary || prev?.isCollapsed != model.isCollapsed {
+            rebuildStatusChips(summary: model.summary, isCollapsed: model.isCollapsed)
+        }
+
+        bodyDivider.isHidden = model.isCollapsed
+        bodyContainer.isHidden = model.isCollapsed
+
+        if model.isCollapsed {
+            // Do not keep mounted row views for collapsed pods
+            if !rowViewsByTabID.isEmpty {
+                for row in rowViewsByTabID.values {
+                    terminalsStack.removeArrangedSubview(row)
+                    row.removeFromSuperview()
+                }
+                rowViewsByTabID.removeAll()
+            }
+        } else {
+            syncTerminalRows(model.terminalRows)
+        }
+
+        updateHeaderHoverVisibility()
+        refreshTheme()
+    }
+
+    private func syncTerminalRows(_ rows: [WorkspacePodTerminalRowModel]) {
+        emptyContainer.isHidden = !rows.isEmpty
+        terminalsStack.isHidden = rows.isEmpty
+
+        let desiredIDs = Set(rows.map(\.work.tabID))
+        for (tabID, view) in rowViewsByTabID where !desiredIDs.contains(tabID) {
+            terminalsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+            rowViewsByTabID.removeValue(forKey: tabID)
+        }
+
+        for (index, rowModel) in rows.enumerated() {
+            let tabID = rowModel.work.tabID
+            let rowView: WorkspacePodTerminalRowView
+            if let existing = rowViewsByTabID[tabID] {
+                rowView = existing
+            } else {
+                rowView = WorkspacePodTerminalRowView()
+                rowView.onSelect = { [weak self] in self?.onFocusTerminal?(tabID) }
+                rowView.onSplit = { [weak self] in self?.onSplitTerminal?(tabID) }
+                rowView.onClose = { [weak self] in self?.onCloseTerminal?(tabID) }
+                rowView.onRename = { [weak self] in self?.onRenameTerminal?(tabID) }
+                rowView.onClearManualTitle = { [weak self] in self?.onClearManualTitle?(tabID) }
+                rowView.onPromoteToWorktree = { [weak self] in self?.onPromoteTerminalToWorktree?(tabID) }
+                rowView.onMergeWorktree = { [weak self] in self?.onMergeTerminalWorktree?(tabID) }
+                rowViewsByTabID[tabID] = rowView
+            }
+
+            if index >= terminalsStack.arrangedSubviews.count || terminalsStack.arrangedSubviews[index] !== rowView {
+                if rowView.superview === terminalsStack {
+                    terminalsStack.removeArrangedSubview(rowView)
+                }
+                terminalsStack.insertArrangedSubview(rowView, at: min(index, terminalsStack.arrangedSubviews.count))
+                rowView.widthAnchor.constraint(equalTo: terminalsStack.widthAnchor).isActive = true
+            }
+            rowView.update(rowModel)
+        }
+    }
+
+    private func rebuildStatusChips(summary: WorkspacePodStatusSummary, isCollapsed: Bool) {
+        for view in chipsStack.arrangedSubviews {
+            chipsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        if isCollapsed {
+            if summary.errorCount > 0 {
+                chipsStack.addArrangedSubview(makeStatusChip(title: "! \(summary.errorCount)", color: HTColors.signalError))
+            }
+            if summary.needsInputCount > 0 {
+                chipsStack.addArrangedSubview(makeStatusChip(title: "? \(summary.needsInputCount)", color: HTColors.signalAttention))
+            }
+            if summary.workingCount > 0 {
+                chipsStack.addArrangedSubview(makeStatusChip(title: "● \(summary.workingCount)", color: HTColors.signalLive))
+            }
+            if summary.errorCount == 0 && summary.needsInputCount == 0 && summary.workingCount == 0 && summary.totalTerminals > 0 {
+                chipsStack.addArrangedSubview(makeStatusChip(title: "\(summary.totalTerminals)", color: HTColors.textSecondary))
+            }
+        } else if summary.totalTerminals > 0 {
+            let countLabel = NSTextField(labelWithString: "\(summary.totalTerminals)")
+            countLabel.font = HTTypography.micro
+            countLabel.textColor = HTColors.textTertiary
+            chipsStack.addArrangedSubview(countLabel)
+        }
+    }
+
+    private func makeStatusChip(title: String, color: NSColor) -> NSButton {
+        let button = NSButton(title: title, target: self, action: #selector(collapsedChipTapped))
+        button.isBordered = false
+        button.bezelStyle = .regularSquare
+        button.font = HTTypography.badge
+        button.wantsLayer = true
+        button.layer?.cornerRadius = 5
+        button.layer?.backgroundColor = color.withAlphaComponent(0.18).resolvedCGColor(in: self)
+        button.layer?.borderWidth = 1
+        button.layer?.borderColor = color.withAlphaComponent(0.4).resolvedCGColor(in: self)
+        button.attributedTitle = NSAttributedString(
+            string: " \(title) ",
+            attributes: [.font: HTTypography.badge, .foregroundColor: color]
+        )
+        button.toolTip = "Expand pod & jump to priority terminal"
+        return button
+    }
+
+    // MARK: - Header Tracking & Interactions
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let headerTrackingArea {
+            headerContainer.removeTrackingArea(headerTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: headerContainer.bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        headerContainer.addTrackingArea(area)
+        headerTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHeaderHovered = true
+        updateHeaderHoverVisibility()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHeaderHovered = false
+        updateHeaderHoverVisibility()
+    }
+
+    private func updateHeaderHoverVisibility() {
+        hoverActionsStack.isHidden = !isHeaderHovered
+        chipsStack.isHidden = isHeaderHovered
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let ptInHeader = headerContainer.convert(event.locationInWindow, from: nil)
+        if headerContainer.bounds.contains(ptInHeader) {
+            if chevronButton.frame.contains(ptInHeader)
+                || (!hoverActionsStack.isHidden && hoverActionsStack.frame.contains(ptInHeader))
+                || (!chipsStack.isHidden && chipsStack.frame.contains(ptInHeader)) {
+                super.mouseDown(with: event)
+                return
+            }
+            if event.clickCount == 2 {
+                onToggleCollapse?()
+            } else {
+                onSelectWorkspace?()
+            }
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let ptInHeader = headerContainer.convert(event.locationInWindow, from: nil)
+        guard headerContainer.bounds.contains(ptInHeader), let model = currentModel else {
+            return super.menu(for: event)
+        }
+        let menu = NSMenu()
+        let newTerm = NSMenuItem(title: "New Terminal", action: #selector(newTerminalTapped), keyEquivalent: "")
+        newTerm.target = self
+        menu.addItem(newTerm)
+
+        if onNewWorktree != nil {
+            let newWT = NSMenuItem(title: "New Worktree…", action: #selector(newWorktreeTapped), keyEquivalent: "")
+            newWT.target = self
+            menu.addItem(newWT)
+        }
+
+        if !model.agents.isEmpty {
+            let agentsItem = NSMenuItem(title: "Launch Agent", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for (idx, preset) in model.agents.enumerated() {
+                let item = NSMenuItem(title: preset.name, action: #selector(pickAgentMenuItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = idx
+                sub.addItem(item)
+            }
+            agentsItem.submenu = sub
+            menu.addItem(agentsItem)
+        }
+
+        menu.addItem(.separator())
+        let toggleItem = NSMenuItem(
+            title: model.isCollapsed ? "Expand Pod" : "Collapse Pod",
+            action: #selector(toggleCollapseTapped),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        let closeItem = NSMenuItem(title: "Close Workspace", action: #selector(closeWorkspaceTapped), keyEquivalent: "")
+        closeItem.target = self
+        menu.addItem(closeItem)
+        return menu
+    }
+
+    @objc private func toggleCollapseTapped() {
+        onToggleCollapse?()
+    }
+
+    @objc private func newTerminalTapped() {
+        onSelectWorkspace?()
+        onNewTerminal?()
+    }
+
+    @objc private func newWorktreeTapped() {
+        onSelectWorkspace?()
+        onNewWorktree?()
+    }
+
+    @objc private func launchAgentTapped(_ sender: NSView) {
+        onSelectWorkspace?()
+        guard let agents = currentModel?.agents, !agents.isEmpty else { return }
+        let menu = NSMenu()
+        for (idx, preset) in agents.enumerated() {
+            let item = NSMenuItem(title: preset.name, action: #selector(pickAgentMenuItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = idx
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+    }
+
+    @objc private func pickAgentMenuItem(_ sender: NSMenuItem) {
+        guard let agents = currentModel?.agents, sender.tag >= 0, sender.tag < agents.count else { return }
+        onSelectWorkspace?()
+        onLaunchAgent?(agents[sender.tag])
+    }
+
+    @objc private func closeWorkspaceTapped() {
+        onCloseWorkspace?()
+    }
+
+    @objc private func collapsedChipTapped() {
+        if let top = currentModel?.summary.highestPriorityTerminal {
+            onFocusTerminal?(top.tabID)
+        } else {
+            onToggleCollapse?()
+            onSelectWorkspace?()
+        }
+    }
+
+    override func refreshTheme() {
+        super.refreshTheme()
+        nameLabel.textColor = HTColors.textPrimary
+        branchLabel.textColor = HTColors.textSecondary
+        branchLabel.layer?.backgroundColor = HTColors.islandSurface.withAlphaComponent(0.8).resolvedCGColor(in: branchLabel)
+        emptyLabel.textColor = HTColors.textTertiary
+        if let model = currentModel {
+            folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
+            rebuildStatusChips(summary: model.summary, isCollapsed: model.isCollapsed)
+        }
+        for row in rowViewsByTabID.values {
+            row.refreshTheme()
+        }
+    }
+}

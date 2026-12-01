@@ -2,9 +2,8 @@ import Foundation
 
 public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     public static let defaultSectionHeightRatios: [String: Double] = [
-        SidebarSection.workspaces.rawValue: 0.27,
-        SidebarSection.terminals.rawValue: 0.27,
-        SidebarSection.git.rawValue: 0.46,
+        SidebarSection.workspaces.rawValue: 0.56,
+        SidebarSection.git.rawValue: 0.44,
     ]
 
     public let id: UUID
@@ -16,6 +15,20 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     public var visibleSections: [SidebarSection]
     public var sidebarWidth: Double
     public var sectionHeightRatios: [String: Double]
+    public var collapsedWorkspaceIDs: [UUID]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case updatedAt
+        case workspaces
+        case activeWorkspaceID
+        case isSidebarVisible
+        case visibleSections
+        case sidebarWidth
+        case sectionHeightRatios
+        case collapsedWorkspaceIDs
+    }
 
     public init(
         id: UUID = UUID(),
@@ -24,9 +37,10 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         workspaces: [SavedWorkspaceSnapshot] = [],
         activeWorkspaceID: UUID? = nil,
         isSidebarVisible: Bool = true,
-        visibleSections: [SidebarSection] = SidebarSection.allCases,
+        visibleSections: [SidebarSection] = SidebarSection.activeCases,
         sidebarWidth: Double = 260,
-        sectionHeightRatios: [String: Double] = HammertimeProject.defaultSectionHeightRatios
+        sectionHeightRatios: [String: Double] = HammertimeProject.defaultSectionHeightRatios,
+        collapsedWorkspaceIDs: [UUID] = []
     ) {
         self.id = id
         self.name = name
@@ -37,6 +51,21 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         self.visibleSections = visibleSections
         self.sidebarWidth = sidebarWidth
         self.sectionHeightRatios = sectionHeightRatios
+        self.collapsedWorkspaceIDs = collapsedWorkspaceIDs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        workspaces = try container.decode([SavedWorkspaceSnapshot].self, forKey: .workspaces)
+        activeWorkspaceID = try container.decodeIfPresent(UUID.self, forKey: .activeWorkspaceID)
+        isSidebarVisible = try container.decode(Bool.self, forKey: .isSidebarVisible)
+        visibleSections = try container.decode([SidebarSection].self, forKey: .visibleSections)
+        sidebarWidth = try container.decode(Double.self, forKey: .sidebarWidth)
+        sectionHeightRatios = try container.decode([String: Double].self, forKey: .sectionHeightRatios)
+        collapsedWorkspaceIDs = try container.decodeIfPresent([UUID].self, forKey: .collapsedWorkspaceIDs) ?? []
     }
 
     public static func snapshot(
@@ -48,13 +77,25 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     ) -> HammertimeProject {
         var encodedRatios: [String: Double] = [:]
         for (section, ratio) in sectionHeightRatios {
-            encodedRatios[section.rawValue] = ratio
+            let normalized = section.normalizedActiveSection
+            encodedRatios[normalized.rawValue, default: 0] += ratio
         }
         if encodedRatios.isEmpty {
             encodedRatios = defaultSectionHeightRatios
+        } else {
+            let total = encodedRatios.values.reduce(0, +)
+            if total > 0.001 {
+                for key in encodedRatios.keys {
+                    encodedRatios[key] = (encodedRatios[key] ?? 0) / total
+                }
+            }
         }
 
-        let orderedSections = SidebarSection.allCases.filter { appState.visibleSections.contains($0) }
+        let normalizedVisible = Set(appState.visibleSections.map(\.normalizedActiveSection))
+        let orderedSections = SidebarSection.activeCases.filter { normalizedVisible.contains($0) }
+        let orderedCollapsed = appState.workspaces
+            .map(\.id)
+            .filter { appState.collapsedWorkspaceIDs.contains($0) }
         return HammertimeProject(
             id: id,
             name: name,
@@ -62,9 +103,10 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
             workspaces: appState.workspaces.map { SavedWorkspaceSnapshot(workspace: $0) },
             activeWorkspaceID: appState.activeWorkspaceID,
             isSidebarVisible: appState.isSidebarVisible,
-            visibleSections: orderedSections,
+            visibleSections: orderedSections.isEmpty ? SidebarSection.activeCases : orderedSections,
             sidebarWidth: appState.sidebarWidth,
-            sectionHeightRatios: encodedRatios
+            sectionHeightRatios: encodedRatios,
+            collapsedWorkspaceIDs: orderedCollapsed
         )
     }
 
@@ -89,6 +131,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
             && activeWorkspaceID == other.activeWorkspaceID
             && isSidebarVisible == other.isSidebarVisible
             && visibleSections == other.visibleSections
+            && collapsedWorkspaceIDs == other.collapsedWorkspaceIDs
             && abs(sidebarWidth - other.sidebarWidth) < 0.5
             && Self.ratiosEqual(sectionHeightRatios, other.sectionHeightRatios)
     }
@@ -105,25 +148,55 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
 
     public func restoreAppState() -> (appState: AppWorkspaceState, sectionHeightRatios: [SidebarSection: Double]) {
         let restoredWorkspaces = workspaces.map { $0.toWorkspaceContext() }
-        let restoredSections = Set(visibleSections)
+        let migratedSections = Set(visibleSections.map(\.normalizedActiveSection))
+        let restoredSections = migratedSections.isEmpty ? Set(SidebarSection.activeCases) : migratedSections
+        let firstFocused = SidebarSection.activeCases.first { restoredSections.contains($0) } ?? .workspaces
+
         let appState = AppWorkspaceState(
             workspaces: restoredWorkspaces,
             activeWorkspaceID: activeWorkspaceID,
             isSidebarVisible: isSidebarVisible,
             visibleSections: restoredSections,
-            focusedSection: visibleSections.first ?? .workspaces,
-            sidebarWidth: sidebarWidth
+            focusedSection: firstFocused,
+            sidebarWidth: sidebarWidth,
+            collapsedWorkspaceIDs: Set(collapsedWorkspaceIDs)
         )
 
-        var restoredRatios: [SidebarSection: Double] = [:]
-        for (rawKey, value) in sectionHeightRatios {
-            if let section = SidebarSection(rawValue: rawKey), value.isFinite, value > 0 {
-                restoredRatios[section] = value
+        var wsRatio: Double = 0
+        var hasWs = false
+        var gitRatio: Double = 0
+        var hasGit = false
+
+        for (rawKey, value) in sectionHeightRatios where value.isFinite && value > 0 {
+            guard let section = SidebarSection(rawValue: rawKey) else { continue }
+            switch section.normalizedActiveSection {
+            case .workspaces:
+                wsRatio += value
+                hasWs = true
+            case .git:
+                gitRatio += value
+                hasGit = true
+            case .terminals:
+                wsRatio += value
+                hasWs = true
             }
         }
-        for section in SidebarSection.allCases where restoredRatios[section] == nil {
-            restoredRatios[section] = Self.defaultSectionHeightRatios[section.rawValue] ?? 0.33
+
+        if !hasWs {
+            wsRatio = Self.defaultSectionHeightRatios[SidebarSection.workspaces.rawValue] ?? 0.56
         }
+        if !hasGit {
+            gitRatio = Self.defaultSectionHeightRatios[SidebarSection.git.rawValue] ?? 0.44
+        }
+
+        let total = wsRatio + gitRatio
+        let normalizedWs = total > 0.001 ? wsRatio / total : 0.56
+        let normalizedGit = total > 0.001 ? gitRatio / total : 0.44
+
+        let restoredRatios: [SidebarSection: Double] = [
+            .workspaces: normalizedWs,
+            .git: normalizedGit,
+        ]
 
         return (appState, restoredRatios)
     }
@@ -136,6 +209,17 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
     public var mainPaneRoot: SavedPaneNode
     public var activeGroupID: UUID
     public var recentFilePaths: [String]
+    public var preferredIsolationMode: TerminalIsolationMode
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case rootPath
+        case name
+        case mainPaneRoot
+        case activeGroupID
+        case recentFilePaths
+        case preferredIsolationMode
+    }
 
     public init(
         id: UUID,
@@ -143,7 +227,8 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
         name: String,
         mainPaneRoot: SavedPaneNode,
         activeGroupID: UUID,
-        recentFilePaths: [String] = []
+        recentFilePaths: [String] = [],
+        preferredIsolationMode: TerminalIsolationMode = .local
     ) {
         self.id = id
         self.rootPath = rootPath
@@ -151,6 +236,18 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
         self.mainPaneRoot = mainPaneRoot
         self.activeGroupID = activeGroupID
         self.recentFilePaths = recentFilePaths
+        self.preferredIsolationMode = preferredIsolationMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        rootPath = try container.decode(String.self, forKey: .rootPath)
+        name = try container.decode(String.self, forKey: .name)
+        mainPaneRoot = try container.decode(SavedPaneNode.self, forKey: .mainPaneRoot)
+        activeGroupID = try container.decode(UUID.self, forKey: .activeGroupID)
+        recentFilePaths = try container.decodeIfPresent([String].self, forKey: .recentFilePaths) ?? []
+        preferredIsolationMode = try container.decodeIfPresent(TerminalIsolationMode.self, forKey: .preferredIsolationMode) ?? .local
     }
 
     public init(workspace: WorkspaceContext) {
@@ -163,6 +260,13 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
             ? workspace.activeGroupID
             : collapsedRoot.firstGroupID
         self.recentFilePaths = workspace.recentFileURLs.map { $0.standardizedFileURL.path }
+        let lastWorktreeMode = workspace.terminalTabs().compactMap { tab -> TerminalIsolationMode? in
+            if case .terminal(let session) = tab.kind, session.isolationMode.isWorktree {
+                return session.isolationMode
+            }
+            return nil
+        }.last
+        self.preferredIsolationMode = lastWorktreeMode ?? .local
     }
 
     public func toWorkspaceContext() -> WorkspaceContext {

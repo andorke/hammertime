@@ -534,6 +534,25 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
                 ?? ensureActiveWindowController()
             return target.handleControlOpen(path: path, line: line, column: column, sessionID: sessionID)
 
+        case .openStage(let targetString, let tab, let sessionID):
+            let validated: StageTarget
+            do {
+                validated = try StageTargetValidator.validate(targetString)
+            } catch {
+                return .failure(error.localizedDescription)
+            }
+            let targetWindow: MainWindowController
+            if case .localFile(let fileURL) = validated {
+                targetWindow = resolveControlTargetWindow(sessionID: sessionID, fileURL: fileURL)
+                    ?? ensureActiveWindowController()
+            } else if let sessionID,
+                      let matched = windowControllers.first(where: { $0.terminalLocation(forSessionID: sessionID) != nil }) {
+                targetWindow = matched
+            } else {
+                targetWindow = ensureActiveWindowController()
+            }
+            return targetWindow.handleControlOpenStage(target: validated, tab: tab, sessionID: sessionID)
+
         case .diff(let path, let sessionID):
             let fileURL = URL(fileURLWithPath: path).standardizedFileURL
             let target = resolveControlTargetWindow(sessionID: sessionID, fileURL: fileURL)
@@ -1270,11 +1289,19 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     @objc private func toggleTerminalsSidebar(_ sender: Any?) {
-        activeWindowController?.toggleSidebar(section: .terminals)
+        activeWindowController?.toggleSidebar(section: .workspaces)
     }
 
     @objc private func toggleGitSidebar(_ sender: Any?) {
         activeWindowController?.toggleSidebar(section: .git)
+    }
+
+    @objc private func toggleGitLogDock(_ sender: Any?) {
+        activeWindowController?.toggleGitLogDock()
+    }
+
+    @objc private func toggleRightStagePanel(_ sender: Any?) {
+        activeWindowController?.toggleRightStagePanel()
     }
 
     @objc private func splitMainPaneRight(_ sender: Any?) {
@@ -1312,7 +1339,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         let quickOpenItem = fileMenu.addItem(withTitle: "Quick Open...", action: #selector(quickOpen(_:)), keyEquivalent: "o")
         quickOpenItem.keyEquivalentModifierMask = [.command, .shift]
         let recentFilesItem = fileMenu.addItem(withTitle: "Recent & Agent Files...", action: #selector(showRecentAndAgentFiles(_:)), keyEquivalent: "e")
-        recentFilesItem.keyEquivalentModifierMask = [.command]
+        recentFilesItem.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(.separator())
         fileMenu.addItem(withTitle: "Save", action: #selector(saveActiveFile(_:)), keyEquivalent: "s")
         fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeActiveTab(_:)), keyEquivalent: "w")
@@ -1414,8 +1441,12 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         viewMenu.addItem(themeMenuItem)
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Project Files", action: #selector(openProjectTree(_:)), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "Terminals", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: "Workspaces & Terminals", action: #selector(toggleTerminalsSidebar(_:)), keyEquivalent: "2")
         viewMenu.addItem(withTitle: "Git", action: #selector(toggleGitSidebar(_:)), keyEquivalent: "9")
+        let gitLogViewItem = viewMenu.addItem(withTitle: "Git Log", action: #selector(toggleGitLogDock(_:)), keyEquivalent: "9")
+        gitLogViewItem.keyEquivalentModifierMask = [.command, .shift]
+        let stageViewItem = viewMenu.addItem(withTitle: "Stage Panel", action: #selector(toggleRightStagePanel(_:)), keyEquivalent: "e")
+        stageViewItem.keyEquivalentModifierMask = [.command]
         viewMenu.addItem(.separator())
         viewMenu.addItem(withTitle: "Split Pane Right", action: #selector(splitMainPaneRight(_:)), keyEquivalent: "\\")
         let splitDownItem = viewMenu.addItem(withTitle: "Split Pane Down", action: #selector(splitMainPaneDown(_:)), keyEquivalent: "\\")
@@ -1455,6 +1486,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         )
         prevChangeItem.keyEquivalentModifierMask = [.shift]
         gitMenu.addItem(.separator())
+        gitMenu.addItem(withTitle: "Git Log…", action: #selector(toggleGitLogDock(_:)), keyEquivalent: "")
         gitMenu.addItem(withTitle: "Git Console...", action: #selector(showGitConsole(_:)), keyEquivalent: "")
         gitMenuItem.submenu = gitMenu
         mainMenu.addItem(gitMenuItem)
@@ -1669,10 +1701,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var temporaryHookSettingsURLs: [URL] = []
 
     private var rootController: RootContainerViewController?
+    private let shellToolbar = MainShellToolbarView()
     private let toolRail = ToolRailView()
     private let splitViewController = HammertimeSplitViewController()
     private let leftController = LeftSidebarViewController()
     private let mainAreaController = MainAreaViewController()
+    private lazy var stageDeckController = TerminalStageDeckViewController(mainAreaController: mainAreaController)
+    private lazy var gitLogController = GitLogDockViewController(gitService: gitService)
+    private let rightStageController = RightStagePanelViewController()
+    private lazy var worktreeService = GitWorktreeService(gitService: gitService)
+    private var sidebarIsolationFilter: SidebarIsolationFilter = .all
+    private let sidebarIsolationFilterPill = HTSegmentedPillView(
+        items: SidebarIsolationFilter.allCases.map { .init(id: $0.rawValue, title: $0.displayName) },
+        selectedID: SidebarIsolationFilter.all.rawValue
+    )
+    private var worktreeOverlayTask: Task<Void, Never>?
+    private lazy var mainHostController = MainWorkspaceHostViewController(
+        primaryController: stageDeckController,
+        gitLogController: gitLogController
+    )
     private let quickOpenController = QuickOpenPanelController()
     private let findInFilesController = FindInFilesPanelController()
     private let commandPaletteController = CommandPalettePanelController()
@@ -1687,7 +1734,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }()
 
     private lazy var mainItem: NSSplitViewItem = {
-        let item = NSSplitViewItem(viewController: mainAreaController)
+        let item = NSSplitViewItem(viewController: mainHostController)
         item.canCollapse = false
         item.minimumThickness = 280
         item.holdingPriority = NSLayoutConstraint.Priority(240)
@@ -2035,15 +2082,20 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         for workspace: WorkspaceContext,
         session: TerminalSession
     ) -> [String: String] {
-        guard let socketPath = activeControlSocketPath() else {
-            return [:]
+        var env: [String: String] = [
+            "HAMMERTIME_ISOLATION": session.isolationMode.envValue,
+        ]
+        if let wtMeta = session.isolationMode.worktreeMetadata {
+            env["HAMMERTIME_WORKTREE_PATH"] = wtMeta.worktreePath.path
         }
 
-        var env: [String: String] = [
-            "HAMMERTIME_SOCKET": socketPath,
-            "HAMMERTIME_SESSION_ID": session.id.uuidString,
-            "HAMMERTIME_WORKSPACE_ID": workspace.id.uuidString,
-        ]
+        guard let socketPath = activeControlSocketPath() else {
+            return env
+        }
+
+        env["HAMMERTIME_SOCKET"] = socketPath
+        env["HAMMERTIME_SESSION_ID"] = session.id.uuidString
+        env["HAMMERTIME_WORKSPACE_ID"] = workspace.id.uuidString
 
         if let hammerPath = HammertimeAppDelegate.resolveHammerCLIPath() {
             let binDir = URL(fileURLWithPath: hammerPath).deletingLastPathComponent().path
@@ -2931,9 +2983,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     func refreshWindowTheme(theme: HammertimeTheme, palette: HammertimeColorPalette?) {
         window?.appearance = NSApp.appearance
         if let window {
-            window.backgroundColor = HTColors.mainBackground.resolvedColor(for: window.effectiveAppearance)
+            window.backgroundColor = HTColors.canvasFrame.resolvedColor(for: window.effectiveAppearance)
         }
         mainAreaController.refreshTheme(theme: theme, palette: palette)
+        rightStageController.refreshTheme(theme: theme, palette: palette)
+        mainHostController.refreshTheme()
+        leftController.refreshTheme()
+        shellToolbar.refreshTheme()
+        rootController?.refreshTheme()
         refreshHTThemeHierarchy(in: window)
         quickOpenController.refreshTheme()
         findInFilesController.refreshTheme()
@@ -3215,12 +3272,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func setupLayout() {
+        mainHostController.attachRightStageController(rightStageController)
         splitViewController.addSplitViewItem(leftItem)
         splitViewController.addSplitViewItem(mainItem)
 
         wireCallbacks()
 
         let root = RootContainerViewController(
+            toolbar: shellToolbar,
             toolRail: toolRail,
             splitViewController: splitViewController
         )
@@ -3241,6 +3300,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         toolRail.onNewTerminal = { [weak self] in
             self?.addTerminalSession()
         }
+        toolRail.onNewWorktree = { [weak self] in
+            self?.promptNewWorktreeTerminal()
+        }
         toolRail.onLaunchAgent = { [weak self] preset in
             self?.launchAgent(preset)
         }
@@ -3257,13 +3319,159 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.toggleSidebar(section: .workspaces)
         }
         toolRail.onTerminals = { [weak self] in
-            self?.toggleSidebar(section: .terminals)
+            self?.toggleSidebar(section: .workspaces)
         }
         toolRail.onGit = { [weak self] in
             self?.toggleSidebar(section: .git)
         }
         toolRail.onSearch = { [weak self] in
             self?.showFindInFiles()
+        }
+
+        shellToolbar.onSelectStageMode = { [weak self] mode in
+            guard let self else { return }
+            self.appState.stageLayoutMode = mode
+            self.syncUI()
+        }
+        shellToolbar.onJumpAttention = { [weak self] in
+            self?.jumpToNextAttentionTerminal()
+        }
+        shellToolbar.onToggleGitLog = { [weak self] in
+            self?.toggleGitLogDock()
+        }
+        shellToolbar.onToggleStagePanel = { [weak self] in
+            self?.toggleRightStagePanel()
+        }
+        shellToolbar.onOpenCommandPalette = { [weak self] in
+            self?.showCommandPalette()
+        }
+        shellToolbar.onOpenProjectMenu = { [weak self] anchor in
+            self?.leftController.presentProjectMenu(from: anchor)
+        }
+        shellToolbar.onBifrostTapped = { [weak self] in
+            self?.triggerMolotilkaSplitFlap()
+        }
+        mainAreaController.onBifrostTapped = { [weak self] in
+            self?.triggerMolotilkaSplitFlap()
+        }
+
+        sidebarIsolationFilterPill.onSelect = { [weak self] raw in
+            guard let self, let filter = SidebarIsolationFilter(rawValue: raw) else { return }
+            self.sidebarIsolationFilter = filter
+            self.syncUI()
+        }
+        leftController.workspacePodsController.setHeaderFilterAccessory(sidebarIsolationFilterPill, height: 32)
+        leftController.workspacePodsController.terminalFilterPredicate = { [weak self] work in
+            guard let self else { return true }
+            switch self.sidebarIsolationFilter {
+            case .all: return true
+            case .worktree: return work.session.isolationMode.isWorktree
+            case .local: return !work.session.isolationMode.isWorktree
+            }
+        }
+        leftController.workspacePodsController.isolationPresentationProvider = { [weak self] work in
+            guard let self else { return (nil, nil, false, false) }
+            let isGit = self.gitStatuses[work.workspaceID] != nil
+            switch work.session.isolationMode {
+            case .worktree(let meta):
+                return (.worktree, "WT · \(meta.branch)", false, true)
+            case .local:
+                return (.local, "Local", isGit, false)
+            }
+        }
+        stageDeckController.isolationPresentationProvider = { [weak self] work in
+            guard let self else { return (nil, nil, false) }
+            let isGit = self.gitStatuses[work.workspaceID] != nil
+            switch work.session.isolationMode {
+            case .worktree(let meta):
+                return (.worktree, "WT · \(meta.branch)", false)
+            case .local:
+                return (.local, "Local", isGit)
+            }
+        }
+        stageDeckController.onPromoteToWorktree = { [weak self] wsID, tabID in
+            self?.promoteTerminalToWorktree(workspaceID: wsID, tabID: tabID)
+        }
+        mainAreaController.onPromoteTerminalToWorktree = { [weak self] tabID in
+            guard let self, let work = self.appState.allTerminalWorks().first(where: { $0.tabID == tabID }) else { return }
+            self.promoteTerminalToWorktree(workspaceID: work.workspaceID, tabID: tabID)
+        }
+        mainAreaController.onMergeTerminalWorktree = { [weak self] tabID in
+            guard let self, let work = self.appState.allTerminalWorks().first(where: { $0.tabID == tabID }) else { return }
+            self.mergeTerminalWorktree(workspaceID: work.workspaceID, tabID: tabID)
+        }
+
+        gitLogController.onCreateWorktreeAtRevision = { [weak self] baseRef in
+            self?.promptNewWorktreeTerminal(baseRef: baseRef)
+        }
+        gitLogController.onSelectWorktreeOverlay = { [weak self] overlay in
+            guard let self, let wsID = overlay.workspaceID, let tabID = overlay.terminalTabID else { return }
+            self.focusTerminalWork(workspaceID: wsID, tabID: tabID)
+        }
+
+        stageDeckController.onFocusTerminalWork = { [weak self] wsID, tabID in
+            self?.focusTerminalWork(workspaceID: wsID, tabID: tabID)
+        }
+        stageDeckController.onExpandToSingleTerminal = { [weak self] wsID, tabID in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.focusTerminalWork(workspaceID: wsID, tabID: tabID)
+        }
+        stageDeckController.onRequestNewTerminal = { [weak self] in
+            self?.addTerminalSession()
+        }
+
+        mainHostController.onDockModeChanged = { [weak self] _ in
+            self?.syncUI()
+        }
+        mainHostController.onRightStageVisibilityChanged = { [weak self] _ in
+            self?.syncUI()
+        }
+
+        rightStageController.onToggleWide = { [weak self] in
+            guard let self else { return }
+            self.mainHostController.toggleRightStageWide()
+            self.rightStageController.setWideState(self.mainHostController.isRightStageWideMode)
+        }
+        rightStageController.onClose = { [weak self] in
+            self?.mainHostController.setRightStageVisible(false)
+        }
+        rightStageController.onOpenFileInMainEditor = { [weak self] url in
+            self?.openFileInMainWindow(url)
+        }
+        rightStageController.onSendTextToAgent = { [weak self] text in
+            self?.sendStageContextToActiveAgent(text)
+        }
+        rightStageController.onSendReferenceToTerminal = { [weak self] ref, tabID in
+            guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            _ = self.pasteTextToTerminal(ref, tabID: tabID, in: wsID)
+        }
+
+        gitLogController.onGitMutationCompleted = { [weak self] rootURL in
+            guard let self else { return }
+            if let ws = self.appState.workspaces.first(where: { $0.rootURL.standardizedFileURL == rootURL.standardizedFileURL }) {
+                self.refreshGitState(for: ws.id)
+                self.refreshOpenDiffTabs(in: ws)
+                self.mainAreaController.refreshProjectTrees(in: ws)
+            }
+        }
+        gitLogController.onGitError = { [weak self] title, message in
+            self?.showGitErrorAlert(title: title, message: message)
+        }
+        gitLogController.onOpenFileInEditor = { [weak self] fileURL in
+            self?.openFileInMainWindow(fileURL)
+        }
+        gitLogController.onOpenExternalDiff = { [weak self] fileURL, title, diff in
+            guard let self else { return }
+            self.rightStageController.showDiff(
+                workspaceRootURL: self.appState.activeWorkspace?.rootURL,
+                fileURL: fileURL,
+                title: title,
+                diff: diff,
+                isReadOnly: true
+            )
+            self.mainHostController.setRightStageVisible(true)
+            self.syncUI()
         }
 
         splitViewController.onSidebarWidthChanged = { [weak self] width in
@@ -3301,11 +3509,45 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         leftController.onSelectWorkspace = { [weak self] workspaceID in
             self?.selectWorkspace(id: workspaceID)
         }
+        leftController.onToggleWorkspaceCollapse = { [weak self] workspaceID in
+            guard let self else { return }
+            self.appState.toggleWorkspaceCollapsed(workspaceID)
+            self.syncUI()
+        }
+        leftController.onNewTerminalInWorkspace = { [weak self] workspaceID in
+            guard let self else { return }
+            self.appState.selectWorkspace(id: workspaceID)
+            self.appState.setWorkspaceCollapsed(workspaceID, collapsed: false)
+            self.addTerminalSession()
+        }
+        leftController.onLaunchAgentInWorkspace = { [weak self] workspaceID, preset in
+            guard let self else { return }
+            self.appState.selectWorkspace(id: workspaceID)
+            self.appState.setWorkspaceCollapsed(workspaceID, collapsed: false)
+            self.launchAgent(preset)
+        }
+        leftController.onNewWorktreeInWorkspace = { [weak self] workspaceID in
+            self?.promptNewWorktreeTerminal(workspaceID: workspaceID)
+        }
+        leftController.onPromoteTerminalToWorktree = { [weak self] workspaceID, tabID in
+            self?.promoteTerminalToWorktree(workspaceID: workspaceID, tabID: tabID)
+        }
+        leftController.onMergeTerminalWorktree = { [weak self] workspaceID, tabID in
+            self?.mergeTerminalWorktree(workspaceID: workspaceID, tabID: tabID)
+        }
         leftController.onCloseWorkspace = { [weak self] workspaceID in
             self?.closeWorkspace(id: workspaceID)
         }
         leftController.onFocusTerminalWork = { [weak self] workspaceID, tabID in
             self?.focusTerminalWork(workspaceID: workspaceID, tabID: tabID)
+        }
+        leftController.onSplitTerminalWork = { [weak self] workspaceID, tabID in
+            self?.openTerminalInSplitMode(workspaceID: workspaceID, tabID: tabID)
+        }
+        leftController.onRenameTerminalWork = { [weak self] workspaceID, tabID, title in
+            guard let self else { return }
+            self.appState.setTerminalManualTitle(title, tabID: tabID, in: workspaceID)
+            self.syncUI()
         }
         leftController.onCloseTerminalWork = { [weak self] workspaceID, tabID in
             self?.closeTerminalWork(workspaceID: workspaceID, tabID: tabID)
@@ -4085,6 +4327,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     self.gitBranches[workspaceID] = branches
                     self.gitStashes[workspaceID] = stashes
                     self.syncUI()
+                    self.gitLogController.notifyGitRepositoryChanged(for: rootURL)
                     if let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) {
                         self.refreshOpenEditorGutters(in: ws)
                     }
@@ -4579,12 +4822,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             return true
         }()
+        let attentionCount = appState.attentionTerminalCount()
         toolRail.update(
             isSidebarVisible: appState.isSidebarVisible,
             visibleSections: appState.visibleSections,
             focusedSection: appState.focusedSection,
             isProjectTreeActive: isProjectTreeActive,
-            agents: activeConfig.agents
+            agents: activeConfig.agents,
+            attentionCount: attentionCount
+        )
+
+        shellToolbar.update(
+            projectName: currentProject.name,
+            activeWorkspaceName: activeWorkspace?.name,
+            stageMode: appState.stageLayoutMode,
+            attentionCount: attentionCount,
+            isGitLogOpen: mainHostController.dockMode != .collapsed,
+            isStageOpen: mainHostController.isRightStageOpen,
+            showsStageButton: true
+        )
+        rightStageController.updateContext(
+            workspaceID: activeWorkspace?.id,
+            workspaceRootURL: activeWorkspace?.rootURL,
+            config: activeConfig
         )
 
         let activeGitStatus = activeWorkspace.flatMap { gitStatuses[$0.id] }
@@ -4598,13 +4858,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             activeProjectID: currentProject.id,
             activeProjectName: currentProject.name,
             gitStatus: activeGitStatus,
+            gitStatuses: gitStatuses,
             branches: activeBranches,
             stashes: activeStashes,
             isGitRemoteBusy: isGitRemoteBusy,
-            showAgentStatus: agentControlEnabled
+            showAgentStatus: agentControlEnabled,
+            agents: activeConfig.agents
         )
 
-        mainAreaController.update(
+        stageDeckController.update(
             appState: appState,
             configs: configs,
             agents: activeConfig.agents,
@@ -4618,8 +4880,319 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 return self?.readFileText(at: url)
             }
         )
+        gitLogController.setWorkspaceRoot(activeWorkspace?.rootURL, gitStatus: activeGitStatus)
+        refreshWorktreeOverlays()
 
         scheduleProjectSave()
+    }
+
+    // MARK: - Bifrost Split-Flap ("Табло вылета · МОЛОТИЛКА")
+
+    private func triggerMolotilkaSplitFlap() {
+        shellToolbar.playMolotilkaSplitFlap()
+        mainAreaController.playMolotilkaEmptyState()
+    }
+
+    // MARK: - Worktree Orchestrator Actions
+
+    func promptNewWorktreeTerminal(
+        workspaceID: UUID? = nil,
+        baseRef: String? = nil
+    ) {
+        guard let targetWSID = workspaceID ?? appState.activeWorkspaceID ?? appState.workspaces.first?.id,
+              let workspace = appState.workspaces.first(where: { $0.id == targetWSID }) else {
+            return
+        }
+        let subtitle: String
+        if let baseRef {
+            subtitle = "Создаст изолированный Git Worktree от \(String(baseRef.prefix(12))) в ~/.hammertime/wt/:"
+        } else {
+            subtitle = "Создаст изолированный Git Worktree в ~/.hammertime/wt/ и откроет терминал:"
+        }
+        guard let branchInput = HammertimeNamePrompt.run(
+            title: "Новый Git Worktree",
+            subtitle: subtitle,
+            placeholder: "wt/task",
+            confirmTitle: "Создать Worktree",
+            initialValue: "wt/task",
+            relativeTo: window
+        ) else { return }
+
+        appState.selectWorkspace(id: workspace.id)
+        appState.setWorkspaceCollapsed(workspace.id, collapsed: false)
+
+        let service = worktreeService
+        let repoURL = workspace.rootURL
+        let requestedBranch = branchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task { [weak self] in
+            do {
+                let uniqueBranch = await service.uniqueBranchName(base: requestedBranch.isEmpty ? "wt/task" : requestedBranch, in: repoURL)
+                let metadata = try await service.createWorktree(in: repoURL, branch: uniqueBranch, baseRef: baseRef)
+                await MainActor.run {
+                    guard let self,
+                          let ws = self.appState.workspaces.first(where: { $0.id == targetWSID }) else { return }
+                    self.spawnTerminalSession(
+                        in: ws,
+                        workingDirectory: metadata.worktreePath,
+                        preset: nil,
+                        manualTitle: nil,
+                        isolationMode: .worktree(metadata)
+                    )
+                    self.refreshGitState(for: ws.id)
+                    self.gitLogController.notifyGitRepositoryChanged(for: repoURL)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.showGitErrorAlert(title: "Failed to Create Worktree", message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func spawnTerminalSession(
+        in workspace: WorkspaceContext,
+        workingDirectory: URL,
+        preset: AgentPreset?,
+        manualTitle: String?,
+        isolationMode: TerminalIsolationMode
+    ) {
+        let sessionID = UUID()
+        let title: String
+        let foreground: String?
+        let initialCommand: String?
+        let activity: TerminalActivityState
+
+        if let preset {
+            var cmd = preset.command
+            if isAgentControlEnabled,
+               ClaudeHooksConfig.isClaudePreset(id: preset.id, command: preset.command),
+               let hammerPath = HammertimeAppDelegate.resolveHammerCLIPath(),
+               !ClaudeHooksInstaller.isInstalled(expectedExecutablePath: hammerPath),
+               let settingsURL = writeClaudeHookSettings(sessionID: sessionID, hammerPath: hammerPath) {
+                cmd = ClaudeHooksConfig.commandWithSettings(cmd, settingsFilePath: settingsURL.path)
+            }
+            var envPreset = preset
+            envPreset.command = cmd
+            initialCommand = PluginActionService.agentLaunchCommand(for: envPreset)
+            title = preset.name
+            foreground = preset.name
+            activity = .running
+        } else {
+            initialCommand = nil
+            title = "zsh"
+            foreground = "zsh"
+            activity = .idle
+        }
+
+        let session = TerminalSession(
+            id: sessionID,
+            title: title,
+            manualTitle: manualTitle,
+            workingDirectory: workingDirectory,
+            foregroundProcess: foreground,
+            activity: activity,
+            initialCommand: initialCommand,
+            isolationMode: isolationMode
+        )
+        var createdTabID: UUID?
+        appState.updateWorkspace(id: workspace.id) { context in
+            createdTabID = context.openTerminal(session).id
+        }
+        syncUI()
+        if let createdTabID {
+            mainAreaController.requestTerminalFocus(tabID: createdTabID, leafID: session.id)
+        }
+    }
+
+    private func promoteTerminalToWorktree(workspaceID: UUID, tabID: UUID) {
+        guard let workspace = appState.workspaces.first(where: { $0.id == workspaceID }),
+              let work = appState.allTerminalWorks().first(where: { $0.workspaceID == workspaceID && $0.tabID == tabID }),
+              !work.session.isolationMode.isWorktree else {
+            return
+        }
+
+        let suggested = WorktreeSlugGenerator.suggestedBranchName(
+            fromTitle: work.session.manualTitle ?? work.session.agentState.currentTask ?? work.session.title
+        )
+        guard let branchInput = HammertimeNamePrompt.run(
+            title: "Перенести сессию в Git Worktree",
+            subtitle: "Незакоммиченные изменения (включая untracked) переедут в новый worktree; при сбое всё откатится без потерь:",
+            placeholder: suggested,
+            confirmTitle: "Перенести в Worktree",
+            initialValue: suggested,
+            relativeTo: window
+        ) else { return }
+
+        let service = worktreeService
+        let repoURL = workspace.rootURL
+        Task { [weak self] in
+            do {
+                let result = try await service.promoteLocalToWorktree(in: repoURL, branch: branchInput)
+                await MainActor.run {
+                    guard let self,
+                          let ws = self.appState.workspaces.first(where: { $0.id == workspaceID }) else { return }
+                    let newSession = TerminalSession(
+                        title: work.session.title,
+                        manualTitle: work.session.manualTitle ?? work.session.agentState.currentTask,
+                        workingDirectory: result.metadata.worktreePath,
+                        foregroundProcess: work.session.foregroundProcess,
+                        activity: .idle,
+                        isolationMode: .worktree(result.metadata)
+                    )
+                    var newTabID: UUID?
+                    self.appState.updateWorkspace(id: ws.id) { ctx in
+                        newTabID = ctx.openTerminal(newSession).id
+                    }
+                    self.syncUI()
+                    if let newTabID {
+                        self.mainAreaController.requestTerminalFocus(tabID: newTabID, leafID: newSession.id)
+                    }
+                    self.refreshGitState(for: ws.id)
+                    self.gitLogController.notifyGitRepositoryChanged(for: repoURL)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.showGitErrorAlert(title: "Не удалось перенести в Worktree", message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func mergeTerminalWorktree(workspaceID: UUID, tabID: UUID) {
+        guard let work = appState.allTerminalWorks().first(where: { $0.workspaceID == workspaceID && $0.tabID == tabID }),
+              let metadata = work.session.isolationMode.worktreeMetadata else {
+            return
+        }
+
+        let service = worktreeService
+        Task { [weak self] in
+            let wtStatus = try? await service.gitService.status(in: metadata.worktreePath)
+            let dirtyCount = wtStatus?.totalChangesCount ?? 0
+            await MainActor.run {
+                guard let self else { return }
+                let defaultMsg = "feat: \(work.session.manualTitle ?? metadata.branch)"
+                let sheet = WorktreeMergeSheetController(
+                    metadata: metadata,
+                    defaultCommitMessage: defaultMsg,
+                    dirtyFileCount: dirtyCount
+                )
+                guard let req = sheet.runModal(relativeTo: self.window) else { return }
+                Task { [weak self] in
+                    do {
+                        let result = try await service.squashAndMergeWorktree(
+                            metadata: metadata,
+                            commitMessage: req.commitMessage,
+                            commitDirtyWorktreeFirst: req.commitDirtyWorktreeFirst,
+                            deleteBranchAfterMerge: req.deleteBranchAfterMerge
+                        )
+                        await MainActor.run {
+                            guard let self else { return }
+                            self.appState.updateWorkspace(id: workspaceID) { ctx in
+                                ctx.closeTab(id: tabID, inGroup: work.groupID)
+                            }
+                            self.syncUI()
+                            self.refreshGitState(for: workspaceID)
+                            self.gitLogController.notifyGitRepositoryChanged(for: metadata.mainRepositoryURL)
+                            self.showAlert(
+                                title: "Squash & Merge Completed",
+                                message: "Committed \(String(result.commitHash.prefix(7))) into \(result.targetBranch) and removed worktree."
+                            )
+                        }
+                    } catch {
+                        await MainActor.run {
+                            self?.showGitErrorAlert(title: "Squash & Merge Halted", message: error.localizedDescription)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func refreshWorktreeOverlays() {
+        guard let activeRoot = appState.activeWorkspace?.rootURL,
+              gitStatuses[appState.activeWorkspaceID ?? UUID()] != nil else {
+            gitLogController.updateOverlays([], branchAnnotations: [:])
+            return
+        }
+        let works = appState.allTerminalWorks()
+        let service = worktreeService
+        worktreeOverlayTask?.cancel()
+        worktreeOverlayTask = Task { [weak self] in
+            let bundle = await WorktreeOverlayBridge.buildOverlays(
+                for: activeRoot,
+                works: works,
+                worktreeService: service
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self,
+                      self.appState.activeWorkspace?.rootURL.standardizedFileURL == activeRoot.standardizedFileURL else { return }
+                self.gitLogController.updateOverlays(bundle.overlayNodes, branchAnnotations: bundle.branchAnnotations)
+            }
+        }
+    }
+
+    private func openTerminalInSplitMode(workspaceID: UUID, tabID: UUID) {
+        let all = appState.allTerminalWorks()
+        let activeTabID = appState.activeWorkspace?.activeTab?.id
+        if let activeTabID, activeTabID != tabID {
+            appState.secondarySplitTerminalID = tabID
+        } else if let other = all.first(where: { $0.tabID != tabID }) {
+            appState.focusTerminal(tabID: tabID, in: workspaceID)
+            appState.secondarySplitTerminalID = other.tabID
+        } else {
+            appState.focusTerminal(tabID: tabID, in: workspaceID)
+        }
+        appState.stageLayoutMode = .split
+        syncUI()
+    }
+
+    func toggleGitLogDock() {
+        mainHostController.toggleGitLogDock()
+    }
+
+    func toggleRightStagePanel() {
+        mainHostController.toggleRightStage()
+        rightStageController.setWideState(mainHostController.isRightStageWideMode)
+    }
+
+    func handleControlOpenStage(
+        target: StageTarget,
+        tab: StageTabKind,
+        sessionID: UUID?
+    ) -> ControlResponse {
+        if let sessionID, let location = terminalLocation(forSessionID: sessionID) {
+            appState.selectWorkspace(id: location.workspaceID)
+        }
+        let wsID = appState.activeWorkspaceID
+        let wsRoot = appState.activeWorkspace?.rootURL
+        rightStageController.openTarget(
+            target,
+            requestedTab: tab,
+            workspaceID: wsID,
+            workspaceRootURL: wsRoot
+        )
+        mainHostController.setRightStageVisible(true)
+        syncUI()
+        window?.makeKeyAndOrderFront(nil)
+        return .success
+    }
+
+    private func sendStageContextToActiveAgent(_ text: String) {
+        guard !text.isEmpty else { return }
+        if let workspace = appState.activeWorkspace,
+           let tabID = workspace.preferredTerminalTabID() {
+            _ = pasteTextToTerminal(text, tabID: tabID, in: workspace.id)
+            return
+        }
+        if let anyWork = appState.allTerminalWorks().first {
+            _ = pasteTextToTerminal(text, tabID: anyWork.tabID, in: anyWork.workspaceID)
+            return
+        }
+        showAlert(
+            title: "No Open Terminal",
+            message: "Open a terminal or agent session first to receive Stage context."
+        )
     }
 
     private func showGitErrorAlert(title: String, message: String) {
@@ -4695,15 +5268,17 @@ private final class HammertimeSplitViewController: NSSplitViewController {
 }
 
 @MainActor
-private final class RootContainerViewController: NSViewController {
+private final class RootContainerViewController: NSViewController, HTThemeRefreshable {
     var onDropURLs: (([URL]) -> Void)?
     var onFirstAppear: (() -> Void)?
 
+    private let toolbar: MainShellToolbarView
     private let toolRail: ToolRailView
     private let splitViewController: NSSplitViewController
     private var hasAppeared = false
 
-    init(toolRail: ToolRailView, splitViewController: NSSplitViewController) {
+    init(toolbar: MainShellToolbarView, toolRail: ToolRailView, splitViewController: NSSplitViewController) {
+        self.toolbar = toolbar
         self.toolRail = toolRail
         self.splitViewController = splitViewController
         super.init(nibName: nil, bundle: nil)
@@ -4716,6 +5291,7 @@ private final class RootContainerViewController: NSViewController {
 
     override func loadView() {
         let dropView = DropTargetView(frame: NSRect(x: 0, y: 0, width: 1360, height: 840))
+        dropView.wantsLayer = true
         dropView.onDropURLs = { [weak self] urls in
             self?.onDropURLs?(urls)
         }
@@ -4727,22 +5303,35 @@ private final class RootContainerViewController: NSViewController {
         addChild(splitViewController)
 
         let splitView = splitViewController.view
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
         toolRail.translatesAutoresizingMaskIntoConstraints = false
         splitView.translatesAutoresizingMaskIntoConstraints = false
 
+        view.addSubview(toolbar)
         view.addSubview(toolRail)
         view.addSubview(splitView)
 
         NSLayoutConstraint.activate([
-            toolRail.topAnchor.constraint(equalTo: view.topAnchor),
+            toolbar.topAnchor.constraint(equalTo: view.topAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+
+            toolRail.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
             toolRail.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolRail.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            splitView.topAnchor.constraint(equalTo: view.topAnchor),
+            splitView.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
             splitView.leadingAnchor.constraint(equalTo: toolRail.trailingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            splitView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            splitView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -6),
+            splitView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2),
         ])
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        view.layer?.backgroundColor = HTColors.canvasFrame.resolvedCGColor(in: view)
+        toolbar.refreshTheme()
+        toolRail.refreshTheme()
     }
 
     override func viewDidAppear() {

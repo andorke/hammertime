@@ -34,7 +34,7 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
                 ShortcutItem(action: "New Window", keys: ["⌘⇧N"], keywords: "window"),
                 ShortcutItem(action: "Open Workspace / File", keys: ["⌘O"]),
                 ShortcutItem(action: "Quick Open", keys: ["⌘⇧O"], keywords: "fuzzy file finder"),
-                ShortcutItem(action: "Recent & Agent Files", keys: ["⌘E"], keywords: "history touched"),
+                ShortcutItem(action: "Recent & Agent Files", keys: ["⌘⇧E"], keywords: "history touched"),
                 ShortcutItem(action: "Save", keys: ["⌘S"]),
                 ShortcutItem(action: "Close Tab", keys: ["⌘W"]),
                 ShortcutItem(action: "Settings", keys: ["⌘,"], keywords: "preferences config theme hooks"),
@@ -70,8 +70,10 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
             items: [
                 ShortcutItem(action: "Command Palette", keys: ["⌘⇧P"], keywords: "actions commands"),
                 ShortcutItem(action: "Project Files", keys: ["⌘1"], keywords: "tree explorer"),
-                ShortcutItem(action: "Terminals Sidebar", keys: ["⌘2"]),
+                ShortcutItem(action: "Workspaces & Terminals Pods", keys: ["⌘2"], keywords: "sidebar pods agents"),
                 ShortcutItem(action: "Git Sidebar", keys: ["⌘9"]),
+                ShortcutItem(action: "Git Log Tree Dock", keys: ["⌘⇧9"], keywords: "history graph commits branches"),
+                ShortcutItem(action: "Right Stage Panel", keys: ["⌘E"], keywords: "stage preview web diff source"),
                 ShortcutItem(action: "Split Pane Right", keys: ["⌘\\"]),
                 ShortcutItem(action: "Split Pane Down", keys: ["⌘⇧\\"]),
             ]
@@ -84,6 +86,9 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
                 ShortcutItem(action: "Commit", keys: ["⌘K"]),
                 ShortcutItem(action: "Next Change", keys: ["F7"], keywords: "diff hunk"),
                 ShortcutItem(action: "Previous Change", keys: ["⇧F7"], keywords: "diff hunk"),
+                ShortcutItem(action: "Git Log: Go to Parent / Child", keys: ["→", "←"], keywords: "graph history navigate"),
+                ShortcutItem(action: "Git Log: Focus Search", keys: ["⌘L"], keywords: "filter commits"),
+                ShortcutItem(action: "Git Log: Back / Forward History", keys: ["⌘[", "⌘]"], keywords: "navigation history"),
             ]
         ),
         ShortcutCategory(

@@ -19,7 +19,7 @@
 ## Why Hammertime
 
 - **Lightweight & Native** — 100% native macOS 15+ AppKit & Swift with zero Electron or WebView bloat. Instant startup, GPU-accelerated embedded Ghostty terminal, STTextView with Tree-sitter syntax highlighting, and automatic LRU cleanup of unmodified tabs.
-- **Fast, Effortless Navigation** — Built for a keyboard-first workflow: Quick Open (`⌘⇧O`), Recent & Agent Files (`⌘E`), ripgrep-powered Find in Files (`⌘⇧F`), Command Palette (`⌘⇧P`), unified tabs with flexible splits (`⌘\`, `⌘⇧\`) and drag-and-drop across panes, sidebar toggles (`⌘1` Files, `⌘2` Terminals, `⌘9` Git), and instant jump (`⌘J`) to the next terminal needing attention.
+- **Fast, Effortless Navigation** — Built for a keyboard-first workflow: Quick Open (`⌘⇧O`), slide-out Right Stage Panel (`⌘E` — Diff/Source + native `WKWebView` Preview with `hammer open-stage`), Recent & Agent Files (`⌘⇧E`), ripgrep-powered Find in Files (`⌘⇧F`), Command Palette (`⌘⇧P`), 4-pane Git Log Tree (`⌘⇧9`), unified Workspace Pods sidebar (`⌘2`), `Terminal | Split | Swarm` stage layouts, Git Worktree Orchestrator (`WT` vs `Local`), and instant jump (`⌘J`) to the next terminal needing attention.
 - **Multiple Workspaces** — Open and work across multiple repositories side by side in a single window, monitor all terminals and agent tasks live across workspaces, and apply per-workspace `.hammertime.toml` overrides.
 - **Deep CLI AI Agent Integration** — Native hook support for **Claude Code**, **Codex**, and **Antigravity** via the bundled `hammer` CLI, built-in preset for **OpenCode**, custom CLI agents via config, live activity states (`Working`, `Needs Input`, `Done`, `Error`, `Idle`), `⌘⇧L` / **Send to Terminal** (`@path:L10` or `@path`), inline Git diff review comments sent straight to an active agent terminal, and live badges on agent-edited files.
 
@@ -40,7 +40,9 @@ Project files, Tree-sitter code editors, Git diffs, and terminals/agents share o
 | Shortcut | Action |
 | --- | --- |
 | `⌘⇧O` | Quick Open |
-| `⌘E` | Recent & Agent Files |
+| `⌘E` | Toggle Right Stage Panel (`Diff & Source` / `Preview`) |
+| `⌘⇧E` | Recent & Agent Files |
+| `⌘⇧9` | Toggle Git Log Tree Dock |
 | `⌘⇧F` | Find in Files (`ripgrep`) |
 | `⌘⇧P` | Command Palette |
 | `⌘J` | Next Attention Terminal |

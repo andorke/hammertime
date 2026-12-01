@@ -45,7 +45,8 @@ struct ProjectStoreTests {
             isSidebarVisible: false,
             visibleSections: [.workspaces, .git],
             focusedSection: .git,
-            sidebarWidth: 312
+            sidebarWidth: 312,
+            collapsedWorkspaceIDs: [wsA.id]
         )
         let ratios: [SidebarSection: Double] = [
             .workspaces: 0.2,
@@ -73,10 +74,12 @@ struct ProjectStoreTests {
         #expect(restoredState.activeWorkspaceID == wsB.id)
         #expect(restoredState.isSidebarVisible == false)
         #expect(restoredState.visibleSections == [.workspaces, .git])
+        #expect(restoredState.collapsedWorkspaceIDs == [wsA.id])
         #expect(restoredState.sidebarWidth == 312)
-        #expect(restored.sectionHeightRatios[.workspaces] == 0.2)
-        #expect(restored.sectionHeightRatios[.terminals] == 0.3)
-        #expect(restored.sectionHeightRatios[.git] == 0.5)
+        // Legacy `.terminals` (0.3) folds into `.workspaces` (0.2) -> 0.5 / 0.5 with `.git`
+        #expect(abs((restored.sectionHeightRatios[.workspaces] ?? 0) - 0.5) < 0.001)
+        #expect(abs((restored.sectionHeightRatios[.git] ?? 0) - 0.5) < 0.001)
+        #expect(restored.sectionHeightRatios[.terminals] == nil)
 
         // Verify zero terminal tabs exist anywhere
         #expect(restoredState.allTerminalWorks().isEmpty)
@@ -248,5 +251,59 @@ struct ProjectStoreTests {
         #expect(store.loadProject(id: middle.id) == nil)
         #expect(store.loadLastProject() == nil)
         #expect(store.listProjects().map(\.id) == [newer.id, older.id])
+    }
+
+    @Test("Legacy JSON without collapsedWorkspaceIDs and with terminals section migrates cleanly")
+    func legacyProjectMigration() throws {
+        let projectID = UUID()
+        let wsID = UUID()
+        let groupID = UUID()
+        let legacyJSON = """
+        {
+          "id": "\(projectID.uuidString)",
+          "name": "Legacy Project",
+          "updatedAt": "2026-01-01T00:00:00Z",
+          "workspaces": [
+            {
+              "id": "\(wsID.uuidString)",
+              "rootPath": "/tmp/legacy-repo",
+              "name": "legacy-repo",
+              "mainPaneRoot": { "tabs": { "_0": { "id": "\(groupID.uuidString)", "tabs": [] } } },
+              "activeGroupID": "\(groupID.uuidString)",
+              "recentFilePaths": []
+            }
+          ],
+          "activeWorkspaceID": "\(wsID.uuidString)",
+          "isSidebarVisible": true,
+          "visibleSections": ["terminals", "git"],
+          "sidebarWidth": 280,
+          "sectionHeightRatios": {
+            "workspaces": 0.25,
+            "terminals": 0.35,
+            "git": 0.40
+          }
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(HammertimeProject.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.collapsedWorkspaceIDs.isEmpty)
+
+        let restored = decoded.restoreAppState()
+        #expect(restored.appState.visibleSections == [.workspaces, .git])
+        #expect(restored.appState.collapsedWorkspaceIDs.isEmpty)
+        #expect(abs((restored.sectionHeightRatios[.workspaces] ?? 0) - 0.60) < 0.001)
+        #expect(abs((restored.sectionHeightRatios[.git] ?? 0) - 0.40) < 0.001)
+
+        // Focus terminal inside collapsed workspace auto-expands the pod
+        var state = restored.appState
+        state.toggleWorkspaceCollapsed(wsID)
+        #expect(state.collapsedWorkspaceIDs.contains(wsID))
+        var termTabID: UUID!
+        state.updateWorkspace(id: wsID) { ws in
+            termTabID = ws.openTerminal(TerminalSession(title: "zsh", workingDirectory: ws.rootURL)).id
+        }
+        state.focusTerminal(tabID: termTabID, in: wsID)
+        #expect(!state.collapsedWorkspaceIDs.contains(wsID))
     }
 }

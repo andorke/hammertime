@@ -79,7 +79,7 @@ final class TerminalControllerPool {
 }
 
 @MainActor
-final class TerminalTabContentView: NSView {
+final class TerminalTabContentView: NSView, HTThemeRefreshable {
     var onTitleChanged: ((UUID, String) -> Void)?
     var onDirectoryChanged: ((UUID, URL) -> Void)?
     var onBell: ((UUID) -> Void)?
@@ -88,11 +88,24 @@ final class TerminalTabContentView: NSView {
     var onLeafFocused: ((UUID, UUID) -> Void)?
     var onCloseLeaf: ((UUID, UUID, Bool) -> Void)?
     var onOpenFileLink: ((URL, Int?, Int?) -> Void)?
+    var onPromoteToWorktree: ((UUID) -> Void)?
+    var onMergeWorktree: ((UUID) -> Void)?
 
     let tabID: UUID
 
     private let controller: TerminalController
     private var leafHosts: [UUID: TerminalLeafHost] = [:]
+    private let isolationHeaderBar = NSView()
+    private let isolationChip = HTIsolationChipView(mode: .local)
+    private let isolationDetailLabel = NSTextField(labelWithString: "")
+    private let promoteButton = HTPillButton(title: "→ В Worktree", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Move local session and uncommitted changes into an isolated Git Worktree")
+    private let mergeWorktreeButton = HTPillButton(title: "Squash & Merge", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Squash & merge this worktree back into its base branch")
+    private let headerDivider = HTHairlineView(orientation: .horizontal)
+    private let splitHostContainer = NSView()
+    private var headerHeightConstraint: NSLayoutConstraint?
+    private var showsIsolationHeader = true
+    private var lastIsolationMode: TerminalIsolationMode = .local
+    private var lastHasGitRepo = false
     private var renderedSplitRoot: TerminalSplitNode?
     private var activeLeafIDValue: UUID?
     private var pendingWorkingDirectories: [UUID: URL] = [:]
@@ -107,6 +120,91 @@ final class TerminalTabContentView: NSView {
         self.tabID = tabID
         self.controller = controller
         super.init(frame: .zero)
+        setupIsolationHeader()
+    }
+
+    private func setupIsolationHeader() {
+        isolationHeaderBar.translatesAutoresizingMaskIntoConstraints = false
+        isolationHeaderBar.wantsLayer = true
+        headerDivider.translatesAutoresizingMaskIntoConstraints = false
+        splitHostContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        isolationDetailLabel.translatesAutoresizingMaskIntoConstraints = false
+        isolationDetailLabel.font = HTTypography.monoCaption
+        isolationDetailLabel.lineBreakMode = .byTruncatingMiddle
+        isolationDetailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        promoteButton.target = self
+        promoteButton.action = #selector(promoteToWorktreeTapped)
+        promoteButton.isHidden = true
+
+        mergeWorktreeButton.target = self
+        mergeWorktreeButton.action = #selector(mergeWorktreeTapped)
+        mergeWorktreeButton.isHidden = true
+
+        isolationHeaderBar.addSubview(isolationChip)
+        isolationHeaderBar.addSubview(isolationDetailLabel)
+        isolationHeaderBar.addSubview(promoteButton)
+        isolationHeaderBar.addSubview(mergeWorktreeButton)
+
+        addSubview(isolationHeaderBar)
+        addSubview(headerDivider)
+        addSubview(splitHostContainer)
+
+        let heightC = isolationHeaderBar.heightAnchor.constraint(equalToConstant: 26)
+        headerHeightConstraint = heightC
+
+        NSLayoutConstraint.activate([
+            isolationHeaderBar.topAnchor.constraint(equalTo: topAnchor),
+            isolationHeaderBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            isolationHeaderBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            heightC,
+
+            isolationChip.leadingAnchor.constraint(equalTo: isolationHeaderBar.leadingAnchor, constant: 8),
+            isolationChip.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            isolationDetailLabel.leadingAnchor.constraint(equalTo: isolationChip.trailingAnchor, constant: 8),
+            isolationDetailLabel.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            mergeWorktreeButton.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
+            mergeWorktreeButton.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            promoteButton.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
+            promoteButton.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            isolationDetailLabel.trailingAnchor.constraint(lessThanOrEqualTo: promoteButton.leadingAnchor, constant: -8),
+
+            headerDivider.topAnchor.constraint(equalTo: isolationHeaderBar.bottomAnchor),
+            headerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            splitHostContainer.topAnchor.constraint(equalTo: headerDivider.bottomAnchor),
+            splitHostContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
+            splitHostContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
+            splitHostContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        refreshTheme()
+    }
+
+    func setIsolationHeaderVisible(_ visible: Bool) {
+        showsIsolationHeader = visible
+        isolationHeaderBar.isHidden = !visible
+        headerDivider.isHidden = !visible
+        headerHeightConstraint?.constant = visible ? 26 : 0
+    }
+
+    @objc private func promoteToWorktreeTapped() {
+        onPromoteToWorktree?(tabID)
+    }
+
+    @objc private func mergeWorktreeTapped() {
+        onMergeWorktree?(tabID)
+    }
+
+    func refreshTheme() {
+        isolationHeaderBar.layer?.backgroundColor = HTColors.islandSurface.resolvedCGColor(in: isolationHeaderBar)
+        isolationDetailLabel.textColor = HTColors.textSecondary
+        isolationChip.refreshTheme()
     }
 
     @available(*, unavailable)
@@ -181,10 +279,28 @@ final class TerminalTabContentView: NSView {
         session: TerminalSession,
         repositoryRoot: URL?,
         isActive: Bool,
-        envVars: [String: String] = [:]
+        envVars: [String: String] = [:],
+        isGitRepository: Bool = false
     ) {
         self.repositoryRoot = repositoryRoot?.standardizedFileURL
         self.isActiveSurface = isActive
+        self.lastIsolationMode = session.isolationMode
+        self.lastHasGitRepo = isGitRepository
+
+        switch session.isolationMode {
+        case .worktree(let meta):
+            isolationChip.mode = .worktree
+            isolationChip.customText = "WT · \(meta.branch)"
+            isolationDetailLabel.stringValue = meta.worktreePath.path
+            promoteButton.isHidden = true
+            mergeWorktreeButton.isHidden = false
+        case .local:
+            isolationChip.mode = .local
+            isolationChip.customText = "Local"
+            isolationDetailLabel.stringValue = session.workingDirectory.path
+            promoteButton.isHidden = !isGitRepository
+            mergeWorktreeButton.isHidden = true
+        }
 
         let leaves = session.splitRoot.leafSessionIDs
         let validLeafIDs = Set(leaves)
@@ -240,7 +356,7 @@ final class TerminalTabContentView: NSView {
             host.terminalView.delegate = nil
         }
         leafHosts.removeAll()
-        subviews.forEach { $0.removeFromSuperview() }
+        splitHostContainer.subviews.forEach { $0.removeFromSuperview() }
     }
 
     private func ensureLeafHost(
@@ -301,16 +417,16 @@ final class TerminalTabContentView: NSView {
             return leafHosts.values.first { $0.terminalView === responder }?.leafID
         }()
 
-        subviews.forEach { $0.removeFromSuperview() }
+        splitHostContainer.subviews.forEach { $0.removeFromSuperview() }
 
         let rootView = buildSplitView(from: splitRoot)
         rootView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(rootView)
+        splitHostContainer.addSubview(rootView)
         NSLayoutConstraint.activate([
-            rootView.topAnchor.constraint(equalTo: topAnchor),
-            rootView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            rootView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            rootView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rootView.topAnchor.constraint(equalTo: splitHostContainer.topAnchor),
+            rootView.leadingAnchor.constraint(equalTo: splitHostContainer.leadingAnchor),
+            rootView.trailingAnchor.constraint(equalTo: splitHostContainer.trailingAnchor),
+            rootView.bottomAnchor.constraint(equalTo: splitHostContainer.bottomAnchor),
         ])
 
         renderedSplitRoot = splitRoot
@@ -464,7 +580,10 @@ private final class TerminalLeafHost:
     }
 
     func terminalDidChangeTitle(_ title: String) {
-        onTitleChanged?(self, title)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onTitleChanged?(self, title)
+        }
     }
 
     func terminalDidChangeWorkingDirectory(_ path: String) {
@@ -474,32 +593,52 @@ private final class TerminalLeafHost:
         } else {
             resolved = URL(fileURLWithPath: path).standardizedFileURL
         }
-        onDirectoryChanged?(self, resolved)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onDirectoryChanged?(self, resolved)
+        }
     }
 
     func terminalDidRingBell() {
-        onBell?(self)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onBell?(self)
+        }
     }
 
     func terminalDidFinishCommand(exitCode: Int?, durationNanos: UInt64) {
-        onCommandFinished?(self, exitCode, durationNanos)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onCommandFinished?(self, exitCode, durationNanos)
+        }
     }
 
     func terminalDidReportProgress(state: TerminalProgressState, percent: Int?) {
+        let activity: TerminalActivityState
         switch state {
         case .set, .indeterminate:
-            onProgressChanged?(self, .running)
+            activity = .running
         case .remove, .error, .pause:
-            onProgressChanged?(self, .idle)
+            activity = .idle
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onProgressChanged?(self, activity)
         }
     }
 
     func terminalDidChangeFocus(_ focused: Bool) {
-        onFocusChanged?(self, focused)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onFocusChanged?(self, focused)
+        }
     }
 
     func terminalDidClose(processAlive: Bool) {
-        onCloseRequested?(self, processAlive)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onCloseRequested?(self, processAlive)
+        }
     }
 
     func terminalDidAttachSurface(_ surface: TerminalSurface) {
@@ -517,30 +656,35 @@ private final class TerminalLeafHost:
     func terminalDidRequestOpenURL(_ url: String, kind _: TerminalOpenURLKind) {
         handledOpenURLInClick = true
 
-        if let parsed = TerminalLinkDetector.parseFileURL(url) {
-            let fileURL = URL(fileURLWithPath: parsed.path).standardizedFileURL
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-                onOpenFileLink?(fileURL, parsed.line, parsed.column)
+        // Dispatch asynchronously to exit Ghostty's internal surface lock before
+        // AppKit mutates tabs or calls ghostty_surface_set_occlusion (prevents re-entrant deadlock).
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let parsed = TerminalLinkDetector.parseFileURL(url) {
+                let fileURL = URL(fileURLWithPath: parsed.path).standardizedFileURL
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    self.onOpenFileLink?(fileURL, parsed.line, parsed.column)
+                    return
+                }
+            }
+
+            if let link = TerminalLinkDetector.detectLinks(in: url).first,
+               let resolved = self.resolveExistingLink(link) {
+                self.onOpenFileLink?(resolved, link.line, link.column)
                 return
             }
-        }
 
-        if let link = TerminalLinkDetector.detectLinks(in: url).first,
-           let resolved = resolveExistingLink(link) {
-            onOpenFileLink?(resolved, link.line, link.column)
-            return
-        }
+            if let webURL = URL(string: url),
+               let scheme = webURL.scheme?.lowercased(),
+               scheme == "http" || scheme == "https" {
+                NSWorkspace.shared.open(webURL)
+                return
+            }
 
-        if let webURL = URL(string: url),
-           let scheme = webURL.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            NSWorkspace.shared.open(webURL)
-            return
-        }
-
-        let bareLink = TerminalFileLink(path: url, range: url.startIndex..<url.endIndex)
-        if let resolved = resolveExistingLink(bareLink) {
-            onOpenFileLink?(resolved, nil, nil)
+            let bareLink = TerminalFileLink(path: url, range: url.startIndex..<url.endIndex)
+            if let resolved = self.resolveExistingLink(bareLink) {
+                self.onOpenFileLink?(resolved, nil, nil)
+            }
         }
     }
 
@@ -692,8 +836,8 @@ final class HammertimeTerminalSurfaceView: AppTerminalView {
             return keys.contains(lowerKey) || keyCodes.contains(event.keyCode)
         }
         if mods == [.command, .shift] {
-            let keys: Set<String> = ["d", "o", "e", "f", "n", "p", "\\", "z"]
-            let keyCodes: Set<UInt16> = [2, 31, 14, 3, 45, 35, 42, 6]
+            let keys: Set<String> = ["d", "o", "e", "f", "n", "p", "\\", "z", "9"]
+            let keyCodes: Set<UInt16> = [2, 31, 14, 3, 45, 35, 42, 6, 25]
             return keys.contains(lowerKey) || keyCodes.contains(event.keyCode) || rawKey == f12Key
         }
         return false

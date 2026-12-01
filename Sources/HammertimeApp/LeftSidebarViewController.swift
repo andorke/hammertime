@@ -13,9 +13,20 @@ final class LeftSidebarViewController: NSViewController {
     var onSectionRatiosChanged: (([SidebarSection: Double]) -> Void)?
 
     var onSelectWorkspace: ((UUID) -> Void)?
+    var onToggleWorkspaceCollapse: ((UUID) -> Void)?
     var onCloseWorkspace: ((UUID) -> Void)?
+    var onNewTerminalInWorkspace: ((UUID) -> Void)?
+    var onNewWorktreeInWorkspace: ((UUID) -> Void)?
+    var onLaunchAgentInWorkspace: ((UUID, AgentPreset) -> Void)?
     var onFocusTerminalWork: ((UUID, UUID) -> Void)?
+    var onSplitTerminalWork: ((UUID, UUID) -> Void)?
     var onCloseTerminalWork: ((UUID, UUID) -> Void)?
+    var onRenameTerminalWork: ((UUID, UUID, String?) -> Void)?
+    var onPromoteTerminalToWorktree: ((UUID, UUID) -> Void)?
+    var onMergeTerminalWorktree: ((UUID, UUID) -> Void)?
+
+    let workspacePodsController = WorkspacePodsListViewController()
+    private let sidebarIsland = HTIslandView(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
 
     var onOpenDiff: ((URL, Bool) -> Void)?
     var onOpenFile: ((URL) -> Void)?
@@ -125,7 +136,18 @@ final class LeftSidebarViewController: NSViewController {
     private var terminalRows: [TerminalSidebarRow] = []
     private var collapsedTerminalTabIDs: Set<UUID> = []
     private var showAgentStatus: Bool = false
+    private static let collapsedGitSectionsKey = "hammertime.sidebar.collapsedGitSections"
+    private static let collapsedSidebarSectionsKey = "hammertime.sidebar.collapsedSidebarSections"
+
     private var gitRows: [GitSidebarRow] = []
+    private var collapsedGitSections: Set<GitSidebarSectionKind> = {
+        let raw = UserDefaults.standard.stringArray(forKey: LeftSidebarViewController.collapsedGitSectionsKey) ?? []
+        return Set(raw.compactMap { GitSidebarSectionKind(rawValue: $0) })
+    }()
+    private var collapsedSidebarSections: Set<SidebarSection> = {
+        let raw = UserDefaults.standard.stringArray(forKey: LeftSidebarViewController.collapsedSidebarSectionsKey) ?? []
+        return Set(raw.compactMap { SidebarSection(rawValue: $0)?.normalizedActiveSection })
+    }()
     private var currentGitStatus: GitRepositoryStatus?
     private var gitStashes: [GitStashEntry] = []
     private var isGitRemoteBusy = false
@@ -134,17 +156,15 @@ final class LeftSidebarViewController: NSViewController {
     private var isReloadingTables = false
     private var suppressNextClickAction: (tableID: ObjectIdentifier, row: Int)?
 
-    private let canonicalSectionOrder: [SidebarSection] = [.workspaces, .terminals, .git]
-    private var visibleSections: Set<SidebarSection> = Set(SidebarSection.allCases)
+    private let canonicalSectionOrder: [SidebarSection] = SidebarSection.activeCases
+    private var visibleSections: Set<SidebarSection> = Set(SidebarSection.activeCases)
     private var sectionHeightRatios: [SidebarSection: CGFloat] = [
-        .workspaces: 0.27,
-        .terminals: 0.27,
-        .git: 0.46,
+        .workspaces: 0.56,
+        .git: 0.44,
     ]
     private var visibleSectionWeights: [SidebarSection: CGFloat] = [
-        .workspaces: 0.27,
-        .terminals: 0.27,
-        .git: 0.46,
+        .workspaces: 0.56,
+        .git: 0.44,
     ]
     private var didApplyInitialSplitPositions = false
     private var isApplyingSplitLayout = false
@@ -153,11 +173,12 @@ final class LeftSidebarViewController: NSViewController {
     private var gitMinHeightConstraint: NSLayoutConstraint?
 
     override func loadView() {
-        view = HTFrostedView(frame: .zero)
+        let root = NSView(frame: .zero)
+        root.wantsLayer = true
+        view = root
 
         setupHeaderBar()
         setupWorkspacesSection()
-        setupTerminalsSection()
         setupGitSection()
 
         sectionsSplitView.isVertical = false
@@ -165,42 +186,46 @@ final class LeftSidebarViewController: NSViewController {
         sectionsSplitView.delegate = self
         sectionsSplitView.translatesAutoresizingMaskIntoConstraints = false
         sectionsSplitView.addArrangedSubview(workspacesSectionView)
-        sectionsSplitView.addArrangedSubview(terminalsSectionView)
         sectionsSplitView.addArrangedSubview(gitSectionView)
 
-        view.addSubview(headerBar)
-        view.addSubview(topDivider)
-        view.addSubview(sectionsSplitView)
+        sidebarIsland.addSubview(sectionsSplitView)
+        view.addSubview(sidebarIsland)
 
-        let wsMin = workspacesSectionView.heightAnchor.constraint(greaterThanOrEqualToConstant: 56)
+        let wsMin = workspacesSectionView.heightAnchor.constraint(
+            greaterThanOrEqualToConstant: collapsedSidebarSections.contains(.workspaces) ? 28 : 80
+        )
         wsMin.priority = NSLayoutConstraint.Priority(750)
-        let termMin = terminalsSectionView.heightAnchor.constraint(greaterThanOrEqualToConstant: 56)
-        termMin.priority = NSLayoutConstraint.Priority(750)
-        let gitMin = gitSectionView.heightAnchor.constraint(greaterThanOrEqualToConstant: 90)
+        let gitMin = gitSectionView.heightAnchor.constraint(
+            greaterThanOrEqualToConstant: collapsedSidebarSections.contains(.git) ? 28 : 90
+        )
         gitMin.priority = NSLayoutConstraint.Priority(750)
         workspacesMinHeightConstraint = wsMin
-        terminalsMinHeightConstraint = termMin
         gitMinHeightConstraint = gitMin
 
+        workspacesSectionView.setCollapsed(collapsedSidebarSections.contains(.workspaces), summary: nil)
+        gitSectionView.setCollapsed(collapsedSidebarSections.contains(.git), summary: nil)
+
         NSLayoutConstraint.activate([
-            headerBar.topAnchor.constraint(equalTo: view.topAnchor),
-            headerBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            headerBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            headerBar.heightAnchor.constraint(equalToConstant: HTDesignTokens.Metrics.titlebarHeight),
+            sidebarIsland.topAnchor.constraint(equalTo: view.topAnchor),
+            sidebarIsland.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
+            sidebarIsland.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+            sidebarIsland.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4),
 
-            topDivider.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            topDivider.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topDivider.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            sectionsSplitView.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-            sectionsSplitView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            sectionsSplitView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            sectionsSplitView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            sectionsSplitView.topAnchor.constraint(equalTo: sidebarIsland.topAnchor),
+            sectionsSplitView.leadingAnchor.constraint(equalTo: sidebarIsland.leadingAnchor),
+            sectionsSplitView.trailingAnchor.constraint(equalTo: sidebarIsland.trailingAnchor),
+            sectionsSplitView.bottomAnchor.constraint(equalTo: sidebarIsland.bottomAnchor),
 
             wsMin,
-            termMin,
             gitMin,
         ])
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        view.layer?.backgroundColor = HTColors.canvasFrame.resolvedCGColor(in: view)
+        sidebarIsland.refreshTheme()
+        workspacePodsController.refreshTheme()
     }
 
     override func viewDidLayout() {
@@ -218,10 +243,12 @@ final class LeftSidebarViewController: NSViewController {
         activeProjectID: UUID?,
         activeProjectName: String,
         gitStatus: GitRepositoryStatus?,
+        gitStatuses: [UUID: GitRepositoryStatus] = [:],
         branches: [String],
         stashes: [GitStashEntry] = [],
         isGitRemoteBusy: Bool = false,
-        showAgentStatus: Bool = false
+        showAgentStatus: Bool = false,
+        agents: [AgentPreset] = HammertimeConfig.defaultAgents
     ) {
         loadViewIfNeeded()
 
@@ -230,63 +257,25 @@ final class LeftSidebarViewController: NSViewController {
         self.activeProjectName = activeProjectName
         self.projectTitleLabel.stringValue = activeProjectName
 
-        let previousWorkspaceSnapshots = workspaceSnapshots
         self.workspaces = appState.workspaces
         self.activeWorkspaceID = appState.activeWorkspaceID
         self.activeWorkspaceRootURL = appState.activeWorkspace?.rootURL
-        let newWorkspaceSnapshots = appState.workspaces.map {
-            WorkspaceRowSnapshot(
-                id: $0.id,
-                name: $0.name,
-                rootPath: $0.rootURL.path,
-                isActive: $0.id == appState.activeWorkspaceID
-            )
-        }
-        workspaceSnapshots = newWorkspaceSnapshots
-
-        let previousTerminalRows = terminalRows
-        let previousShowAgentStatus = self.showAgentStatus
         self.terminalWorks = appState.allTerminalWorks()
         self.showAgentStatus = showAgentStatus
-        rebuildTerminalRows()
 
-        applyVisibleSections(appState.visibleSections)
+        let normalizedVisible = Set(appState.visibleSections.map(\.normalizedActiveSection))
+        applyVisibleSections(normalizedVisible.isEmpty ? Set(SidebarSection.activeCases) : normalizedVisible)
 
-        workspacesSectionView.setFocused(appState.focusedSection == .workspaces)
-        terminalsSectionView.setFocused(appState.focusedSection == .terminals)
-        gitSectionView.setFocused(appState.focusedSection == .git)
+        let normalizedFocus = appState.focusedSection?.normalizedActiveSection
+        workspacesSectionView.setFocused(normalizedFocus == .workspaces)
+        gitSectionView.setFocused(normalizedFocus == .git)
 
-        isReloadingTables = true
-        if newWorkspaceSnapshots != previousWorkspaceSnapshots {
-            workspacesTableView.reloadData()
-        }
-        if let activeID = activeWorkspaceID,
-           let row = workspaces.firstIndex(where: { $0.id == activeID }) {
-            if workspacesTableView.selectedRow != row {
-                workspacesTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
-        } else if workspacesTableView.selectedRow != -1 {
-            workspacesTableView.deselectAll(nil)
-        }
-
-        if terminalRows != previousTerminalRows || self.showAgentStatus != previousShowAgentStatus {
-            terminalsTableView.reloadData()
-        }
-        terminalsEmptyLabel.isHidden = !terminalWorks.isEmpty
-        if let activeTabID = appState.activeWorkspace?.activeTab?.id,
-           let row = terminalRows.firstIndex(where: {
-               if case .terminal(let item, _) = $0 {
-                   return item.tabID == activeTabID && item.workspaceID == activeWorkspaceID
-               }
-               return false
-           }) {
-            if terminalsTableView.selectedRow != row {
-                terminalsTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            }
-        } else if terminalsTableView.selectedRow != -1 {
-            terminalsTableView.deselectAll(nil)
-        }
-        isReloadingTables = false
+        workspacePodsController.update(
+            appState: appState,
+            gitStatuses: gitStatuses,
+            agents: agents,
+            showAgentStatus: showAgentStatus
+        )
 
         updateGitUI(
             rootURL: activeWorkspaceRootURL,
@@ -295,6 +284,7 @@ final class LeftSidebarViewController: NSViewController {
             stashes: stashes,
             isRemoteBusy: isGitRemoteBusy
         )
+        updateSidebarSectionCollapseVisuals()
     }
 
     private func rebuildTerminalRows() {
@@ -583,11 +573,53 @@ final class LeftSidebarViewController: NSViewController {
     }
 
     private func minHeight(for section: SidebarSection) -> CGFloat {
+        if collapsedSidebarSections.contains(section) {
+            return 28
+        }
         switch section {
         case .workspaces: return 56
         case .terminals: return 56
         case .git: return 90
         }
+    }
+
+    private func toggleSidebarSectionCollapsed(_ section: SidebarSection) {
+        if collapsedSidebarSections.contains(section) {
+            collapsedSidebarSections.remove(section)
+        } else {
+            collapsedSidebarSections.insert(section)
+        }
+        UserDefaults.standard.set(
+            collapsedSidebarSections.map(\.rawValue),
+            forKey: Self.collapsedSidebarSectionsKey
+        )
+        updateSidebarSectionCollapseVisuals()
+        applySectionDividerPositions()
+    }
+
+    private func updateSidebarSectionCollapseVisuals() {
+        let wsCollapsed = collapsedSidebarSections.contains(.workspaces)
+        let gitCollapsed = collapsedSidebarSections.contains(.git)
+
+        let wsSummary: String? = workspaces.isEmpty ? nil : "\(workspaces.count)"
+        let gitSummary: String? = {
+            guard let status = currentGitStatus else { return nil }
+            let changes = status.entries.count
+            let stashCount = gitStashes.count
+            if changes > 0 && stashCount > 0 {
+                return "\(changes) · \(stashCount) stash"
+            } else if changes > 0 {
+                return "\(changes)"
+            } else if stashCount > 0 {
+                return "\(stashCount) stash"
+            }
+            return status.branch.head
+        }()
+
+        workspacesSectionView.setCollapsed(wsCollapsed, summary: wsSummary)
+        gitSectionView.setCollapsed(gitCollapsed, summary: gitSummary)
+        workspacesMinHeightConstraint?.constant = wsCollapsed ? 28 : 80
+        gitMinHeightConstraint?.constant = gitCollapsed ? 28 : 90
     }
 
     private func sectionView(for section: SidebarSection) -> NSView {
@@ -602,6 +634,32 @@ final class LeftSidebarViewController: NSViewController {
         guard !visibleOrder.isEmpty else { return [:] }
         if visibleOrder.count == 1 {
             return [visibleOrder[0]: availableHeight]
+        }
+
+        let collapsedSet = visibleOrder.filter { collapsedSidebarSections.contains($0) }
+        let expandedOrder = visibleOrder.filter { !collapsedSidebarSections.contains($0) }
+
+        if !collapsedSet.isEmpty && !expandedOrder.isEmpty {
+            var heights: [SidebarSection: CGFloat] = [:]
+            let collapsedHeight: CGFloat = 28
+            for sec in collapsedSet {
+                heights[sec] = collapsedHeight
+            }
+            let remaining = max(0, availableHeight - collapsedHeight * CGFloat(collapsedSet.count))
+            let expandedWeights = expandedOrder.reduce(CGFloat(0)) { $0 + (visibleSectionWeights[$1] ?? sectionHeightRatios[$1] ?? 0.5) }
+            let safeExpandedSum = expandedWeights > 0.01 ? expandedWeights : CGFloat(expandedOrder.count)
+            var allocated: CGFloat = 0
+            for (idx, sec) in expandedOrder.enumerated() {
+                if idx == expandedOrder.count - 1 {
+                    heights[sec] = max(0, remaining - allocated)
+                } else {
+                    let w = expandedWeights > 0.01 ? (visibleSectionWeights[sec] ?? sectionHeightRatios[sec] ?? 0.5) : 1
+                    let h = max(minHeight(for: sec), floor(remaining * (w / safeExpandedSum)))
+                    heights[sec] = h
+                    allocated += h
+                }
+            }
+            return heights
         }
 
         let ratioSum = visibleOrder.reduce(CGFloat(0)) { $0 + (visibleSectionWeights[$1] ?? sectionHeightRatios[$1] ?? 0.33) }
@@ -659,22 +717,61 @@ final class LeftSidebarViewController: NSViewController {
         workspacesSectionView.onSectionClicked = { [weak self] in
             self?.onFocusSection?(.workspaces)
         }
+        workspacesSectionView.onToggleCollapse = { [weak self] in
+            self?.onFocusSection?(.workspaces)
+            self?.toggleSidebarSectionCollapsed(.workspaces)
+        }
 
-        configureSidebarTable(
-            workspacesTableView,
-            scrollView: workspacesScrollView,
-            columnID: "WorkspacesColumn",
-            rowHeight: 28,
-            action: #selector(workspacesTableClicked)
-        )
+        workspacePodsController.onSelectWorkspace = { [weak self] id in
+            self?.onFocusSection?(.workspaces)
+            self?.onSelectWorkspace?(id)
+        }
+        workspacePodsController.onToggleWorkspaceCollapse = { [weak self] id in
+            self?.onToggleWorkspaceCollapse?(id)
+        }
+        workspacePodsController.onCloseWorkspace = { [weak self] id in
+            self?.onCloseWorkspace?(id)
+        }
+        workspacePodsController.onNewTerminalInWorkspace = { [weak self] id in
+            self?.onNewTerminalInWorkspace?(id)
+        }
+        workspacePodsController.onLaunchAgentInWorkspace = { [weak self] id, preset in
+            self?.onLaunchAgentInWorkspace?(id, preset)
+        }
+        workspacePodsController.onNewWorktreeInWorkspace = { [weak self] id in
+            self?.onNewWorktreeInWorkspace?(id)
+        }
+        workspacePodsController.onFocusTerminalWork = { [weak self] wsID, tabID in
+            self?.onFocusSection?(.workspaces)
+            self?.onFocusTerminalWork?(wsID, tabID)
+        }
+        workspacePodsController.onSplitTerminalWork = { [weak self] wsID, tabID in
+            self?.onSplitTerminalWork?(wsID, tabID)
+        }
+        workspacePodsController.onCloseTerminalWork = { [weak self] wsID, tabID in
+            self?.onCloseTerminalWork?(wsID, tabID)
+        }
+        workspacePodsController.onRenameTerminalWork = { [weak self] wsID, tabID, name in
+            self?.onRenameTerminalWork?(wsID, tabID, name)
+        }
+        workspacePodsController.onPromoteTerminalToWorktree = { [weak self] wsID, tabID in
+            self?.onPromoteTerminalToWorktree?(wsID, tabID)
+        }
+        workspacePodsController.onMergeTerminalWorktree = { [weak self] wsID, tabID in
+            self?.onMergeTerminalWorktree?(wsID, tabID)
+        }
+
+        addChild(workspacePodsController)
+        let podsView = workspacePodsController.view
+        podsView.translatesAutoresizingMaskIntoConstraints = false
 
         let body = workspacesSectionView.contentView
-        body.addSubview(workspacesScrollView)
+        body.addSubview(podsView)
         NSLayoutConstraint.activate([
-            workspacesScrollView.topAnchor.constraint(equalTo: body.topAnchor),
-            workspacesScrollView.leadingAnchor.constraint(equalTo: body.leadingAnchor),
-            workspacesScrollView.trailingAnchor.constraint(equalTo: body.trailingAnchor),
-            workspacesScrollView.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+            podsView.topAnchor.constraint(equalTo: body.topAnchor),
+            podsView.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            podsView.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            podsView.bottomAnchor.constraint(equalTo: body.bottomAnchor),
         ])
     }
 
@@ -716,6 +813,10 @@ final class LeftSidebarViewController: NSViewController {
     private func setupGitSection() {
         gitSectionView.onSectionClicked = { [weak self] in
             self?.onFocusSection?(.git)
+        }
+        gitSectionView.onToggleCollapse = { [weak self] in
+            self?.onFocusSection?(.git)
+            self?.toggleSidebarSectionCollapsed(.git)
         }
         gitSectionView.onRefreshTheme = { [weak self] in
             guard let self else { return }
@@ -927,24 +1028,62 @@ final class LeftSidebarViewController: NSViewController {
         pullButton.normalTintColor = behind > 0 ? HTColors.accentBlue : nil
         pushButton.normalTintColor = ahead > 0 ? HTColors.accentBlue : nil
 
+        rebuildGitRows()
+        updateSidebarSectionCollapseVisuals()
+    }
+
+    private func toggleGitSection(_ kind: GitSidebarSectionKind) {
+        if collapsedGitSections.contains(kind) {
+            collapsedGitSections.remove(kind)
+        } else {
+            collapsedGitSections.insert(kind)
+        }
+        UserDefaults.standard.set(
+            collapsedGitSections.map(\.rawValue),
+            forKey: Self.collapsedGitSectionsKey
+        )
+        rebuildGitRows()
+    }
+
+    private func rebuildGitRows() {
+        guard let gitStatus = currentGitStatus else {
+            if !gitRows.isEmpty {
+                gitRows = []
+                isReloadingTables = true
+                gitTableView.reloadData()
+                isReloadingTables = false
+            }
+            updateCommitControls()
+            return
+        }
+
         var rows: [GitSidebarRow] = []
         let staged = gitStatus.stagedEntries
         let unstagedAndUntracked = gitStatus.entries.filter { $0.isUnstaged || $0.isUntracked }
 
         if !staged.isEmpty {
-            rows.append(.header("Staged (\(staged.count))"))
-            rows.append(contentsOf: staged.map { .entry($0, staged: true) })
+            let collapsed = collapsedGitSections.contains(.staged)
+            rows.append(.sectionHeader(kind: .staged, title: "Staged", count: staged.count, isCollapsed: collapsed))
+            if !collapsed {
+                rows.append(contentsOf: staged.map { .entry($0, staged: true) })
+            }
         }
         if !unstagedAndUntracked.isEmpty {
-            rows.append(.header("Changes (\(unstagedAndUntracked.count))"))
-            rows.append(contentsOf: unstagedAndUntracked.map { .entry($0, staged: false) })
+            let collapsed = collapsedGitSections.contains(.changes)
+            rows.append(.sectionHeader(kind: .changes, title: "Changes", count: unstagedAndUntracked.count, isCollapsed: collapsed))
+            if !collapsed {
+                rows.append(contentsOf: unstagedAndUntracked.map { .entry($0, staged: false) })
+            }
         }
         if rows.isEmpty {
-            rows.append(.header("Working tree clean"))
+            rows.append(.info("Working tree clean"))
         }
-        if !stashes.isEmpty {
-            rows.append(.header("Stashes (\(stashes.count))"))
-            rows.append(contentsOf: stashes.map { .stash($0) })
+        if !gitStashes.isEmpty {
+            let collapsed = collapsedGitSections.contains(.stashes)
+            rows.append(.sectionHeader(kind: .stashes, title: "Stashes", count: gitStashes.count, isCollapsed: collapsed))
+            if !collapsed {
+                rows.append(contentsOf: gitStashes.map { .stash($0) })
+            }
         }
 
         let rowsChanged = gitRows != rows
@@ -958,6 +1097,10 @@ final class LeftSidebarViewController: NSViewController {
     }
 
     @objc private func openProjectButtonTapped() {
+        presentProjectMenu(from: openProjectButton)
+    }
+
+    func presentProjectMenu(from anchorView: NSView) {
         let menu = NSMenu()
         menu.autoenablesItems = false
 
@@ -1017,8 +1160,8 @@ final class LeftSidebarViewController: NSViewController {
         deleteItem.isEnabled = projects.count > 1
         menu.addItem(deleteItem)
 
-        let anchor = NSPoint(x: 0, y: openProjectButton.bounds.height + 4)
-        menu.popUp(positioning: nil, at: anchor, in: openProjectButton)
+        let anchor = NSPoint(x: 0, y: anchorView.bounds.height + 4)
+        menu.popUp(positioning: nil, at: anchor, in: anchorView)
     }
 
     @objc private func projectMenuSelected(_ sender: NSMenuItem) {
@@ -1368,11 +1511,15 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         if tableView === gitTableView,
-           gitRows.indices.contains(row),
-           case .header = gitRows[row] {
-            let rowView = NSTableRowView()
-            rowView.selectionHighlightStyle = .none
-            return rowView
+           gitRows.indices.contains(row) {
+            switch gitRows[row] {
+            case .sectionHeader, .info:
+                let rowView = NSTableRowView()
+                rowView.selectionHighlightStyle = .none
+                return rowView
+            case .entry, .stash:
+                break
+            }
         }
         return HTRoundedSelectionRowView()
     }
@@ -1424,11 +1571,44 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
 
         guard gitRows.indices.contains(row) else { return nil }
         switch gitRows[row] {
-        case .header(let title):
+        case .sectionHeader(let kind, let title, let count, let isCollapsed):
             let id = NSUserInterfaceItemIdentifier("GitHeaderCell")
-            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? NSTableCellView)
-                ?? makeGitHeaderCell(identifier: id)
-            cell.textField?.stringValue = title
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SidebarGitHeaderCellView)
+                ?? SidebarGitHeaderCellView(identifier: id)
+            let actionSymbol: String?
+            let actionToolTip: String?
+            let onQuickAction: (() -> Void)?
+            switch kind {
+            case .changes:
+                actionSymbol = "plus"
+                actionToolTip = "Stage All Changes"
+                onQuickAction = { [weak self] in self?.onStageAll?() }
+            case .staged:
+                actionSymbol = "minus"
+                actionToolTip = "Unstage All Changes"
+                onQuickAction = { [weak self] in self?.onUnstageAll?() }
+            case .stashes:
+                actionSymbol = nil
+                actionToolTip = nil
+                onQuickAction = nil
+            }
+            cell.configureCollapsible(
+                title: "\(title) (\(count))",
+                isCollapsed: isCollapsed,
+                actionSymbol: actionSymbol,
+                actionToolTip: actionToolTip,
+                onToggle: { [weak self] in
+                    self?.onFocusSection?(.git)
+                    self?.toggleGitSection(kind)
+                },
+                onAction: onQuickAction
+            )
+            return cell
+        case .info(let title):
+            let id = NSUserInterfaceItemIdentifier("GitHeaderCell")
+            let cell = (tableView.makeView(withIdentifier: id, owner: self) as? SidebarGitHeaderCellView)
+                ?? SidebarGitHeaderCellView(identifier: id)
+            cell.configureInfo(title: title)
             return cell
         case .entry(let entry, let staged):
             let id = NSUserInterfaceItemIdentifier("GitEntryCell")
@@ -1456,7 +1636,12 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
         if tableView === gitTableView {
             guard gitRows.indices.contains(row) else { return false }
-            if case .header = gitRows[row] { return false }
+            switch gitRows[row] {
+            case .sectionHeader, .info:
+                return false
+            case .entry, .stash:
+                return true
+            }
         }
         return true
     }
@@ -1500,10 +1685,6 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
             let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
             onOpenDiff?(fileURL, staged)
         }
-    }
-
-    private func makeGitHeaderCell(identifier: NSUserInterfaceItemIdentifier) -> NSTableCellView {
-        SidebarGitHeaderCellView(identifier: identifier)
     }
 }
 
@@ -1587,6 +1768,7 @@ extension LeftSidebarViewController: NSSplitViewDelegate {
 
         let order = visibleSectionOrder
         guard order.count >= 2 else { return }
+        guard order.allSatisfy({ !collapsedSidebarSections.contains($0) }) else { return }
 
         let pairs = order.map { ($0, sectionView(for: $0)) }
         let totalVisibleHeight = pairs.reduce(CGFloat(0)) { $0 + $1.1.bounds.height }
@@ -1620,8 +1802,15 @@ private enum TerminalSidebarRow: Equatable {
     case subagent(parentTabID: UUID, workspaceID: UUID, subagent: AgentSubagentState)
 }
 
+private enum GitSidebarSectionKind: String, CaseIterable, Equatable {
+    case staged
+    case changes
+    case stashes
+}
+
 private enum GitSidebarRow: Equatable {
-    case header(String)
+    case sectionHeader(kind: GitSidebarSectionKind, title: String, count: Int, isCollapsed: Bool)
+    case info(String)
     case entry(GitStatusEntry, staged: Bool)
     case stash(GitStashEntry)
 }
@@ -1657,7 +1846,7 @@ extension LeftSidebarViewController: NSMenuDelegate {
         guard gitRows.indices.contains(row) else { return }
 
         switch gitRows[row] {
-        case .header:
+        case .sectionHeader, .info:
             return
         case .entry(let entry, let staged):
             guard let rootURL = activeWorkspaceRootURL else { return }
@@ -1771,20 +1960,66 @@ extension LeftSidebarViewController: NSMenuDelegate {
 
 @MainActor
 private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshable {
+    private let chevronView = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    private let actionButton = HTHoverButton(
+        symbolName: "plus",
+        iconSize: 10,
+        pointSize: 10,
+        weight: .medium,
+        cornerRadius: HTDesignTokens.Radius.xs
+    )
+
+    private var onToggle: (() -> Void)?
+    private var onAction: (() -> Void)?
+    private var isCollapsible = false
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+    private var labelLeadingWithChevron: NSLayoutConstraint?
+    private var labelLeadingWithoutChevron: NSLayoutConstraint?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         self.identifier = identifier
-        label.font = .systemFont(ofSize: 11, weight: .medium)
+        wantsLayer = true
+        layer?.cornerRadius = HTDesignTokens.Radius.xs
+
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.imageScaling = .scaleProportionallyDown
+
+        label.font = .systemFont(ofSize: 11, weight: .semibold)
         label.textColor = HTColors.textSecondary
+        label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
+
+        actionButton.target = self
+        actionButton.action = #selector(actionTapped)
+        actionButton.isHidden = true
+
+        addSubview(chevronView)
         addSubview(label)
+        addSubview(actionButton)
         textField = label
+
+        let withChevron = label.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 4)
+        let withoutChevron = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HTDesignTokens.Spacing.sm)
+        labelLeadingWithChevron = withChevron
+        labelLeadingWithoutChevron = withoutChevron
+
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HTDesignTokens.Spacing.sm),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -HTDesignTokens.Spacing.sm),
+            chevronView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+
+            withChevron,
+            label.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            actionButton.widthAnchor.constraint(equalToConstant: 18),
+            actionButton.heightAnchor.constraint(equalToConstant: 18),
         ])
     }
 
@@ -1793,8 +2028,114 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         fatalError("init(coder:) has not been implemented")
     }
 
+    func configureCollapsible(
+        title: String,
+        isCollapsed: Bool,
+        actionSymbol: String?,
+        actionToolTip: String?,
+        onToggle: @escaping () -> Void,
+        onAction: (() -> Void)?
+    ) {
+        self.isCollapsible = true
+        self.onToggle = onToggle
+        self.onAction = onAction
+
+        label.stringValue = title
+        chevronView.isHidden = false
+        chevronView.image = NSImage(
+            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.down",
+            accessibilityDescription: isCollapsed ? "Expand" : "Collapse"
+        )
+        labelLeadingWithoutChevron?.isActive = false
+        labelLeadingWithChevron?.isActive = true
+
+        if let actionSymbol, onAction != nil {
+            actionButton.image = NSImage(systemSymbolName: actionSymbol, accessibilityDescription: actionToolTip)
+            actionButton.toolTip = actionToolTip
+            actionButton.isHidden = !isHovered
+        } else {
+            actionButton.isHidden = true
+        }
+
+        refreshTheme()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func configureInfo(title: String) {
+        self.isCollapsible = false
+        self.onToggle = nil
+        self.onAction = nil
+        label.stringValue = title
+        chevronView.isHidden = true
+        actionButton.isHidden = true
+        labelLeadingWithChevron?.isActive = false
+        labelLeadingWithoutChevron?.isActive = true
+        isHovered = false
+        refreshTheme()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isCollapsible {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isCollapsible else { return }
+        isHovered = true
+        if onAction != nil {
+            actionButton.isHidden = false
+        }
+        refreshTheme()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        actionButton.isHidden = true
+        refreshTheme()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isCollapsible else {
+            super.mouseDown(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        if !actionButton.isHidden && actionButton.frame.contains(point) {
+            super.mouseDown(with: event)
+            return
+        }
+        onToggle?()
+    }
+
+    @objc private func actionTapped() {
+        onAction?()
+    }
+
     func refreshTheme() {
-        label.textColor = HTColors.textSecondary
+        label.textColor = isHovered ? HTColors.textPrimary : HTColors.textSecondary
+        chevronView.contentTintColor = isHovered ? HTColors.textPrimary : HTColors.textTertiary
+        layer?.backgroundColor = (isHovered && isCollapsible)
+            ? HTColors.rowHover.resolvedCGColor(in: self)
+            : NSColor.clear.cgColor
+        actionButton.refreshTheme()
     }
 }
 
@@ -1995,13 +2336,19 @@ private final class SidebarInputContainerView: NSView, HTThemeRefreshable {
 private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
     var onAddTapped: (() -> Void)?
     var onSectionClicked: (() -> Void)?
+    var onToggleCollapse: (() -> Void)?
     var onRefreshTheme: (() -> Void)?
 
     let contentView = NSView()
     private let headerView = NSView()
+    private let chevronView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
+    private let summaryLabel = NSTextField(labelWithString: "")
     private let addButton: HTHoverButton?
     private var isFocused = false
+    private var isCollapsed = false
+    private var isHeaderHovered = false
+    private var headerTrackingArea: NSTrackingArea?
 
     init(title: String, addSymbolName: String? = nil, addLucideName: String? = nil, addToolTip: String? = nil) {
         if addSymbolName != nil || addLucideName != nil {
@@ -2021,14 +2368,28 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
         super.init(frame: .zero)
         clipsToBounds = true
 
+        headerView.wantsLayer = true
         headerView.translatesAutoresizingMaskIntoConstraints = false
+
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.imageScaling = .scaleProportionallyDown
+        chevronView.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "Collapse")
+
         titleLabel.stringValue = title
         titleLabel.font = .systemFont(ofSize: 12, weight: .medium)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        summaryLabel.font = HTTypography.micro
+        summaryLabel.textColor = HTColors.textTertiary
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+        summaryLabel.isHidden = true
+
         contentView.translatesAutoresizingMaskIntoConstraints = false
 
+        headerView.addSubview(chevronView)
         headerView.addSubview(titleLabel)
+        headerView.addSubview(summaryLabel)
         if let addButton {
             addButton.target = self
             addButton.action = #selector(addClicked)
@@ -2044,8 +2405,16 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerView.heightAnchor.constraint(equalToConstant: 28),
 
-            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: HTDesignTokens.Spacing.sm),
+            chevronView.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 8),
+            chevronView.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+
+            titleLabel.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 5),
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            summaryLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
+            summaryLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             contentView.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -2059,7 +2428,12 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
                 addButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
                 addButton.widthAnchor.constraint(equalToConstant: 22),
                 addButton.heightAnchor.constraint(equalToConstant: 22),
+                summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: addButton.leadingAnchor, constant: -6),
             ])
+        } else {
+            constraints.append(
+                summaryLabel.trailingAnchor.constraint(lessThanOrEqualTo: headerView.trailingAnchor, constant: -8)
+            )
         }
 
         NSLayoutConstraint.activate(constraints)
@@ -2071,7 +2445,66 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
         fatalError("init(coder:) has not been implemented")
     }
 
+    func setCollapsed(_ collapsed: Bool, summary: String?) {
+        isCollapsed = collapsed
+        contentView.isHidden = collapsed
+        chevronView.image = NSImage(
+            systemSymbolName: collapsed ? "chevron.right" : "chevron.down",
+            accessibilityDescription: collapsed ? "Expand" : "Collapse"
+        )
+        if collapsed, let summary, !summary.isEmpty {
+            summaryLabel.stringValue = summary
+            summaryLabel.isHidden = false
+        } else {
+            summaryLabel.isHidden = true
+        }
+        applyFocusAppearance()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let headerTrackingArea {
+            headerView.removeTrackingArea(headerTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: headerView.bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        headerView.addTrackingArea(area)
+        headerTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHeaderHovered = true
+        applyFocusAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHeaderHovered = false
+        applyFocusAppearance()
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if onToggleCollapse != nil {
+            addCursorRect(headerView.frame, cursor: .pointingHand)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
+        let ptInHeader = headerView.convert(event.locationInWindow, from: nil)
+        if headerView.bounds.contains(ptInHeader) {
+            if let addButton, addButton.frame.contains(ptInHeader) {
+                super.mouseDown(with: event)
+                return
+            }
+            if let onToggleCollapse {
+                onToggleCollapse()
+                return
+            }
+        }
         onSectionClicked?()
         super.mouseDown(with: event)
     }
@@ -2093,7 +2526,12 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
     }
 
     private func applyFocusAppearance() {
-        titleLabel.textColor = isFocused ? HTColors.textPrimary : HTColors.textSecondary
+        titleLabel.textColor = (isFocused || isHeaderHovered) ? HTColors.textPrimary : HTColors.textSecondary
+        chevronView.contentTintColor = isHeaderHovered ? HTColors.textPrimary : HTColors.textTertiary
+        summaryLabel.textColor = HTColors.textTertiary
+        headerView.layer?.backgroundColor = (isHeaderHovered && onToggleCollapse != nil)
+            ? HTColors.rowHover.resolvedCGColor(in: headerView)
+            : NSColor.clear.cgColor
     }
 
     @objc private func addClicked() {

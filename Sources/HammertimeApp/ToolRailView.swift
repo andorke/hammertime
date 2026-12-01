@@ -11,6 +11,7 @@ final class ToolRailView: NSView {
     var onSearch: (() -> Void)?
 
     var onNewTerminal: (() -> Void)?
+    var onNewWorktree: (() -> Void)?
     var onLaunchAgent: ((AgentPreset) -> Void)?
     var onNewFile: (() -> Void)?
     var onOpenWorkspaceFolder: (() -> Void)?
@@ -40,17 +41,9 @@ final class ToolRailView: NSView {
         pointSize: 14,
         weight: .regular,
         cornerRadius: HTDesignTokens.Radius.s,
-        toolTip: "Workspaces"
+        toolTip: "Workspaces & Terminals (Cmd+2 / Opt+F12)"
     )
-    private let terminalsButton = HTHoverButton(
-        symbolName: "terminal",
-        lucideName: "terminal",
-        iconSize: 15,
-        pointSize: 14,
-        weight: .regular,
-        cornerRadius: HTDesignTokens.Radius.s,
-        toolTip: "Terminals (Cmd+2 / Opt+F12)"
-    )
+    private let workspacesAttentionBadge = NSTextField(labelWithString: "")
     private let gitButton = HTHoverButton(
         symbolName: "arrow.triangle.branch",
         lucideName: "git-branch",
@@ -108,8 +101,6 @@ final class ToolRailView: NSView {
         sidebarToggleButton.action = #selector(toggleSidebarTapped)
         workspacesButton.target = self
         workspacesButton.action = #selector(workspacesTapped)
-        terminalsButton.target = self
-        terminalsButton.action = #selector(terminalsTapped)
         gitButton.target = self
         gitButton.action = #selector(gitTapped)
         addButton.target = self
@@ -119,7 +110,22 @@ final class ToolRailView: NSView {
         searchButton.target = self
         searchButton.action = #selector(searchTapped)
 
-        let sidebarButtons = [sidebarToggleButton, workspacesButton, terminalsButton, gitButton]
+        workspacesAttentionBadge.translatesAutoresizingMaskIntoConstraints = false
+        workspacesAttentionBadge.font = HTTypography.micro
+        workspacesAttentionBadge.alignment = .center
+        workspacesAttentionBadge.wantsLayer = true
+        workspacesAttentionBadge.layer?.cornerRadius = 7
+        workspacesAttentionBadge.layer?.masksToBounds = true
+        workspacesAttentionBadge.isHidden = true
+        workspacesButton.addSubview(workspacesAttentionBadge)
+        NSLayoutConstraint.activate([
+            workspacesAttentionBadge.topAnchor.constraint(equalTo: workspacesButton.topAnchor, constant: 1),
+            workspacesAttentionBadge.trailingAnchor.constraint(equalTo: workspacesButton.trailingAnchor, constant: -1),
+            workspacesAttentionBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 14),
+            workspacesAttentionBadge.heightAnchor.constraint(equalToConstant: 14),
+        ])
+
+        let sidebarButtons = [sidebarToggleButton, workspacesButton, gitButton]
         let toolButtons = [addButton, projectButton, searchButton]
 
         for button in sidebarButtons {
@@ -164,7 +170,7 @@ final class ToolRailView: NSView {
             topDragView.topAnchor.constraint(equalTo: topAnchor),
             topDragView.leadingAnchor.constraint(equalTo: leadingAnchor),
             topDragView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            topDragView.heightAnchor.constraint(equalToConstant: HTDesignTokens.Metrics.titlebarHeight),
+            topDragView.heightAnchor.constraint(equalToConstant: 0),
 
             topDivider.topAnchor.constraint(equalTo: topDragView.bottomAnchor),
             topDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -172,10 +178,10 @@ final class ToolRailView: NSView {
 
             sectionDivider.widthAnchor.constraint(equalToConstant: 20),
 
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: HTDesignTokens.Metrics.titlebarHeight + 6),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 6),
             stack.centerXAnchor.constraint(equalTo: centerXAnchor),
 
-            separator.topAnchor.constraint(equalTo: topAnchor, constant: HTDesignTokens.Metrics.titlebarHeight),
+            separator.topAnchor.constraint(equalTo: topAnchor),
             separator.bottomAnchor.constraint(equalTo: bottomAnchor),
             separator.trailingAnchor.constraint(equalTo: trailingAnchor),
             separator.widthAnchor.constraint(equalToConstant: 1),
@@ -192,31 +198,33 @@ final class ToolRailView: NSView {
         visibleSections: Set<SidebarSection>,
         focusedSection: SidebarSection?,
         isProjectTreeActive: Bool,
-        agents: [AgentPreset] = HammertimeConfig.defaultAgents
+        agents: [AgentPreset] = HammertimeConfig.defaultAgents,
+        attentionCount: Int = 0
     ) {
         self.agents = agents.isEmpty ? HammertimeConfig.defaultAgents : agents
         self.isSidebarVisible = isSidebarVisible
         sidebarToggleButton.isActiveState = isSidebarVisible
 
-        if isSidebarVisible {
-            frostedTopBelowHeaderConstraint?.isActive = false
-            frostedTopFullConstraint?.isActive = true
-            topDivider.isHidden = true
-        } else {
-            frostedTopFullConstraint?.isActive = false
-            frostedTopBelowHeaderConstraint?.isActive = true
-            topDivider.isHidden = false
-        }
+        frostedTopBelowHeaderConstraint?.isActive = false
+        frostedTopFullConstraint?.isActive = true
+        topDivider.isHidden = true
         topDragView.refreshTheme()
 
-        let sectionAlpha: CGFloat = isSidebarVisible ? 1.0 : 0.45
+        let sectionAlpha: CGFloat = isSidebarVisible ? 1.0 : 0.6
         workspacesButton.alphaValue = sectionAlpha
-        terminalsButton.alphaValue = sectionAlpha
         gitButton.alphaValue = sectionAlpha
 
         workspacesButton.isActiveState = isSidebarVisible && visibleSections.contains(.workspaces)
-        terminalsButton.isActiveState = isSidebarVisible && visibleSections.contains(.terminals)
         gitButton.isActiveState = isSidebarVisible && visibleSections.contains(.git)
+
+        if !isSidebarVisible && attentionCount > 0 {
+            workspacesAttentionBadge.stringValue = attentionCount > 9 ? "9+" : "\(attentionCount)"
+            workspacesAttentionBadge.textColor = .white
+            workspacesAttentionBadge.layer?.backgroundColor = HTColors.signalAttention.resolvedCGColor(in: self)
+            workspacesAttentionBadge.isHidden = false
+        } else {
+            workspacesAttentionBadge.isHidden = true
+        }
 
         projectButton.isActiveState = isProjectTreeActive
         searchButton.isActiveState = false
@@ -232,6 +240,12 @@ final class ToolRailView: NSView {
         let termItem = NSMenuItem(title: "New Terminal", action: #selector(newTerminalTapped), keyEquivalent: "t")
         termItem.target = self
         menu.addItem(termItem)
+
+        if onNewWorktree != nil {
+            let worktreeItem = NSMenuItem(title: "New Worktree…", action: #selector(newWorktreeTapped), keyEquivalent: "")
+            worktreeItem.target = self
+            menu.addItem(worktreeItem)
+        }
 
         let agentRootItem = NSMenuItem(title: "Launch Agent", action: nil, keyEquivalent: "")
         let agentSubmenu = NSMenu(title: "Launch Agent")
@@ -268,6 +282,10 @@ final class ToolRailView: NSView {
 
     @objc private func newTerminalTapped() {
         onNewTerminal?()
+    }
+
+    @objc private func newWorktreeTapped() {
+        onNewWorktree?()
     }
 
     @objc private func launchAgentMenuTapped(_ sender: NSMenuItem) {
@@ -314,13 +332,15 @@ extension ToolRailView: HTThemeRefreshable {
         for button in [
             sidebarToggleButton,
             workspacesButton,
-            terminalsButton,
             gitButton,
             addButton,
             projectButton,
             searchButton,
         ] {
             button.refreshTheme()
+        }
+        if !workspacesAttentionBadge.isHidden {
+            workspacesAttentionBadge.layer?.backgroundColor = HTColors.signalAttention.resolvedCGColor(in: self)
         }
     }
 }

@@ -97,6 +97,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
     private var currentDiff: GitFileDiff?
     private var currentStaged: Bool = false
     private var currentIsUntracked: Bool = false
+    private var currentIsReadOnly: Bool = false
     private var currentFileComments: [InlineReviewComment] = []
     private var totalWorkspaceCommentCount: Int = 0
     private var availableTerminals: [DiffTerminalTarget] = []
@@ -301,6 +302,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
         diff: GitFileDiff?,
         staged: Bool,
         isUntracked: Bool,
+        isReadOnly: Bool = false,
         fileReviewComments: [InlineReviewComment],
         totalWorkspaceReviewCommentCount: Int,
         availableTerminals: [DiffTerminalTarget],
@@ -314,6 +316,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
             || currentDiff != diff
             || currentStaged != staged
             || currentIsUntracked != isUntracked
+            || currentIsReadOnly != isReadOnly
             || currentFileComments != fileReviewComments
 
         currentTabID = tabID
@@ -323,6 +326,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
         currentDiff = diff
         currentStaged = staged
         currentIsUntracked = isUntracked
+        currentIsReadOnly = isReadOnly
         currentFileComments = fileReviewComments
         totalWorkspaceCommentCount = totalWorkspaceReviewCommentCount
         self.availableTerminals = availableTerminals
@@ -424,6 +428,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
                 workspaceRootURL: currentWorkspaceRootURL,
                 staged: currentStaged,
                 isUntracked: currentIsUntracked,
+                isReadOnly: currentIsReadOnly,
                 viewMode: viewMode,
                 isSelected: index == selectedHunkIndex,
                 comments: commentsByHunk[index],
@@ -558,7 +563,7 @@ final class DiffContentView: NSView, HTThemeRefreshable {
     }
 
     private func updateReviewBar() {
-        let hasComments = totalWorkspaceCommentCount > 0
+        let hasComments = !currentIsReadOnly && totalWorkspaceCommentCount > 0
         reviewBar.isHidden = !hasComments
         reviewBarSeparator.isHidden = !hasComments
         reviewBarHeightConstraint?.constant = hasComments ? 32 : 0
@@ -727,6 +732,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
     private let workspaceRootURL: URL?
     private let staged: Bool
     private let isUntracked: Bool
+    private let isReadOnly: Bool
     private let viewMode: DiffViewMode
     private let sideBySideRows: [GitSideBySideRow]
     private let headerBar = NSView()
@@ -761,6 +767,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         workspaceRootURL: URL?,
         staged: Bool,
         isUntracked: Bool,
+        isReadOnly: Bool = false,
         viewMode: DiffViewMode,
         isSelected: Bool,
         comments: [InlineReviewComment],
@@ -780,6 +787,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         self.workspaceRootURL = workspaceRootURL
         self.staged = staged
         self.isUntracked = isUntracked
+        self.isReadOnly = isReadOnly
         self.viewMode = viewMode
         self.sideBySideRows = viewMode == .sideBySide ? hunk.sideBySideRows() : []
         self.isSelected = isSelected
@@ -814,7 +822,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         var trailingAnchorTarget = headerBar.trailingAnchor
         var trailingSpacing: CGFloat = -8
 
-        if !isUntracked {
+        if !isUntracked && !isReadOnly {
             if staged {
                 let unstageButton = HTPillButton(
                     title: "Unstage Hunk",
@@ -866,23 +874,25 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
             }
         }
 
-        let commentButton = HTPillButton(
-            title: "Comment",
-            fontSize: 11,
-            cornerRadius: HTDesignTokens.Radius.s,
-            horizontalPadding: 8,
-            verticalPadding: 2,
-            toolTip: "Add Review Comment on Selected Lines or Hunk"
-        )
-        commentButton.target = self
-        commentButton.action = #selector(commentTapped)
-        headerBar.addSubview(commentButton)
-        NSLayoutConstraint.activate([
-            commentButton.trailingAnchor.constraint(equalTo: trailingAnchorTarget, constant: trailingSpacing),
-            commentButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
-        ])
-        trailingAnchorTarget = commentButton.leadingAnchor
-        trailingSpacing = -6
+        if !isReadOnly {
+            let commentButton = HTPillButton(
+                title: "Comment",
+                fontSize: 11,
+                cornerRadius: HTDesignTokens.Radius.s,
+                horizontalPadding: 8,
+                verticalPadding: 2,
+                toolTip: "Add Review Comment on Selected Lines or Hunk"
+            )
+            commentButton.target = self
+            commentButton.action = #selector(commentTapped)
+            headerBar.addSubview(commentButton)
+            NSLayoutConstraint.activate([
+                commentButton.trailingAnchor.constraint(equalTo: trailingAnchorTarget, constant: trailingSpacing),
+                commentButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            ])
+            trailingAnchorTarget = commentButton.leadingAnchor
+            trailingSpacing = -6
+        }
 
         let bodyView = makeBodyView()
 
@@ -1412,13 +1422,15 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         sendItem.submenu = sendSubmenu
         menu.addItem(sendItem)
 
-        let addCommentItem = NSMenuItem(
-            title: "Add Review Comment...",
-            action: #selector(contextAddComment),
-            keyEquivalent: ""
-        )
-        addCommentItem.target = self
-        menu.addItem(addCommentItem)
+        if !isReadOnly {
+            let addCommentItem = NSMenuItem(
+                title: "Add Review Comment...",
+                action: #selector(contextAddComment),
+                keyEquivalent: ""
+            )
+            addCommentItem.target = self
+            menu.addItem(addCommentItem)
+        }
 
         menu.addItem(.separator())
 
@@ -1449,7 +1461,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         openFileItem.target = self
         menu.addItem(openFileItem)
 
-        if !isUntracked {
+        if !isUntracked && !isReadOnly {
             menu.addItem(.separator())
             if staged {
                 let unstageItem = NSMenuItem(
