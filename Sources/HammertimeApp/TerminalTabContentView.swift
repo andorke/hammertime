@@ -97,14 +97,19 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     private var leafHosts: [UUID: TerminalLeafHost] = [:]
     private let isolationHeaderBar = NSView()
     private let isolationChip = HTIsolationChipView(mode: .local)
+    private let statusDot = HTStatusDotView(status: .idle)
+    private let statusDescriptionLabel = NSTextField(labelWithString: "")
+    private let statusSeparatorLabel = NSTextField(labelWithString: "·")
     private let isolationDetailLabel = NSTextField(labelWithString: "")
-    private let promoteButton = HTPillButton(title: "→ В Worktree", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Move local session and uncommitted changes into an isolated Git Worktree")
+    private let isolationActionsStack = NSStackView()
+    private let promoteButton = HTPillButton(title: "→ В Worktree", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Перенести сессию и незакоммиченные изменения в изолированный Git Worktree на основе папки текущего терминала")
     private let mergeWorktreeButton = HTPillButton(title: "Squash & Merge", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Squash & merge this worktree back into its base branch")
     private let headerDivider = HTHairlineView(orientation: .horizontal)
     private let splitHostContainer = NSView()
     private var headerHeightConstraint: NSLayoutConstraint?
     private var showsIsolationHeader = true
     private var lastIsolationMode: TerminalIsolationMode = .local
+    private var lastStatusSeverity: TerminalBadgeSeverity = .idle
     private var lastHasGitRepo = false
     private var renderedSplitRoot: TerminalSplitNode?
     private var activeLeafIDValue: UUID?
@@ -129,10 +134,28 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         headerDivider.translatesAutoresizingMaskIntoConstraints = false
         splitHostContainer.translatesAutoresizingMaskIntoConstraints = false
 
+        statusDescriptionLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusDescriptionLabel.font = HTTypography.caption
+        statusDescriptionLabel.lineBreakMode = .byTruncatingTail
+        statusDescriptionLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        statusDescriptionLabel.setContentCompressionResistancePriority(NSLayoutConstraint.Priority(400), for: .horizontal)
+
+        statusSeparatorLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusSeparatorLabel.font = HTTypography.caption
+        statusSeparatorLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusSeparatorLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         isolationDetailLabel.translatesAutoresizingMaskIntoConstraints = false
         isolationDetailLabel.font = HTTypography.monoCaption
         isolationDetailLabel.lineBreakMode = .byTruncatingMiddle
         isolationDetailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        isolationActionsStack.orientation = .horizontal
+        isolationActionsStack.alignment = .centerY
+        isolationActionsStack.spacing = 6
+        isolationActionsStack.translatesAutoresizingMaskIntoConstraints = false
+        isolationActionsStack.setContentHuggingPriority(.required, for: .horizontal)
+        isolationActionsStack.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         promoteButton.target = self
         promoteButton.action = #selector(promoteToWorktreeTapped)
@@ -142,10 +165,15 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         mergeWorktreeButton.action = #selector(mergeWorktreeTapped)
         mergeWorktreeButton.isHidden = true
 
+        isolationActionsStack.addArrangedSubview(promoteButton)
+        isolationActionsStack.addArrangedSubview(mergeWorktreeButton)
+
         isolationHeaderBar.addSubview(isolationChip)
+        isolationHeaderBar.addSubview(statusDot)
+        isolationHeaderBar.addSubview(statusDescriptionLabel)
+        isolationHeaderBar.addSubview(statusSeparatorLabel)
         isolationHeaderBar.addSubview(isolationDetailLabel)
-        isolationHeaderBar.addSubview(promoteButton)
-        isolationHeaderBar.addSubview(mergeWorktreeButton)
+        isolationHeaderBar.addSubview(isolationActionsStack)
 
         addSubview(isolationHeaderBar)
         addSubview(headerDivider)
@@ -163,16 +191,23 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             isolationChip.leadingAnchor.constraint(equalTo: isolationHeaderBar.leadingAnchor, constant: 8),
             isolationChip.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
 
-            isolationDetailLabel.leadingAnchor.constraint(equalTo: isolationChip.trailingAnchor, constant: 8),
+            statusDot.leadingAnchor.constraint(equalTo: isolationChip.trailingAnchor, constant: 8),
+            statusDot.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            statusDescriptionLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 5),
+            statusDescriptionLabel.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+            statusDescriptionLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
+
+            statusSeparatorLabel.leadingAnchor.constraint(equalTo: statusDescriptionLabel.trailingAnchor, constant: 6),
+            statusSeparatorLabel.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+
+            isolationDetailLabel.leadingAnchor.constraint(equalTo: statusSeparatorLabel.trailingAnchor, constant: 6),
             isolationDetailLabel.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
 
-            mergeWorktreeButton.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
-            mergeWorktreeButton.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
+            isolationActionsStack.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
+            isolationActionsStack.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
 
-            promoteButton.trailingAnchor.constraint(equalTo: isolationHeaderBar.trailingAnchor, constant: -8),
-            promoteButton.centerYAnchor.constraint(equalTo: isolationHeaderBar.centerYAnchor),
-
-            isolationDetailLabel.trailingAnchor.constraint(lessThanOrEqualTo: promoteButton.leadingAnchor, constant: -8),
+            isolationDetailLabel.trailingAnchor.constraint(lessThanOrEqualTo: isolationActionsStack.leadingAnchor, constant: -8),
 
             headerDivider.topAnchor.constraint(equalTo: isolationHeaderBar.bottomAnchor),
             headerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -203,8 +238,24 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
 
     func refreshTheme() {
         isolationHeaderBar.layer?.backgroundColor = HTColors.islandSurface.resolvedCGColor(in: isolationHeaderBar)
-        isolationDetailLabel.textColor = HTColors.textSecondary
+        isolationDetailLabel.textColor = HTColors.textTertiary
+        statusSeparatorLabel.textColor = HTColors.textTertiary
+        applyStatusColor()
+        statusDot.refreshTheme()
         isolationChip.refreshTheme()
+    }
+
+    private func applyStatusColor() {
+        switch lastStatusSeverity {
+        case .error:
+            statusDescriptionLabel.textColor = HTColors.signalError
+        case .attention:
+            statusDescriptionLabel.textColor = HTColors.signalAttention
+        case .working:
+            statusDescriptionLabel.textColor = HTColors.signalLive
+        case .done, .idle:
+            statusDescriptionLabel.textColor = HTColors.textSecondary
+        }
     }
 
     @available(*, unavailable)
@@ -286,6 +337,22 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         self.isActiveSurface = isActive
         self.lastIsolationMode = session.isolationMode
         self.lastHasGitRepo = isGitRepository
+
+        let presentation = TerminalSmartTitleResolver.resolve(
+            session: session,
+            workspaceName: repositoryRoot?.lastPathComponent
+        )
+        lastStatusSeverity = presentation.severity
+        switch presentation.severity {
+        case .error: statusDot.status = .error
+        case .attention: statusDot.status = .attention
+        case .working: statusDot.status = .running
+        case .done, .idle: statusDot.status = .idle
+        }
+        let statusText = presentation.tickerText ?? "Ждёт команду"
+        statusDescriptionLabel.stringValue = statusText
+        statusDescriptionLabel.toolTip = statusText
+        applyStatusColor()
 
         switch session.isolationMode {
         case .worktree(let meta):

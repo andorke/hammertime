@@ -629,7 +629,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             return
         }
 
-        let clampedTabLimit = max(0, min(editable.tabLimit, 100))
+        let clampedTabLimit = max(0, editable.tabLimit)
         globalConfig.theme = editable.theme
         globalConfig.editorFontName = editable.editorFontName
         globalConfig.editorFontSize = editable.editorFontSize
@@ -2186,6 +2186,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let workspaceID = resolveWorkspaceID(forFileURL: fileURL, sessionID: sessionID) else {
             return .failure("no workspace available")
         }
+        appState.stageLayoutMode = .terminal
         appState.selectWorkspace(id: workspaceID)
         appState.updateWorkspace(id: workspaceID) { context in
             _ = context.openFile(fileURL, line: line, column: column)
@@ -2202,6 +2203,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         guard let workspaceID = resolveWorkspaceID(forFileURL: fileURL, sessionID: sessionID) else {
             return .failure("no workspace available")
         }
+        appState.stageLayoutMode = .terminal
         appState.selectWorkspace(id: workspaceID)
         var createdTab: MainTabItem?
         appState.updateWorkspace(id: workspaceID) { context in
@@ -2357,6 +2359,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             if !FileManager.default.fileExists(atPath: targetURL.path) {
                 try Data().write(to: targetURL)
             }
+            appState.stageLayoutMode = .terminal
             appState.updateActiveWorkspace { context in
                 context.openFile(targetURL)
             }
@@ -2395,6 +2398,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             if appState.activeWorkspace == nil, let parent = filesToOpen.first?.deletingLastPathComponent() {
                 _ = openOrSelectWorkspace(parent, openDefaultTreeIfEmpty: false)
             }
+            appState.stageLayoutMode = .terminal
             appState.updateActiveWorkspace { context in
                 for fileURL in filesToOpen {
                     context.openFile(fileURL)
@@ -2829,6 +2833,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if appState.activeWorkspace == nil {
             _ = openOrSelectWorkspace(FileManager.default.homeDirectoryForCurrentUser, openDefaultTreeIfEmpty: false)
         }
+        appState.stageLayoutMode = .terminal
         appState.updateActiveWorkspace { context in
             _ = context.openProjectTree()
         }
@@ -2845,6 +2850,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func splitActiveMainGroup(axis: TerminalSplitAxis) {
         guard let workspace = appState.activeWorkspace else { return }
+        appState.stageLayoutMode = .terminal
         appState.updateActiveWorkspace { context in
             _ = context.splitGroup(id: workspace.activeGroupID, axis: axis)
         }
@@ -2932,7 +2938,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func applyBroadcastSettingsUpdate(_ editable: HammertimeConfigWriter.EditableSettings) {
-        let clampedTabLimit = max(0, min(editable.tabLimit, 100))
+        let clampedTabLimit = max(0, editable.tabLimit)
         globalConfig.theme = editable.theme
         globalConfig.editorFontName = editable.editorFontName
         globalConfig.editorFontSize = editable.editorFontSize
@@ -3007,6 +3013,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if appState.activeWorkspace == nil {
             _ = openOrSelectWorkspace(standardized.deletingLastPathComponent(), openDefaultTreeIfEmpty: false)
         }
+        appState.stageLayoutMode = .terminal
         appState.updateActiveWorkspace { context in
             context.openFile(standardized)
         }
@@ -3554,6 +3561,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         leftController.onOpenDiff = { [weak self] url, staged in
             guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            self.appState.stageLayoutMode = .terminal
             var createdTab: MainTabItem?
             self.appState.updateActiveWorkspace { context in
                 createdTab = context.openDiff(url, staged: staged)
@@ -3563,11 +3571,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.loadDiff(for: createdTab, in: wsID)
             }
         }
+        leftController.onOpenDiffInSplit = { [weak self] url, staged in
+            guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            self.appState.stageLayoutMode = .terminal
+            var createdTab: MainTabItem?
+            self.appState.updateActiveWorkspace { context in
+                let newGroupID = context.splitGroup(id: context.activeGroupID, axis: .vertical)
+                createdTab = context.openDiff(url, staged: staged, inGroup: newGroupID)
+            }
+            self.syncUI()
+            if let createdTab {
+                self.loadDiff(for: createdTab, in: wsID)
+            }
+        }
         leftController.onOpenFile = { [weak self] url in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 context.openFile(url)
             }
-            self?.syncUI()
+            self.syncUI()
         }
         leftController.openTerminalTargetsProvider = { [weak self] in
             guard let workspace = self?.appState.activeWorkspace else { return [] }
@@ -3664,6 +3687,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainAreaController.onCloseTab = { [weak self] groupID, tabID in
             self?.closeTab(groupID: groupID, tabID: tabID)
         }
+        mainAreaController.onCloseOtherTabs = { [weak self] groupID, keepingTabID in
+            guard let self,
+                  let group = self.appState.activeWorkspace?.mainPaneRoot.group(for: groupID) else {
+                return
+            }
+            let others = group.tabs.map(\.id).filter { $0 != keepingTabID }
+            for otherID in others {
+                self.closeTab(groupID: groupID, tabID: otherID)
+            }
+        }
         mainAreaController.onMoveTab = { [weak self] tabID, sourceGroupID, targetGroupID, targetIndex in
             guard let self else { return }
             self.appState.updateActiveWorkspace { context in
@@ -3672,16 +3705,46 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self.syncUI()
         }
         mainAreaController.onSplitGroup = { [weak self] groupID, axis in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 _ = context.splitGroup(id: groupID, axis: axis)
             }
-            self?.syncUI()
+            self.syncUI()
+        }
+        mainAreaController.onSplitTab = { [weak self] groupID, tabID, axis in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
+                _ = context.splitTabIntoNewGroup(tabID: tabID, fromGroup: groupID, axis: axis)
+            }
+            self.syncUI()
         }
         mainAreaController.onNewFile = { [weak self] in
             self?.promptNewFile()
         }
         mainAreaController.onNewTerminal = { [weak self] in
             self?.addTerminalSession()
+        }
+        mainAreaController.onOpenProjectTree = { [weak self] groupID in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
+                _ = context.openProjectTree(inGroup: groupID)
+            }
+            self.syncUI()
+        }
+        mainAreaController.onOpenDiff = { [weak self] groupID, url, staged in
+            guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            self.appState.stageLayoutMode = .terminal
+            var createdTab: MainTabItem?
+            self.appState.updateActiveWorkspace { context in
+                createdTab = context.openDiff(url, staged: staged, inGroup: groupID)
+            }
+            self.syncUI()
+            if let createdTab {
+                self.loadDiff(for: createdTab, in: wsID)
+            }
         }
         mainAreaController.onLaunchAgent = { [weak self] preset in
             self?.launchAgent(preset)
@@ -3693,10 +3756,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.showQuickOpen()
         }
         mainAreaController.onOpenFile = { [weak self] url in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 context.openFile(url)
             }
-            self?.syncUI()
+            self.syncUI()
         }
         mainAreaController.onOpenInTerminal = { [weak self] directoryURL in
             self?.addTerminalSession(workingDirectory: directoryURL)
@@ -3778,10 +3843,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.applyHunk(diff: diff, hunkIndex: hunkIndex, cached: false, reverse: true)
         }
         mainAreaController.onOpenFileAtLine = { [weak self] url, line in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 context.openFile(url, line: line, column: 1)
             }
-            self?.syncUI()
+            self.syncUI()
         }
         mainAreaController.onAddReviewComment = { [weak self] comment in
             self?.appState.updateActiveWorkspace { context in
@@ -3844,17 +3911,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.closeTerminalLeaf(tabID: tabID, leafID: leafID, requireConfirmation: processAlive)
         }
         mainAreaController.onTerminalOpenFileLink = { [weak self] url, line, column in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 context.openFile(url, line: line, column: column)
             }
-            self?.syncUI()
+            self.syncUI()
         }
 
         quickOpenController.onSelectFile = { [weak self] url in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 context.openFile(url)
             }
-            self?.syncUI()
+            self.syncUI()
         }
         quickOpenController.onClose = { [weak self] in
             self?.quickOpenIndexTask?.cancel()
@@ -3862,10 +3933,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         findInFilesController.onSelectMatch = { [weak self] match in
-            self?.appState.updateActiveWorkspace { context in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
                 context.openFile(match.url, line: match.line, column: match.column)
             }
-            self?.syncUI()
+            self.syncUI()
         }
 
         commandPaletteController.onSelectAction = { [weak self] action in

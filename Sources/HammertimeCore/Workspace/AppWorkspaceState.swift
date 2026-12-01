@@ -471,7 +471,7 @@ public struct WorkspaceContext: Identifiable, Sendable {
         agentTracker: AgentChangeTracker = AgentChangeTracker(),
         reviewComments: [InlineReviewComment] = [],
         lastFocusedTerminalTabID: UUID? = nil,
-        tabLimit: Int = 10
+        tabLimit: Int = 0
     ) {
         let normalizedRoot = rootURL.standardizedFileURL
         self.id = id
@@ -653,6 +653,48 @@ public struct WorkspaceContext: Identifiable, Sendable {
         )
         activeGroupID = newGroupID
         return newGroupID
+    }
+
+    /// Moves an existing tab into a newly created split group alongside `groupID`.
+    /// When the source group contains only that tab, creates an empty adjacent split group instead.
+    @discardableResult
+    public mutating func splitTabIntoNewGroup(
+        tabID: UUID,
+        fromGroup groupID: UUID? = nil,
+        axis: TerminalSplitAxis,
+        ratio: Double = 0.5
+    ) -> UUID? {
+        let targetGroupID = resolvedGroupID(groupID)
+        guard let group = mainPaneRoot.group(for: targetGroupID),
+              let tab = group.tabs.first(where: { $0.id == tabID }) else {
+            return nil
+        }
+
+        if group.tabs.count <= 1 {
+            return splitGroup(id: targetGroupID, axis: axis, newTab: nil, ratio: ratio)
+        }
+
+        let newGroupID = mainPaneRoot.splitGroup(
+            id: targetGroupID,
+            axis: axis,
+            newTab: nil,
+            ratio: ratio
+        )
+        let moved = mainPaneRoot.moveTab(
+            id: tab.id,
+            from: targetGroupID,
+            to: newGroupID,
+            at: 0,
+            tabLimit: tabLimit
+        )
+        if moved {
+            activeGroupID = newGroupID
+            if case .terminal = tab.kind {
+                lastFocusedTerminalTabID = tab.id
+            }
+            return newGroupID
+        }
+        return nil
     }
 
     public mutating func applyExternalFileChange(at url: URL) -> ExternalReloadAction {

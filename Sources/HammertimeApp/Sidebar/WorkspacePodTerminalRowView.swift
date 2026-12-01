@@ -27,15 +27,15 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
     private let mainRowContainer = NSView()
     private let topLineStack = NSStackView()
     private let statusDot = HTStatusDotView(status: .idle)
-    private let titleLabel = NSTextField(labelWithString: "")
+    private let titleLabel = TerminalRowPassthroughLabel(labelText: "")
     private let isolationSlot = NSStackView()
     private let isolationChip = HTIsolationChipView(mode: .local)
     private let subagentChevronButton = HTHoverButton(symbolName: "chevron.right", iconSize: 10, pointSize: 10, cornerRadius: 4, toolTip: "Toggle Subagents")
     private let splitButton = HTHoverButton(symbolName: "rectangle.split.2x1", iconSize: 11, pointSize: 11, cornerRadius: 4, toolTip: "Open Side-by-Side (Split)")
     private let closeButton = HTHoverButton(symbolName: "xmark", iconSize: 10, pointSize: 10, cornerRadius: 4, toolTip: "Close Terminal")
 
-    private let tickerLabel = NSTextField(labelWithString: "")
-    private let metaLabel = NSTextField(labelWithString: "")
+    private let tickerLabel = TerminalRowPassthroughLabel(labelText: "")
+    private let metaLabel = TerminalRowPassthroughLabel(labelText: "")
     private let subagentsStack = NSStackView()
 
     private var currentModel: WorkspacePodTerminalRowModel?
@@ -168,7 +168,6 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
 
         // Layer 1: primary title
         titleLabel.stringValue = model.presentation.primaryTitle
-        titleLabel.toolTip = model.presentation.primaryTitle
 
         // Isolation chip slot (for Worktree Orchestrator)
         if let isoMode = model.isolationChipMode {
@@ -184,7 +183,6 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         // Layer 2: live ticker
         if let ticker = model.presentation.tickerText, !ticker.isEmpty {
             tickerLabel.stringValue = "   \(ticker)"
-            tickerLabel.toolTip = ticker
             tickerLabel.isHidden = false
         } else {
             tickerLabel.isHidden = true
@@ -193,11 +191,19 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         // Layer 3: compact context metadata
         if let meta = model.presentation.contextMeta, !meta.isEmpty {
             metaLabel.stringValue = "   \(meta)"
-            metaLabel.toolTip = meta
             metaLabel.isHidden = false
         } else {
             metaLabel.isHidden = true
         }
+
+        var tooltipLines = [model.presentation.primaryTitle]
+        if let ticker = model.presentation.tickerText, !ticker.isEmpty {
+            tooltipLines.append(ticker)
+        }
+        if let meta = model.presentation.contextMeta, !meta.isEmpty {
+            tooltipLines.append(meta)
+        }
+        toolTip = tooltipLines.joined(separator: "\n")
 
         // Subagents
         let subagents = model.showAgentStatus ? model.work.session.agentState.subagents : []
@@ -418,4 +424,20 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
 
         metaLabel.textColor = HTColors.textTertiary
     }
+}
+
+@MainActor
+private final class TerminalRowPassthroughLabel: NSTextField {
+    convenience init(labelText: String) {
+        self.init(frame: .zero)
+        stringValue = labelText
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        isEditable = false
+        isSelectable = false
+        usesSingleLineMode = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

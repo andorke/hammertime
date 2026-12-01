@@ -1954,10 +1954,10 @@ struct HammertimeCoreTests {
 
     // MARK: - Tab Limit, LRU Eviction & Tab Move Tests
 
-    @Test("HammertimeConfig parses tab_limit with default, zero unlimited, and clamping")
+    @Test("HammertimeConfig parses tab_limit with unlimited default, negative clamping, and arbitrary positive limits")
     func hammertimeConfigTabLimitParsing() {
         let defaultConfig = HammertimeConfig()
-        #expect(defaultConfig.tabLimit == 10)
+        #expect(defaultConfig.tabLimit == 0)
 
         let parsed = HammertimeConfigLoader.parse("tab_limit = 15\n")
         #expect(parsed.tabLimit == 15)
@@ -1968,8 +1968,40 @@ struct HammertimeCoreTests {
         let negative = HammertimeConfigLoader.parse("tab_limit = -5\n")
         #expect(negative.tabLimit == 0)
 
-        let capped = HammertimeConfigLoader.parse("tab_limit = 250\n")
-        #expect(capped.tabLimit == 100)
+        let large = HammertimeConfigLoader.parse("tab_limit = 250\n")
+        #expect(large.tabLimit == 250)
+    }
+
+    @Test("WorkspaceContext defaults to unlimited tabs and splits a tab into an adjacent group")
+    func workspaceContextUnlimitedTabsAndSplitTab() {
+        let root = URL(fileURLWithPath: "/tmp/unlimited-tabs-test")
+        var context = WorkspaceContext(rootURL: root)
+        #expect(context.tabLimit == 0)
+
+        let firstGroupID = context.activeGroupID
+        let termTab = context.openTerminal(TerminalSession(title: "zsh", workingDirectory: root))
+        for i in 1...15 {
+            _ = context.openFile(root.appendingPathComponent("File\(i).swift"))
+        }
+        for i in 1...10 {
+            _ = context.openDiff(root.appendingPathComponent("Diff\(i).swift"), staged: false)
+        }
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.count == 26)
+
+        // Move a diff tab into a new right split while terminal and remaining tabs stay in the first group
+        let diffTab = context.openDiff(root.appendingPathComponent("Diff1.swift"), staged: false)
+        let splitGroupID = context.splitTabIntoNewGroup(tabID: diffTab.id, fromGroup: firstGroupID, axis: .vertical)
+        #expect(splitGroupID != nil)
+        #expect(context.activeGroupID == splitGroupID)
+        #expect(context.mainPaneRoot.group(for: splitGroupID!)?.tabs.map(\.id) == [diffTab.id])
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.contains(where: { $0.id == termTab.id }) == true)
+        #expect(context.mainPaneRoot.group(for: firstGroupID)?.tabs.contains(where: { $0.id == diffTab.id }) == false)
+
+        // Splitting a single-tab group opens an empty adjacent group without closing the source tab
+        let thirdGroupID = context.splitTabIntoNewGroup(tabID: diffTab.id, fromGroup: splitGroupID!, axis: .horizontal)
+        #expect(thirdGroupID != nil)
+        #expect(context.mainPaneRoot.group(for: splitGroupID!)?.tabs.map(\.id) == [diffTab.id])
+        #expect(context.mainPaneRoot.group(for: thirdGroupID!)?.tabs.isEmpty == true)
     }
 
     @Test("WorkspaceContext enforces LRU tab limit while protecting active, dirty, terminal, and projectTree tabs")

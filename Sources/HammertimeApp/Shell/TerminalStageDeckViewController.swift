@@ -374,6 +374,7 @@ private final class DeckTerminalSlotView: HTIslandView {
     private let headerView = NSView()
     private let statusDot = HTStatusDotView(status: .idle)
     private let titleLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
     private let workspaceLabel = NSTextField(labelWithString: "")
     private let isolationChip = HTIsolationChipView(mode: .local)
     private let promoteButton = HTPillButton(title: "→ WT", fontSize: 10, cornerRadius: 4, horizontalPadding: 5, verticalPadding: 1, toolTip: "Move local session to isolated Git Worktree")
@@ -382,6 +383,7 @@ private final class DeckTerminalSlotView: HTIslandView {
     private let terminalHost = NSView()
 
     private var isFocusedSlot = false
+    private var currentSeverity: TerminalBadgeSeverity = .idle
 
     init(workspaceID: UUID, tabID: UUID, terminalView: TerminalTabContentView) {
         self.workspaceID = workspaceID
@@ -399,11 +401,17 @@ private final class DeckTerminalSlotView: HTIslandView {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = HTTypography.bodyMedium
         titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = HTTypography.caption
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         workspaceLabel.translatesAutoresizingMaskIntoConstraints = false
         workspaceLabel.font = HTTypography.micro
         workspaceLabel.lineBreakMode = .byTruncatingTail
+        workspaceLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         isolationChip.isHidden = true
 
@@ -416,6 +424,7 @@ private final class DeckTerminalSlotView: HTIslandView {
 
         headerView.addSubview(statusDot)
         headerView.addSubview(titleLabel)
+        headerView.addSubview(statusLabel)
         headerView.addSubview(workspaceLabel)
         headerView.addSubview(isolationChip)
         headerView.addSubview(promoteButton)
@@ -445,7 +454,10 @@ private final class DeckTerminalSlotView: HTIslandView {
             titleLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 6),
             titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
-            workspaceLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
+            statusLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 6),
+            statusLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            workspaceLabel.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 6),
             workspaceLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             expandButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -6),
@@ -485,6 +497,7 @@ private final class DeckTerminalSlotView: HTIslandView {
         canPromoteToWorktree: Bool
     ) {
         isFocusedSlot = isFocused
+        currentSeverity = presentation.severity
         switch presentation.severity {
         case .error: statusDot.status = .error
         case .attention: statusDot.status = .attention
@@ -492,6 +505,14 @@ private final class DeckTerminalSlotView: HTIslandView {
         case .done, .idle: statusDot.status = .idle
         }
         titleLabel.stringValue = presentation.primaryTitle
+        if let ticker = presentation.tickerText, !ticker.isEmpty {
+            statusLabel.stringValue = "· \(ticker)"
+            statusLabel.toolTip = ticker
+            statusLabel.isHidden = false
+        } else {
+            statusLabel.stringValue = ""
+            statusLabel.isHidden = true
+        }
         workspaceLabel.stringValue = workspaceName
 
         if let isolationMode {
@@ -533,6 +554,12 @@ private final class DeckTerminalSlotView: HTIslandView {
         super.refreshTheme()
         headerView.layer?.backgroundColor = HTColors.islandSurface.resolvedCGColor(in: headerView)
         titleLabel.textColor = HTColors.textPrimary
+        switch currentSeverity {
+        case .error: statusLabel.textColor = HTColors.signalError
+        case .attention: statusLabel.textColor = HTColors.signalAttention
+        case .working: statusLabel.textColor = HTColors.signalLive
+        case .done, .idle: statusLabel.textColor = HTColors.textSecondary
+        }
         workspaceLabel.textColor = HTColors.textTertiary
         statusDot.refreshTheme()
         isolationChip.refreshTheme()

@@ -15,7 +15,7 @@ public enum HammertimeConfigWriter: Sendable {
             editorFontName: String = "SFMono-Regular",
             editorFontSize: Double = 13,
             tabWidth: Int = 4,
-            tabLimit: Int = 10,
+            tabLimit: Int = 0,
             formatOnSave: Bool = true,
             enableAgentControl: Bool = false
         ) {

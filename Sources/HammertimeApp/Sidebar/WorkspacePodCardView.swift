@@ -31,9 +31,9 @@ final class WorkspacePodCardView: HTIslandView {
 
     private let rootStack = NSStackView()
     private let headerContainer = NSView()
-    private let folderIconView = NSImageView()
-    private let nameLabel = NSTextField(labelWithString: "")
-    private let branchLabel = NSTextField(labelWithString: "")
+    private let folderIconView = PodPassthroughImageView()
+    private let nameLabel = PodPassthroughLabel(labelText: "")
+    private let branchLabel = PodPassthroughLabel(labelText: "")
 
     private let chipsStack = NSStackView()
     private let hoverActionsStack = NSStackView()
@@ -212,11 +212,10 @@ final class WorkspacePodCardView: HTIslandView {
         folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
 
         nameLabel.stringValue = model.name
-        nameLabel.toolTip = model.rootPath
+        headerContainer.toolTip = model.rootPath
 
         if let branch = model.branchName, !branch.isEmpty {
             branchLabel.stringValue = " \(branch) "
-            branchLabel.toolTip = branch
             branchLabel.isHidden = false
         } else {
             branchLabel.isHidden = true
@@ -490,4 +489,25 @@ final class WorkspacePodCardView: HTIslandView {
             row.refreshTheme()
         }
     }
+}
+
+@MainActor
+private final class PodPassthroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class PodPassthroughLabel: NSTextField {
+    convenience init(labelText: String) {
+        self.init(frame: .zero)
+        stringValue = labelText
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        isEditable = false
+        isSelectable = false
+        usesSingleLineMode = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

@@ -404,7 +404,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         tabLimitField.widthAnchor.constraint(equalToConstant: 54).isActive = true
 
         tabLimitStepper.minValue = 0
-        tabLimitStepper.maxValue = 100
+        tabLimitStepper.maxValue = 999
         tabLimitStepper.increment = 1
         tabLimitStepper.valueWraps = false
         tabLimitStepper.target = self
@@ -718,9 +718,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             }
 
             // Tab limit
-            let clampedLimit = max(0, min(100, settings.tabLimit))
+            let clampedLimit = max(0, settings.tabLimit)
             tabLimitField.stringValue = String(clampedLimit)
-            tabLimitStepper.integerValue = clampedLimit
+            tabLimitStepper.integerValue = min(999, clampedLimit)
             tabLimitUnitLabel.stringValue = clampedLimit == 0 ? "Unlimited" : (clampedLimit == 1 ? "tab" : "tabs")
 
             // Format on save
@@ -1080,7 +1080,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
     @objc private func tabLimitStepperChanged() {
         guard !isSyncingControls else { return }
-        let value = max(0, min(100, tabLimitStepper.integerValue))
+        let value = max(0, tabLimitStepper.integerValue)
         tabLimitField.stringValue = String(value)
         tabLimitUnitLabel.stringValue = value == 0 ? "Unlimited" : (value == 1 ? "tab" : "tabs")
         if state.editableSettings.tabLimit != value {
@@ -1097,9 +1097,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
     private func commitTabLimitText() {
         let parsed = Int(tabLimitField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
             ?? state.editableSettings.tabLimit
-        let clamped = max(0, min(100, parsed))
+        let clamped = max(0, parsed)
         tabLimitField.stringValue = String(clamped)
-        tabLimitStepper.integerValue = clamped
+        tabLimitStepper.integerValue = min(999, clamped)
         tabLimitUnitLabel.stringValue = clamped == 0 ? "Unlimited" : (clamped == 1 ? "tab" : "tabs")
         if state.editableSettings.tabLimit != clamped {
             state.editableSettings.tabLimit = clamped

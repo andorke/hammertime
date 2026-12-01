@@ -148,7 +148,7 @@ public struct HammertimeConfig: Sendable, Equatable {
         editorFontName: String = "SFMono-Regular",
         editorFontSize: Double = 13,
         tabWidth: Int = 4,
-        tabLimit: Int = 10,
+        tabLimit: Int = 0,
         leftSidebarWidth: Double = 250,
         rightTerminalWidth: Double = 420,
         ignoredDirectories: [String] = [".DS_Store", ".build", ".git", ".swiftpm", "node_modules"],
@@ -165,7 +165,7 @@ public struct HammertimeConfig: Sendable, Equatable {
         self.editorFontName = editorFontName
         self.editorFontSize = editorFontSize
         self.tabWidth = tabWidth
-        self.tabLimit = max(0, min(tabLimit, 100))
+        self.tabLimit = max(0, tabLimit)
         self.leftSidebarWidth = leftSidebarWidth
         self.rightTerminalWidth = rightTerminalWidth
         self.ignoredDirectories = ignoredDirectories
@@ -708,7 +708,7 @@ public enum HammertimeConfigLoader {
             }
         case "tablimit":
             if let num = parseInt(rawValue) {
-                config.tabLimit = max(0, min(num, 100))
+                config.tabLimit = max(0, num)
             }
         case "leftsidebarwidth":
             if let num = parseDouble(rawValue), num >= 120, num <= 1000 {

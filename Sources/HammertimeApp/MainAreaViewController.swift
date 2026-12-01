@@ -7,10 +7,14 @@ final class MainAreaViewController: NSViewController {
     var onActivateGroup: ((UUID) -> Void)?
     var onSelectTab: ((UUID, UUID) -> Void)?
     var onCloseTab: ((UUID, UUID) -> Void)?
+    var onCloseOtherTabs: ((UUID, UUID) -> Void)?
     var onMoveTab: ((UUID, UUID, UUID, Int?) -> Void)?
     var onSplitGroup: ((UUID, TerminalSplitAxis) -> Void)?
+    var onSplitTab: ((UUID, UUID, TerminalSplitAxis) -> Void)?
     var onNewFile: (() -> Void)?
     var onNewTerminal: (() -> Void)?
+    var onOpenProjectTree: ((UUID) -> Void)?
+    var onOpenDiff: ((UUID, URL, Bool) -> Void)?
     var onLaunchAgent: ((AgentPreset) -> Void)?
     var onOpenWorkspaceFolder: (() -> Void)?
     var onQuickOpen: (() -> Void)?
@@ -335,6 +339,9 @@ final class MainAreaViewController: NSViewController {
                 needsTrafficLightsClearance: !appState.isSidebarVisible && group.id == topLeftGroupID,
                 agentTouchedPaths: touchedSet,
                 agents: agents,
+                workspaceRootURL: workspace.rootURL,
+                workspaceName: workspace.name,
+                gitStatus: gitStatus,
                 contentViewsByTabID: contentViewsByTabID
             )
         }
@@ -581,17 +588,29 @@ final class MainAreaViewController: NSViewController {
         controller.onCloseTab = { [weak self] gID, tID in
             self?.onCloseTab?(gID, tID)
         }
+        controller.onCloseOtherTabs = { [weak self] gID, tID in
+            self?.onCloseOtherTabs?(gID, tID)
+        }
         controller.onMoveTab = { [weak self] tabID, sourceGroupID, targetGroupID, targetIndex in
             self?.onMoveTab?(tabID, sourceGroupID, targetGroupID, targetIndex)
         }
         controller.onSplitGroup = { [weak self] gID, axis in
             self?.onSplitGroup?(gID, axis)
         }
+        controller.onSplitTab = { [weak self] gID, tID, axis in
+            self?.onSplitTab?(gID, tID, axis)
+        }
         controller.onNewFile = { [weak self] in
             self?.onNewFile?()
         }
         controller.onNewTerminal = { [weak self] in
             self?.onNewTerminal?()
+        }
+        controller.onOpenProjectTree = { [weak self] gID in
+            self?.onOpenProjectTree?(gID)
+        }
+        controller.onOpenDiff = { [weak self] gID, url, staged in
+            self?.onOpenDiff?(gID, url, staged)
         }
         controller.onLaunchAgent = { [weak self] preset in
             self?.onLaunchAgent?(preset)
@@ -802,10 +821,14 @@ final class MainTabGroupViewController: NSViewController {
     var onActivateGroup: ((UUID) -> Void)?
     var onSelectTab: ((UUID, UUID) -> Void)?
     var onCloseTab: ((UUID, UUID) -> Void)?
+    var onCloseOtherTabs: ((UUID, UUID) -> Void)?
     var onMoveTab: ((UUID, UUID, UUID, Int?) -> Void)?
     var onSplitGroup: ((UUID, TerminalSplitAxis) -> Void)?
+    var onSplitTab: ((UUID, UUID, TerminalSplitAxis) -> Void)?
     var onNewFile: (() -> Void)?
     var onNewTerminal: (() -> Void)?
+    var onOpenProjectTree: ((UUID) -> Void)?
+    var onOpenDiff: ((UUID, URL, Bool) -> Void)?
     var onLaunchAgent: ((AgentPreset) -> Void)?
     var onOpenFolder: (() -> Void)?
     var onQuickOpen: (() -> Void)?
@@ -858,6 +881,10 @@ final class MainTabGroupViewController: NSViewController {
     private var renderedPillStates: [TabPillState] = []
     private var resolvedFilePathCache: [URL: String] = [:]
     private var agents: [AgentPreset] = HammertimeConfig.defaultAgents
+    private var workspaceRootURL: URL?
+    private var workspaceName: String?
+    private var gitStatus: GitRepositoryStatus?
+    private var currentTabCount = 0
     private var isActiveGroupState = false
     private var showActiveGroupBorderState = false
     private var lastActiveTabID: UUID?
@@ -867,7 +894,7 @@ final class MainTabGroupViewController: NSViewController {
             case projectTree
             case file(URL?)
             case diff(staged: Bool)
-            case terminal(activity: TerminalActivityState)
+            case terminal(activity: TerminalActivityState, statusText: String?)
         }
 
         let tabID: UUID
@@ -943,11 +970,18 @@ final class MainTabGroupViewController: NSViewController {
         needsTrafficLightsClearance: Bool,
         agentTouchedPaths: Set<String>,
         agents: [AgentPreset],
+        workspaceRootURL: URL?,
+        workspaceName: String?,
+        gitStatus: GitRepositoryStatus?,
         contentViewsByTabID: [UUID: NSView]
     ) {
         loadViewIfNeeded()
 
         self.agents = agents.isEmpty ? HammertimeConfig.defaultAgents : agents
+        self.workspaceRootURL = workspaceRootURL
+        self.workspaceName = workspaceName
+        self.gitStatus = gitStatus
+        self.currentTabCount = group.tabs.count
         isActiveGroupState = isActiveGroup
         showActiveGroupBorderState = showActiveGroupBorder
         applyGroupAppearance()
@@ -1141,7 +1175,12 @@ final class MainTabGroupViewController: NSViewController {
                 kindTag = .file(tab.fileURL)
             case .terminal(let session):
                 isAgentBadge = session.initialCommand != nil
-                kindTag = .terminal(activity: session.activity)
+                let presentation = TerminalSmartTitleResolver.resolve(
+                    session: session,
+                    branchName: gitStatus?.branch.head,
+                    workspaceName: workspaceName
+                )
+                kindTag = .terminal(activity: session.activity, statusText: presentation.tickerText)
             case .diff(let staged):
                 isAgentBadge = false
                 kindTag = .diff(staged: staged)
@@ -1184,9 +1223,23 @@ final class MainTabGroupViewController: NSViewController {
         let orderChanged = previousOrder != desiredOrder
 
         for (index, (tab, state)) in zip(tabs, desiredStates).enumerated() {
+            let statusTooltip: String?
+            if case .terminal(_, let statusText) = state.kind {
+                statusTooltip = statusText
+            } else {
+                statusTooltip = nil
+            }
+            let canCloseOthers = tabs.count > 1
+
             let pill: MainTabPillView
             if let existing = pillViewsByTabID[tab.id] {
-                existing.update(tab: tab, isActive: state.isActive, isAgent: state.isAgent)
+                existing.update(
+                    tab: tab,
+                    isActive: state.isActive,
+                    isAgent: state.isAgent,
+                    statusTooltip: statusTooltip,
+                    canCloseOthers: canCloseOthers
+                )
                 pill = existing
             } else {
                 let created = MainTabPillView(
@@ -1194,6 +1247,8 @@ final class MainTabGroupViewController: NSViewController {
                     groupID: groupID,
                     isActive: state.isActive,
                     isAgent: state.isAgent,
+                    statusTooltip: statusTooltip,
+                    canCloseOthers: canCloseOthers,
                     onSelect: { [weak self] in
                         guard let self else { return }
                         self.onActivateGroup?(self.groupID)
@@ -1202,6 +1257,14 @@ final class MainTabGroupViewController: NSViewController {
                     onClose: { [weak self] in
                         guard let self else { return }
                         self.onCloseTab?(self.groupID, tab.id)
+                    },
+                    onCloseOthers: { [weak self] in
+                        guard let self else { return }
+                        self.onCloseOtherTabs?(self.groupID, tab.id)
+                    },
+                    onSplitTab: { [weak self] axis in
+                        guard let self else { return }
+                        self.onSplitTab?(self.groupID, tab.id, axis)
                     }
                 )
                 pillViewsByTabID[tab.id] = created
@@ -1224,6 +1287,7 @@ final class MainTabGroupViewController: NSViewController {
 
         renderedPillStates = desiredStates
 
+        tabsDocView.layoutSubtreeIfNeeded()
         let newWidth = tabsDocView.fittingSize.width
         let widthChanged = abs((tabsScrollPreferredWidthConstraint?.constant ?? 0) - newWidth) > 0.5
         if widthChanged {
@@ -1359,6 +1423,7 @@ final class MainTabGroupViewController: NSViewController {
     @objc private func addTabButtonTapped() {
         onActivateGroup?(groupID)
         let menu = NSMenu()
+        menu.autoenablesItems = false
 
         let termItem = NSMenuItem(title: "New Terminal", action: #selector(newTerminalTapped), keyEquivalent: "t")
         termItem.target = self
@@ -1367,6 +1432,44 @@ final class MainTabGroupViewController: NSViewController {
         let newFileItem = NSMenuItem(title: "New File...", action: #selector(newFileTapped), keyEquivalent: "n")
         newFileItem.target = self
         menu.addItem(newFileItem)
+
+        let quickOpenItem = NSMenuItem(title: "Open File...", action: #selector(quickOpenTapped), keyEquivalent: "")
+        quickOpenItem.target = self
+        menu.addItem(quickOpenItem)
+
+        let filesTreeItem = NSMenuItem(title: "Files", action: #selector(openProjectTreeTapped), keyEquivalent: "")
+        filesTreeItem.target = self
+        menu.addItem(filesTreeItem)
+
+        if let rootURL = workspaceRootURL, let gitStatus {
+            let diffEntries: [(entry: GitStatusEntry, staged: Bool)] =
+                gitStatus.entries.filter { $0.isUnstaged || $0.isUntracked }.map { ($0, false) }
+                + gitStatus.stagedEntries.map { ($0, true) }
+
+            let diffRootItem = NSMenuItem(title: "Open Git Diff", action: nil, keyEquivalent: "")
+            let diffSubmenu = NSMenu(title: "Open Git Diff")
+            diffSubmenu.autoenablesItems = false
+            if diffEntries.isEmpty {
+                let emptyItem = NSMenuItem(title: "No Git Changes", action: nil, keyEquivalent: "")
+                emptyItem.isEnabled = false
+                diffSubmenu.addItem(emptyItem)
+            } else {
+                for item in diffEntries.prefix(30) {
+                    let suffix = item.staged ? " (Staged)" : ""
+                    let fileURL = rootURL.appendingPathComponent(item.entry.path).standardizedFileURL
+                    let menuItem = NSMenuItem(
+                        title: "\(item.entry.path)\(suffix)",
+                        action: #selector(openDiffFromMenuTapped(_:)),
+                        keyEquivalent: ""
+                    )
+                    menuItem.target = self
+                    menuItem.representedObject = AddTabDiffPayload(fileURL: fileURL, staged: item.staged)
+                    diffSubmenu.addItem(menuItem)
+                }
+            }
+            diffRootItem.submenu = diffSubmenu
+            menu.addItem(diffRootItem)
+        }
 
         let agentRootItem = NSMenuItem(title: "Launch Agent", action: nil, keyEquivalent: "")
         let agentSubmenu = NSMenu(title: "Launch Agent")
@@ -1383,8 +1486,31 @@ final class MainTabGroupViewController: NSViewController {
         agentRootItem.submenu = agentSubmenu
         menu.addItem(agentRootItem)
 
+        menu.addItem(.separator())
+
+        let splitRightItem = NSMenuItem(title: "Split Pane Right", action: #selector(splitRightTapped), keyEquivalent: "")
+        splitRightItem.target = self
+        menu.addItem(splitRightItem)
+
+        let splitDownItem = NSMenuItem(title: "Split Pane Down", action: #selector(splitDownTapped), keyEquivalent: "")
+        splitDownItem.target = self
+        menu.addItem(splitDownItem)
+
         let anchor = NSPoint(x: 0, y: addTabButton.bounds.height + 4)
         menu.popUp(positioning: nil, at: anchor, in: addTabButton)
+    }
+
+    @objc private func quickOpenTapped() {
+        onQuickOpen?()
+    }
+
+    @objc private func openProjectTreeTapped() {
+        onOpenProjectTree?(groupID)
+    }
+
+    @objc private func openDiffFromMenuTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? AddTabDiffPayload else { return }
+        onOpenDiff?(groupID, payload.fileURL, payload.staged)
     }
 
     @objc private func newFileTapped() {
@@ -1518,6 +1644,16 @@ private final class NonHitTestableLabel: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+private final class AddTabDiffPayload: NSObject {
+    let fileURL: URL
+    let staged: Bool
+
+    init(fileURL: URL, staged: Bool) {
+        self.fileURL = fileURL
+        self.staged = staged
+    }
+}
+
 @MainActor
 private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefreshable {
     let tabID: UUID
@@ -1525,6 +1661,8 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
     private var tab: MainTabItem
     private var isActive: Bool
     private var isAgent: Bool
+    private var statusTooltip: String?
+    private var canCloseOthers: Bool
     private var isHovered = false
     private var hoverTrackingArea: NSTrackingArea?
     private var mouseDownLocation: NSPoint?
@@ -1547,6 +1685,8 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
     private var agentCenterYConstraint: NSLayoutConstraint?
     private let onSelect: () -> Void
     private let onClose: () -> Void
+    private let onCloseOthers: () -> Void
+    private let onSplitTab: (TerminalSplitAxis) -> Void
 
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -1557,16 +1697,24 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         groupID: UUID,
         isActive: Bool,
         isAgent: Bool,
+        statusTooltip: String?,
+        canCloseOthers: Bool,
         onSelect: @escaping () -> Void,
-        onClose: @escaping () -> Void
+        onClose: @escaping () -> Void,
+        onCloseOthers: @escaping () -> Void,
+        onSplitTab: @escaping (TerminalSplitAxis) -> Void
     ) {
         self.tabID = tab.id
         self.groupID = groupID
         self.tab = tab
         self.isActive = isActive
         self.isAgent = isAgent
+        self.statusTooltip = statusTooltip
+        self.canCloseOthers = canCloseOthers
         self.onSelect = onSelect
         self.onClose = onClose
+        self.onCloseOthers = onCloseOthers
+        self.onSplitTab = onSplitTab
         super.init(frame: .zero)
 
         wantsLayer = true
@@ -1578,6 +1726,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
 
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         agentBadge.font = .systemFont(ofSize: 9.5, weight: .semibold)
         agentBadge.wantsLayer = true
@@ -1605,6 +1754,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
 
         NSLayoutConstraint.activate([
             heightAnchor.constraint(equalToConstant: HTDesignTokens.Metrics.tabPillHeight),
+            widthAnchor.constraint(lessThanOrEqualToConstant: 240),
             kindIcon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: HTDesignTokens.Spacing.s),
             kindIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
             kindIcon.widthAnchor.constraint(equalToConstant: 13),
@@ -1622,10 +1772,18 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         applyState()
     }
 
-    func update(tab: MainTabItem, isActive: Bool, isAgent: Bool) {
+    func update(
+        tab: MainTabItem,
+        isActive: Bool,
+        isAgent: Bool,
+        statusTooltip: String?,
+        canCloseOthers: Bool
+    ) {
         self.tab = tab
         self.isActive = isActive
         self.isAgent = isAgent
+        self.statusTooltip = statusTooltip
+        self.canCloseOthers = canCloseOthers
         applyState()
     }
 
@@ -1644,6 +1802,14 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         titleLabel.font = .systemFont(ofSize: 12.5, weight: isActive ? .medium : .regular)
         titleLabel.textColor = isActive ? HTColors.textPrimary : HTColors.textSecondary
 
+        if let statusTooltip, !statusTooltip.isEmpty {
+            toolTip = "\(tab.title) — \(statusTooltip)"
+        } else if let path = tab.fileURL?.path {
+            toolTip = path
+        } else {
+            toolTip = tab.title
+        }
+
         agentBadge.isHidden = !isAgent
         agentBadge.textColor = HTColors.accentBlue
         agentLeadingConstraint?.isActive = isAgent
@@ -1655,6 +1821,60 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         closeButton.hoverBackgroundColor = HTColors.pillHover
 
         applyAppearance(agentBadge: agentBadge)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let splitRightItem = NSMenuItem(
+            title: "Split Right with This Tab",
+            action: #selector(contextSplitRightTapped),
+            keyEquivalent: ""
+        )
+        splitRightItem.target = self
+        menu.addItem(splitRightItem)
+
+        let splitDownItem = NSMenuItem(
+            title: "Split Down with This Tab",
+            action: #selector(contextSplitDownTapped),
+            keyEquivalent: ""
+        )
+        splitDownItem.target = self
+        menu.addItem(splitDownItem)
+
+        menu.addItem(.separator())
+
+        let closeItem = NSMenuItem(
+            title: "Close Tab",
+            action: #selector(closeTapped),
+            keyEquivalent: ""
+        )
+        closeItem.target = self
+        menu.addItem(closeItem)
+
+        let closeOthersItem = NSMenuItem(
+            title: "Close Other Tabs",
+            action: #selector(contextCloseOthersTapped),
+            keyEquivalent: ""
+        )
+        closeOthersItem.target = self
+        closeOthersItem.isEnabled = canCloseOthers
+        menu.addItem(closeOthersItem)
+
+        return menu
+    }
+
+    @objc private func contextSplitRightTapped() {
+        onSplitTab(.vertical)
+    }
+
+    @objc private func contextSplitDownTapped() {
+        onSplitTab(.horizontal)
+    }
+
+    @objc private func contextCloseOthersTapped() {
+        onCloseOthers()
     }
 
     @available(*, unavailable)

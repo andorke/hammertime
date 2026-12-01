@@ -315,12 +315,6 @@ final class GitLogBranchesViewController: NSViewController, NSOutlineViewDataSou
     @objc private func outlineClicked() {
         let row = outlineView.clickedRow
         guard row >= 0, let node = outlineView.item(atRow: row) as? OutlineNode else { return }
-        handleActivation(node: node, forcedMode: nil)
-    }
-
-    @objc private func outlineDoubleClicked() {
-        let row = outlineView.clickedRow
-        guard row >= 0, let node = outlineView.item(atRow: row) as? OutlineNode else { return }
         switch node.kind {
         case .section, .folder:
             if outlineView.isItemExpanded(node) {
@@ -328,6 +322,17 @@ final class GitLogBranchesViewController: NSViewController, NSOutlineViewDataSou
             } else {
                 outlineView.expandItem(node)
             }
+        case .head, .branch:
+            handleActivation(node: node, forcedMode: nil)
+        }
+    }
+
+    @objc private func outlineDoubleClicked() {
+        let row = outlineView.clickedRow
+        guard row >= 0, let node = outlineView.item(atRow: row) as? OutlineNode else { return }
+        switch node.kind {
+        case .section, .folder:
+            break
         case .head, .branch:
             handleActivation(node: node, forcedMode: .navigate)
         }

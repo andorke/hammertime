@@ -64,6 +64,13 @@ public struct WorkspacePodStatusSummary: Sendable, Equatable {
 }
 
 public enum TerminalSmartTitleResolver {
+    private enum InferredAgentCue {
+        case working
+        case attention
+        case error
+        case ready
+    }
+
     private static let genericTitles: Set<String> = [
         "terminal",
         "zsh",
@@ -80,6 +87,33 @@ public enum TerminalSmartTitleResolver {
         "aider",
         "shell",
     ]
+
+    private static let shellProcesses: Set<String> = [
+        "zsh",
+        "-zsh",
+        "bash",
+        "-bash",
+        "fish",
+        "-fish",
+        "sh",
+        "-sh",
+        "login",
+        "shell",
+        "terminal",
+    ]
+
+    private static let agentKeywords: [String] = [
+        "agy",
+        "antigravity",
+        "claude",
+        "codex",
+        "opencode",
+        "aider",
+    ]
+
+    private static let spinnerCharacters: Set<Character> = Set("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⠐⠂⠄⠠⏳⟳")
+    private static let readyCharacters: Set<Character> = Set("✓✔✅")
+    private static let errorCharacters: Set<Character> = Set("✗✖✕❌")
 
     private static let defaultBranches: Set<String> = [
         "main",
@@ -104,7 +138,19 @@ public enum TerminalSmartTitleResolver {
             case .running:
                 return .working
             case .idle:
-                return .idle
+                if let exitCode = session.lastExitCode, exitCode != 0 {
+                    return .error
+                }
+                switch inferredAgentCue(for: session) {
+                case .error:
+                    return .error
+                case .attention:
+                    return .attention
+                case .working:
+                    return .working
+                case .ready, .none:
+                    return .idle
+                }
             }
         }
     }
@@ -142,46 +188,8 @@ public enum TerminalSmartTitleResolver {
             isManual = false
         }
 
-        // Layer 2: Live ticker
-        let tickerText: String?
-        switch session.agentState.status {
-        case .error:
-            tickerText = sanitizeAndTruncate(session.agentState.attentionReason, maxLength: 64) ?? "Error"
-        case .needsInput:
-            tickerText = sanitizeAndTruncate(session.agentState.attentionReason, maxLength: 64) ?? "Needs input"
-        case .working:
-            if let activeSub = session.agentState.subagents.last(where: { $0.status == .working }) {
-                tickerText = sanitizeAndTruncate("Subagent: \(activeSub.name)", maxLength: 64)
-            } else if isManual, let task = sanitizeAndTruncate(session.agentState.currentTask, maxLength: 64) {
-                tickerText = task
-            } else if let proc = sanitizeAndTruncate(session.foregroundProcess, maxLength: 32) {
-                tickerText = "Running \(proc)…"
-            } else {
-                tickerText = "Working…"
-            }
-        case .done:
-            if let duration = formatDuration(session.lastCommandDurationNanos) {
-                tickerText = "Done · \(duration)"
-            } else {
-                tickerText = "Done"
-            }
-        case .idle:
-            if session.activity == .running {
-                if let proc = sanitizeAndTruncate(session.foregroundProcess, maxLength: 32) {
-                    tickerText = "Running \(proc)…"
-                } else {
-                    tickerText = "Running…"
-                }
-            } else if session.activity == .bell {
-                tickerText = "Needs attention"
-            } else if let exitCode = session.lastExitCode, exitCode != 0 {
-                tickerText = "Exit \(exitCode)"
-            } else if let duration = formatDuration(session.lastCommandDurationNanos) {
-                tickerText = "Last \(duration)"
-            } else {
-                tickerText = nil
-            }
-        }
+        // Layer 2: Short, clear Russian status description of what is happening right now
+        let tickerText = resolveRussianStatus(session: session, isManual: isManual)
 
         // Layer 3: Compact context metadata (avoid repeating workspace name when cwd == workspace root)
         var metaParts: [String] = []
@@ -208,6 +216,187 @@ public enum TerminalSmartTitleResolver {
             severity: sev,
             isManualTitle: isManual
         )
+    }
+
+    private static func resolveRussianStatus(session: TerminalSession, isManual: Bool) -> String {
+        let isAgent = isAgentSession(session)
+        let activeProcess = nonShellProcess(session.foregroundProcess)
+
+        switch session.agentState.status {
+        case .error:
+            if let reason = sanitizeAndTruncate(session.agentState.attentionReason, maxLength: 56),
+               !isGenericErrorText(reason) {
+                if reason.lowercased().hasPrefix("ошибка") {
+                    return reason
+                }
+                return sanitizeAndTruncate("Ошибка: \(reason)", maxLength: 64) ?? "Ошибка выполнения"
+            }
+            return "Ошибка выполнения"
+
+        case .needsInput:
+            if let reason = sanitizeAndTruncate(session.agentState.attentionReason, maxLength: 52),
+               !isGenericNeedsInputText(reason) {
+                return sanitizeAndTruncate("Ждёт ответ: \(reason)", maxLength: 64) ?? "Ждёт ваш ответ"
+            }
+            return "Ждёт ваш ответ"
+
+        case .working:
+            if let activeSub = session.agentState.subagents.last(where: { $0.status == .working }) {
+                return sanitizeAndTruncate("Субагент: \(activeSub.name)", maxLength: 64) ?? "Работает субагент…"
+            }
+            if isManual, let task = sanitizeAndTruncate(session.agentState.currentTask, maxLength: 52) {
+                return sanitizeAndTruncate("Работает: \(task)", maxLength: 64) ?? "Выполняет задачу…"
+            }
+            if session.agentState.currentTask != nil {
+                return "Выполняет задачу…"
+            }
+            if let proc = activeProcess, !isAgentName(proc) {
+                return sanitizeAndTruncate("Выполняет \(proc)…", maxLength: 64) ?? "Выполняется команда…"
+            }
+            return "Агент работает…"
+
+        case .done:
+            if let duration = formatDuration(session.lastCommandDurationNanos) {
+                return "Готово · \(duration)"
+            }
+            return "Задача выполнена"
+
+        case .idle:
+            if session.activity == .bell {
+                return "Требует внимания"
+            }
+            if session.activity == .running {
+                if isAgent {
+                    return "Агент работает…"
+                }
+                if let proc = activeProcess {
+                    return sanitizeAndTruncate("Выполняет \(proc)…", maxLength: 64) ?? "Выполняется команда…"
+                }
+                return "Выполняется команда…"
+            }
+            if let exitCode = session.lastExitCode, exitCode != 0 {
+                if let duration = formatDuration(session.lastCommandDurationNanos) {
+                    return "Ошибка (код \(exitCode)) · \(duration)"
+                }
+                return "Ошибка (код \(exitCode))"
+            }
+            if let cue = inferredAgentCue(for: session) {
+                switch cue {
+                case .working:
+                    return "Агент работает…"
+                case .attention:
+                    return "Ждёт ваш ответ"
+                case .error:
+                    return "Ошибка агента"
+                case .ready:
+                    return "Готов, ждёт задачу"
+                }
+            }
+            if let duration = formatDuration(session.lastCommandDurationNanos) {
+                return "Готово · \(duration)"
+            }
+            if isAgent {
+                return "Готов, ждёт задачу"
+            }
+            if let proc = activeProcess {
+                return sanitizeAndTruncate("Открыт \(proc)", maxLength: 64) ?? "Терминал активен"
+            }
+            return "Ждёт команду"
+        }
+    }
+
+    private static func isAgentSession(_ session: TerminalSession) -> Bool {
+        if session.agentState.isActiveOrAnnotated {
+            return true
+        }
+        let candidates = [
+            session.title,
+            session.foregroundProcess ?? "",
+            session.initialCommand ?? "",
+        ]
+        for raw in candidates {
+            if isAgentText(raw) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isAgentText(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if lower.isEmpty { return false }
+        for keyword in agentKeywords {
+            if containsWord(keyword, in: lower) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isAgentName(_ proc: String) -> Bool {
+        isAgentText(proc)
+    }
+
+    private static func containsWord(_ word: String, in text: String) -> Bool {
+        var searchStart = text.startIndex
+        while let range = text.range(of: word, range: searchStart..<text.endIndex) {
+            let leftOK = range.lowerBound == text.startIndex || !isWordChar(text[text.index(before: range.lowerBound)])
+            let rightOK = range.upperBound == text.endIndex || !isWordChar(text[range.upperBound])
+            if leftOK && rightOK {
+                return true
+            }
+            searchStart = range.upperBound
+        }
+        return false
+    }
+
+    private static func isWordChar(_ ch: Character) -> Bool {
+        ch.isLetter || ch.isNumber || ch == "_"
+    }
+
+    private static func inferredAgentCue(for session: TerminalSession) -> InferredAgentCue? {
+        let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+        let hasAgentContext = isAgentSession(session)
+
+        if title.contains(where: { spinnerCharacters.contains($0) }) {
+            return .working
+        }
+        guard hasAgentContext else { return nil }
+
+        if title.contains(where: { errorCharacters.contains($0) }) {
+            return .error
+        }
+        if title.hasSuffix("?") || title.contains("🔔") {
+            return .attention
+        }
+        if title.contains(where: { readyCharacters.contains($0) }) {
+            return .ready
+        }
+        return nil
+    }
+
+    private static func nonShellProcess(_ raw: String?) -> String? {
+        guard let cleaned = sanitizeAndTruncate(raw, maxLength: 32) else { return nil }
+        let base = URL(fileURLWithPath: cleaned).lastPathComponent.lowercased()
+        if shellProcesses.contains(base) || shellProcesses.contains(cleaned.lowercased()) {
+            return nil
+        }
+        return cleaned
+    }
+
+    private static func isGenericErrorText(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "error" || lower == "failed" || lower == "ошибка"
+    }
+
+    private static func isGenericNeedsInputText(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "waiting for input"
+            || lower == "waiting for user input"
+            || lower == "needs input"
+            || lower == "ждёт ваш ответ"
+            || lower == "ждёт ответ"
     }
 
     /// Aggregates terminal statuses inside a single workspace pod for collapsed pod chips and priority jump.
@@ -279,10 +468,13 @@ public enum TerminalSmartTitleResolver {
         guard let nanos, nanos >= 1_000_000_000 else { return nil }
         let seconds = Int(nanos / 1_000_000_000)
         if seconds < 60 {
-            return "\(seconds)s"
+            return "\(seconds) с"
         }
         let minutes = seconds / 60
         let rem = seconds % 60
-        return "\(minutes)m \(rem)s"
+        if rem == 0 {
+            return "\(minutes) мин"
+        }
+        return "\(minutes) мин \(rem) с"
     }
 }

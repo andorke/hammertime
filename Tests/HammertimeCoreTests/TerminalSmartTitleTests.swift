@@ -19,7 +19,7 @@ struct TerminalSmartTitleTests {
         let p1 = TerminalSmartTitleResolver.resolve(session: s1, branchName: "feat/oauth", workspaceName: "my-app")
         #expect(p1.primaryTitle == "Auth Refactor")
         #expect(p1.isManualTitle == true)
-        #expect(p1.tickerText == "Fix login tokens")
+        #expect(p1.tickerText == "Работает: Fix login tokens")
         #expect(p1.severity == .working)
 
         // Clearing manualTitle falls back to Level 2: agent currentTask (truncated at 48 chars)
@@ -29,6 +29,7 @@ struct TerminalSmartTitleTests {
         #expect(p2.isManualTitle == false)
         #expect(p2.primaryTitle.count == 48)
         #expect(p2.primaryTitle.hasSuffix("…"))
+        #expect(p2.tickerText == "Выполняет задачу…")
 
         // Level 3: Non-default branch when title is generic and no currentTask
         let s3 = TerminalSession(title: "Claude Code 2", workingDirectory: dir)
@@ -46,7 +47,7 @@ struct TerminalSmartTitleTests {
         #expect(p5.primaryTitle == "vite dev :5173")
     }
 
-    @Test("Ticker reflects needsInput, error, subagent working, and done durations")
+    @Test("Ticker reflects needsInput, error, subagent working, done durations, and idle/OSC states in Russian")
     func liveTickerStates() {
         let dir = URL(fileURLWithPath: "/tmp/repo")
 
@@ -57,7 +58,14 @@ struct TerminalSmartTitleTests {
         )
         let r1 = TerminalSmartTitleResolver.resolve(session: needsInput)
         #expect(r1.severity == .attention)
-        #expect(r1.tickerText == "Approve rm command")
+        #expect(r1.tickerText == "Ждёт ответ: Approve rm command")
+
+        let genericNeedsInput = TerminalSession(
+            title: "Codex",
+            workingDirectory: dir,
+            agentState: AgentSessionState(status: .needsInput, attentionReason: "Waiting for input")
+        )
+        #expect(TerminalSmartTitleResolver.resolve(session: genericNeedsInput).tickerText == "Ждёт ваш ответ")
 
         let failed = TerminalSession(
             title: "Codex",
@@ -66,7 +74,7 @@ struct TerminalSmartTitleTests {
         )
         let r2 = TerminalSmartTitleResolver.resolve(session: failed)
         #expect(r2.severity == .error)
-        #expect(r2.tickerText == "Build failed (exit 1)")
+        #expect(r2.tickerText == "Ошибка: Build failed (exit 1)")
 
         let subagent = TerminalSession(
             title: "Claude Code",
@@ -79,7 +87,7 @@ struct TerminalSmartTitleTests {
         )
         let r3 = TerminalSmartTitleResolver.resolve(session: subagent)
         #expect(r3.severity == .working)
-        #expect(r3.tickerText == "Subagent: Repo Explorer")
+        #expect(r3.tickerText == "Субагент: Repo Explorer")
 
         let done = TerminalSession(
             title: "zsh",
@@ -89,7 +97,46 @@ struct TerminalSmartTitleTests {
         )
         let r4 = TerminalSmartTitleResolver.resolve(session: done)
         #expect(r4.severity == .done)
-        #expect(r4.tickerText == "Done · 12s")
+        #expect(r4.tickerText == "Готово · 12 с")
+
+        // OSC-driven agent status when hooks are disabled
+        let agyReady = TerminalSession(title: "[agy] hammertime ✓", workingDirectory: dir, foregroundProcess: "zsh")
+        let rAgyReady = TerminalSmartTitleResolver.resolve(session: agyReady, branchName: "main", workspaceName: "hammertime")
+        #expect(rAgyReady.severity == .idle)
+        #expect(rAgyReady.tickerText == "Готов, ждёт задачу")
+
+        let agyWorking = TerminalSession(title: "[agy] hammertime ⠋", workingDirectory: dir, foregroundProcess: "zsh")
+        let rAgyWorking = TerminalSmartTitleResolver.resolve(session: agyWorking)
+        #expect(rAgyWorking.severity == .working)
+        #expect(rAgyWorking.tickerText == "Агент работает…")
+
+        let agyNeedsInput = TerminalSession(title: "[agy] hammertime ?", workingDirectory: dir, foregroundProcess: "zsh")
+        let rAgyInput = TerminalSmartTitleResolver.resolve(session: agyNeedsInput)
+        #expect(rAgyInput.severity == .attention)
+        #expect(rAgyInput.tickerText == "Ждёт ваш ответ")
+
+        let agyError = TerminalSession(title: "[agy] hammertime ✗", workingDirectory: dir, foregroundProcess: "zsh")
+        let rAgyError = TerminalSmartTitleResolver.resolve(session: agyError)
+        #expect(rAgyError.severity == .error)
+        #expect(rAgyError.tickerText == "Ошибка агента")
+
+        // Plain shell, running command, non-shell process, bell, and exit code
+        let idleShell = TerminalSession(title: "zsh 1", workingDirectory: dir, foregroundProcess: "zsh")
+        #expect(TerminalSmartTitleResolver.resolve(session: idleShell).tickerText == "Ждёт команду")
+
+        let runningCmd = TerminalSession(title: "zsh", workingDirectory: dir, foregroundProcess: "swift test", activity: .running)
+        #expect(TerminalSmartTitleResolver.resolve(session: runningCmd).tickerText == "Выполняет swift test…")
+
+        let openTool = TerminalSession(title: "vim", workingDirectory: dir, foregroundProcess: "vim")
+        #expect(TerminalSmartTitleResolver.resolve(session: openTool).tickerText == "Открыт vim")
+
+        let bellShell = TerminalSession(title: "zsh", workingDirectory: dir, activity: .bell)
+        #expect(TerminalSmartTitleResolver.resolve(session: bellShell).tickerText == "Требует внимания")
+
+        let exitErr = TerminalSession(title: "zsh", workingDirectory: dir, lastCommandDurationNanos: 125_000_000_000, lastExitCode: 2)
+        let rExitErr = TerminalSmartTitleResolver.resolve(session: exitErr)
+        #expect(rExitErr.severity == .error)
+        #expect(rExitErr.tickerText == "Ошибка (код 2) · 2 мин 5 с")
     }
 
     @Test("Pod rollup summarizes counts and selects highest priority terminal (error > needsInput > working > first)")

@@ -29,6 +29,7 @@ final class LeftSidebarViewController: NSViewController {
     private let sidebarIsland = HTIslandView(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
 
     var onOpenDiff: ((URL, Bool) -> Void)?
+    var onOpenDiffInSplit: ((URL, Bool) -> Void)?
     var onOpenFile: ((URL) -> Void)?
     var openTerminalTargetsProvider: (() -> [(tabID: UUID, title: String)])?
     var onSendFileToTerminal: ((URL, UUID) -> Void)?
@@ -594,6 +595,7 @@ final class LeftSidebarViewController: NSViewController {
             forKey: Self.collapsedSidebarSectionsKey
         )
         updateSidebarSectionCollapseVisuals()
+        sectionsSplitView.layoutSubtreeIfNeeded()
         applySectionDividerPositions()
     }
 
@@ -638,6 +640,21 @@ final class LeftSidebarViewController: NSViewController {
 
         let collapsedSet = visibleOrder.filter { collapsedSidebarSections.contains($0) }
         let expandedOrder = visibleOrder.filter { !collapsedSidebarSections.contains($0) }
+
+        if !collapsedSet.isEmpty && expandedOrder.isEmpty {
+            var heights: [SidebarSection: CGFloat] = [:]
+            let collapsedHeight: CGFloat = 28
+            var used: CGFloat = 0
+            for (idx, sec) in visibleOrder.enumerated() {
+                if idx == visibleOrder.count - 1 {
+                    heights[sec] = max(collapsedHeight, availableHeight - used)
+                } else {
+                    heights[sec] = collapsedHeight
+                    used += collapsedHeight
+                }
+            }
+            return heights
+        }
 
         if !collapsedSet.isEmpty && !expandedOrder.isEmpty {
             var heights: [SidebarSection: CGFloat] = [:]
@@ -1417,6 +1434,11 @@ final class LeftSidebarViewController: NSViewController {
         onOpenDiff?(payload.fileURL, payload.staged)
     }
 
+    @objc private func contextOpenDiffInSplitTapped(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? GitEntryContextPayload else { return }
+        onOpenDiffInSplit?(payload.fileURL, payload.staged)
+    }
+
     @objc private func contextOpenFileTapped(_ sender: NSMenuItem) {
         guard let fileURL = sender.representedObject as? URL else { return }
         onOpenFile?(fileURL)
@@ -1862,6 +1884,15 @@ extension LeftSidebarViewController: NSMenuDelegate {
             openDiffItem.representedObject = payload
             menu.addItem(openDiffItem)
 
+            let openDiffSplitItem = NSMenuItem(
+                title: "Open Diff in Split Right",
+                action: #selector(contextOpenDiffInSplitTapped(_:)),
+                keyEquivalent: ""
+            )
+            openDiffSplitItem.target = self
+            openDiffSplitItem.representedObject = payload
+            menu.addItem(openDiffSplitItem)
+
             let openFileItem = NSMenuItem(
                 title: "Open File",
                 action: #selector(contextOpenFileTapped(_:)),
@@ -1959,9 +1990,53 @@ extension LeftSidebarViewController: NSMenuDelegate {
 }
 
 @MainActor
+private final class SidebarPassthroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class SidebarPassthroughLabel: NSTextField {
+    convenience init(labelText: String) {
+        self.init(frame: .zero)
+        stringValue = labelText
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        isEditable = false
+        isSelectable = false
+        usesSingleLineMode = true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class SidebarHeaderToggleButton: NSButton {
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        title = ""
+        isBordered = false
+        bezelStyle = .regularSquare
+        focusRingType = .none
+        setButtonType(.momentaryChange)
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+@MainActor
 private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshable {
-    private let chevronView = NSImageView()
-    private let label = NSTextField(labelWithString: "")
+    private let toggleButton = SidebarHeaderToggleButton()
+    private let chevronView = SidebarPassthroughImageView()
+    private let label = SidebarPassthroughLabel(labelText: "")
     private let actionButton = HTHoverButton(
         symbolName: "plus",
         iconSize: 10,
@@ -1984,6 +2059,9 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         wantsLayer = true
         layer?.cornerRadius = HTDesignTokens.Radius.xs
 
+        toggleButton.target = self
+        toggleButton.action = #selector(toggleTapped)
+
         chevronView.translatesAutoresizingMaskIntoConstraints = false
         chevronView.imageScaling = .scaleProportionallyDown
 
@@ -1996,6 +2074,7 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         actionButton.action = #selector(actionTapped)
         actionButton.isHidden = true
 
+        addSubview(toggleButton)
         addSubview(chevronView)
         addSubview(label)
         addSubview(actionButton)
@@ -2007,6 +2086,11 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         labelLeadingWithoutChevron = withoutChevron
 
         NSLayoutConstraint.activate([
+            toggleButton.topAnchor.constraint(equalTo: topAnchor),
+            toggleButton.leadingAnchor.constraint(equalTo: leadingAnchor),
+            toggleButton.trailingAnchor.constraint(equalTo: trailingAnchor),
+            toggleButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+
             chevronView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
             chevronView.widthAnchor.constraint(equalToConstant: 10),
@@ -2040,6 +2124,9 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         self.onToggle = onToggle
         self.onAction = onAction
 
+        toggleButton.isHidden = false
+        toggleButton.isEnabled = true
+
         label.stringValue = title
         chevronView.isHidden = false
         chevronView.image = NSImage(
@@ -2065,6 +2152,8 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         self.isCollapsible = false
         self.onToggle = nil
         self.onAction = nil
+        toggleButton.isHidden = true
+        toggleButton.isEnabled = false
         label.stringValue = title
         chevronView.isHidden = true
         actionButton.isHidden = true
@@ -2112,16 +2201,8 @@ private final class SidebarGitHeaderCellView: NSTableCellView, HTThemeRefreshabl
         refreshTheme()
     }
 
-    override func mouseDown(with event: NSEvent) {
-        guard isCollapsible else {
-            super.mouseDown(with: event)
-            return
-        }
-        let point = convert(event.locationInWindow, from: nil)
-        if !actionButton.isHidden && actionButton.frame.contains(point) {
-            super.mouseDown(with: event)
-            return
-        }
+    @objc private func toggleTapped() {
+        guard isCollapsible else { return }
         onToggle?()
     }
 
@@ -2341,9 +2422,10 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
 
     let contentView = NSView()
     private let headerView = NSView()
-    private let chevronView = NSImageView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let summaryLabel = NSTextField(labelWithString: "")
+    private let headerToggleButton = SidebarHeaderToggleButton()
+    private let chevronView = SidebarPassthroughImageView()
+    private let titleLabel = SidebarPassthroughLabel(labelText: "")
+    private let summaryLabel = SidebarPassthroughLabel(labelText: "")
     private let addButton: HTHoverButton?
     private var isFocused = false
     private var isCollapsed = false
@@ -2371,6 +2453,9 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
         headerView.wantsLayer = true
         headerView.translatesAutoresizingMaskIntoConstraints = false
 
+        headerToggleButton.target = self
+        headerToggleButton.action = #selector(headerToggleTapped)
+
         chevronView.translatesAutoresizingMaskIntoConstraints = false
         chevronView.imageScaling = .scaleProportionallyDown
         chevronView.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "Collapse")
@@ -2387,6 +2472,7 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
 
         contentView.translatesAutoresizingMaskIntoConstraints = false
 
+        headerView.addSubview(headerToggleButton)
         headerView.addSubview(chevronView)
         headerView.addSubview(titleLabel)
         headerView.addSubview(summaryLabel)
@@ -2404,6 +2490,11 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
             headerView.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerView.heightAnchor.constraint(equalToConstant: 28),
+
+            headerToggleButton.topAnchor.constraint(equalTo: headerView.topAnchor),
+            headerToggleButton.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
+            headerToggleButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
+            headerToggleButton.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
 
             chevronView.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 8),
             chevronView.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
@@ -2494,19 +2585,16 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
     }
 
     override func mouseDown(with event: NSEvent) {
-        let ptInHeader = headerView.convert(event.locationInWindow, from: nil)
-        if headerView.bounds.contains(ptInHeader) {
-            if let addButton, addButton.frame.contains(ptInHeader) {
-                super.mouseDown(with: event)
-                return
-            }
-            if let onToggleCollapse {
-                onToggleCollapse()
-                return
-            }
-        }
         onSectionClicked?()
         super.mouseDown(with: event)
+    }
+
+    @objc private func headerToggleTapped() {
+        if let onToggleCollapse {
+            onToggleCollapse()
+        } else {
+            onSectionClicked?()
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
