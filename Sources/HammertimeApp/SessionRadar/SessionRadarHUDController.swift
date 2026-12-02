@@ -636,9 +636,12 @@ private final class SessionRadarRowCellView: NSTableCellView, HTThemeRefreshable
     func configure(item: RadarSessionItem) {
         currentItem = item
         dotView.status = Self.dotStatus(for: item.status)
-        titleLabel.stringValue = item.title
+        titleLabel.stringValue = item.compactDisplayTitle.isEmpty ? item.title : item.compactDisplayTitle
 
         var subParts: [String] = []
+        if item.agentKind.supportsResume {
+            subParts.append(item.agentKind.shortTag)
+        }
         let wsName = item.matchedWorkspaceName ?? item.workingDirectory.lastPathComponent
         if !wsName.isEmpty {
             subParts.append(wsName)

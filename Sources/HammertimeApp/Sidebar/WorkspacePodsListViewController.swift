@@ -33,6 +33,7 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
     private let emptyStateLabel = NSTextField(wrappingLabelWithString: "Open a workspace folder to start")
 
     private var cardsByWorkspaceID: [UUID: WorkspacePodCardView] = [:]
+    private let otherSessionsCard = OtherSessionsPodCardView()
     private var filterHeightConstraint: NSLayoutConstraint?
 
     override func loadView() {
@@ -53,11 +54,19 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
         flippedDocumentView.translatesAutoresizingMaskIntoConstraints = false
         cardsStack.orientation = .vertical
         cardsStack.alignment = .leading
-        cardsStack.spacing = 8
+        cardsStack.spacing = 10
         cardsStack.translatesAutoresizingMaskIntoConstraints = false
         flippedDocumentView.addSubview(cardsStack)
 
         scrollView.documentView = flippedDocumentView
+
+        otherSessionsCard.onContinueSession = { [weak self] item in
+            self?.onContinueRadarSession?(item)
+        }
+        otherSessionsCard.onOpenRadar = { [weak self] in
+            self?.onOpenSessionRadar?()
+        }
+        otherSessionsCard.isHidden = true
 
         emptyStateLabel.translatesAutoresizingMaskIntoConstraints = false
         emptyStateLabel.font = HTTypography.caption
@@ -87,10 +96,10 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
             flippedDocumentView.trailingAnchor.constraint(equalTo: scrollView.contentView.trailingAnchor),
             flippedDocumentView.widthAnchor.constraint(equalTo: scrollView.contentView.widthAnchor),
 
-            cardsStack.topAnchor.constraint(equalTo: flippedDocumentView.topAnchor, constant: 6),
+            cardsStack.topAnchor.constraint(equalTo: flippedDocumentView.topAnchor, constant: 8),
             cardsStack.leadingAnchor.constraint(equalTo: flippedDocumentView.leadingAnchor, constant: 6),
             cardsStack.trailingAnchor.constraint(equalTo: flippedDocumentView.trailingAnchor, constant: -6),
-            cardsStack.bottomAnchor.constraint(equalTo: flippedDocumentView.bottomAnchor, constant: -8),
+            cardsStack.bottomAnchor.constraint(equalTo: flippedDocumentView.bottomAnchor, constant: -10),
 
             emptyStateLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             emptyStateLabel.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -133,7 +142,8 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
         loadViewIfNeeded()
 
         let workspaces = appState.workspaces
-        emptyStateLabel.isHidden = !workspaces.isEmpty
+        let unmatchedSessions = radarSnapshot.unmatchedExternalAndRecentItems
+        emptyStateLabel.isHidden = !(workspaces.isEmpty && unmatchedSessions.isEmpty)
 
         let validWSIDs = Set(workspaces.map(\.id))
         for (wsID, card) in cardsByWorkspaceID where !validWSIDs.contains(wsID) {
@@ -247,12 +257,287 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
             }
             card.update(cardModel)
         }
+
+        // Mount or hide the universal "Другие сессии на Mac (N)" card at the bottom of the pods stack.
+        if unmatchedSessions.isEmpty {
+            if otherSessionsCard.superview === cardsStack {
+                cardsStack.removeArrangedSubview(otherSessionsCard)
+                otherSessionsCard.removeFromSuperview()
+            }
+            otherSessionsCard.isHidden = true
+        } else {
+            otherSessionsCard.isHidden = false
+            if otherSessionsCard.superview !== cardsStack || cardsStack.arrangedSubviews.last !== otherSessionsCard {
+                if otherSessionsCard.superview === cardsStack {
+                    cardsStack.removeArrangedSubview(otherSessionsCard)
+                }
+                cardsStack.addArrangedSubview(otherSessionsCard)
+                otherSessionsCard.widthAnchor.constraint(equalTo: cardsStack.widthAnchor).isActive = true
+            }
+            otherSessionsCard.update(items: unmatchedSessions)
+        }
+    }
+
+    func reloadSharedUIPreferences() {
+        for card in cardsByWorkspaceID.values {
+            card.reloadSharedUIPreferences()
+        }
+        otherSessionsCard.reloadSharedUIPreferences()
     }
 
     func refreshTheme() {
         emptyStateLabel.textColor = HTColors.textTertiary
         for card in cardsByWorkspaceID.values {
             card.refreshTheme()
+        }
+        otherSessionsCard.refreshTheme()
+    }
+}
+
+@MainActor
+private final class OtherSessionsPodCardView: HTIslandView {
+    var onContinueSession: ((RadarSessionItem) -> Void)?
+    var onOpenRadar: (() -> Void)?
+
+    private let rootStack = NSStackView()
+    private let headerContainer = NSView()
+    private let headerToggleButton = NSButton(title: "", target: nil, action: nil)
+    private let chevronView = NSImageView()
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let liveBadgeLabel = NSTextField(labelWithString: "")
+    private let openHUDButton = HTHoverButton(
+        symbolName: "dot.radiowaves.left.and.right",
+        iconSize: 11,
+        pointSize: 11,
+        cornerRadius: 5,
+        toolTip: "Открыть полный Session Radar (⌘⇧A)"
+    )
+
+    private let headerDivider = HTHairlineView(orientation: .horizontal)
+    private let bodyContainer = NSView()
+    private let rowsStack = NSStackView()
+    private let overflowButton = NSButton(title: "", target: nil, action: nil)
+
+    private var currentItems: [RadarSessionItem] = []
+    private var renderedItems: [RadarSessionItem] = []
+    private var rowViews: [WorkspacePodRadarRowView] = []
+    private var isCollapsed = HammertimeAppDelegate.sharedUIStateStore.load().isOtherSessionsRadarCollapsed
+
+    init() {
+        super.init(surfaceStep: .islandElevated, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
+        setupUI()
+        refreshTheme()
+    }
+
+    private func setupUI() {
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 0
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(rootStack)
+
+        headerContainer.translatesAutoresizingMaskIntoConstraints = false
+        headerContainer.wantsLayer = true
+
+        headerToggleButton.isBordered = false
+        headerToggleButton.bezelStyle = .regularSquare
+        headerToggleButton.isTransparent = true
+        headerToggleButton.target = self
+        headerToggleButton.action = #selector(toggleCollapsedTapped)
+        headerToggleButton.translatesAutoresizingMaskIntoConstraints = false
+
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.imageScaling = .scaleProportionallyDown
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.image = NSImage(systemSymbolName: "dot.radiowaves.left.and.right", accessibilityDescription: "Другие сессии на Mac")
+        iconView.imageScaling = .scaleProportionallyDown
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        liveBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        liveBadgeLabel.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        liveBadgeLabel.wantsLayer = true
+        liveBadgeLabel.layer?.cornerRadius = 4
+        liveBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        liveBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        liveBadgeLabel.isHidden = true
+
+        openHUDButton.target = self
+        openHUDButton.action = #selector(openRadarTapped)
+
+        headerContainer.addSubview(headerToggleButton)
+        headerContainer.addSubview(chevronView)
+        headerContainer.addSubview(iconView)
+        headerContainer.addSubview(titleLabel)
+        headerContainer.addSubview(liveBadgeLabel)
+        headerContainer.addSubview(openHUDButton)
+
+        headerDivider.translatesAutoresizingMaskIntoConstraints = false
+        bodyContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        rowsStack.orientation = .vertical
+        rowsStack.alignment = .leading
+        rowsStack.spacing = 4
+        rowsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        overflowButton.isBordered = false
+        overflowButton.bezelStyle = .regularSquare
+        overflowButton.font = HTTypography.micro
+        overflowButton.target = self
+        overflowButton.action = #selector(openRadarTapped)
+        overflowButton.translatesAutoresizingMaskIntoConstraints = false
+        overflowButton.isHidden = true
+
+        let bodyStack = NSStackView(views: [rowsStack, overflowButton])
+        bodyStack.orientation = .vertical
+        bodyStack.alignment = .leading
+        bodyStack.spacing = 4
+        bodyStack.translatesAutoresizingMaskIntoConstraints = false
+        bodyContainer.addSubview(bodyStack)
+
+        rootStack.addArrangedSubview(headerContainer)
+        rootStack.addArrangedSubview(headerDivider)
+        rootStack.addArrangedSubview(bodyContainer)
+
+        NSLayoutConstraint.activate([
+            rootStack.topAnchor.constraint(equalTo: topAnchor),
+            rootStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            headerContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            headerContainer.heightAnchor.constraint(equalToConstant: 32),
+
+            headerToggleButton.topAnchor.constraint(equalTo: headerContainer.topAnchor),
+            headerToggleButton.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor),
+            headerToggleButton.trailingAnchor.constraint(equalTo: openHUDButton.leadingAnchor, constant: -2),
+            headerToggleButton.bottomAnchor.constraint(equalTo: headerContainer.bottomAnchor),
+
+            chevronView.leadingAnchor.constraint(equalTo: headerContainer.leadingAnchor, constant: 8),
+            chevronView.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+
+            iconView.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 5),
+            iconView.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 13),
+            iconView.heightAnchor.constraint(equalToConstant: 13),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 5),
+            titleLabel.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+
+            liveBadgeLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 5),
+            liveBadgeLabel.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            liveBadgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: openHUDButton.leadingAnchor, constant: -4),
+
+            openHUDButton.trailingAnchor.constraint(equalTo: headerContainer.trailingAnchor, constant: -6),
+            openHUDButton.centerYAnchor.constraint(equalTo: headerContainer.centerYAnchor),
+            openHUDButton.widthAnchor.constraint(equalToConstant: 20),
+            openHUDButton.heightAnchor.constraint(equalToConstant: 20),
+
+            headerDivider.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            bodyContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+
+            bodyStack.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 5),
+            bodyStack.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 5),
+            bodyStack.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -5),
+            bodyStack.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor, constant: -6),
+
+            rowsStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+        ])
+    }
+
+    func update(items: [RadarSessionItem]) {
+        currentItems = items
+        titleLabel.stringValue = "Другие сессии на Mac (\(items.count))"
+        let liveCount = items.filter { $0.origin.isLiveExternalProcess }.count
+        if liveCount > 0 {
+            liveBadgeLabel.stringValue = " ● \(liveCount) "
+            liveBadgeLabel.isHidden = false
+        } else {
+            liveBadgeLabel.isHidden = true
+        }
+        syncRows()
+    }
+
+    func reloadSharedUIPreferences() {
+        let next = HammertimeAppDelegate.sharedUIStateStore.load().isOtherSessionsRadarCollapsed
+        if next != isCollapsed {
+            isCollapsed = next
+            syncRows()
+        }
+    }
+
+    private func syncRows() {
+        chevronView.image = NSImage(
+            systemSymbolName: isCollapsed ? "chevron.right" : "chevron.down",
+            accessibilityDescription: isCollapsed ? "Развернуть" : "Свернуть"
+        )
+        headerDivider.isHidden = isCollapsed
+        bodyContainer.isHidden = isCollapsed
+        guard !isCollapsed else { return }
+
+        let maxVisible = 8
+        let visible = Array(currentItems.prefix(maxVisible))
+        let overflow = currentItems.count - visible.count
+        if overflow > 0 {
+            overflowButton.attributedTitle = NSAttributedString(
+                string: "Показать все \(currentItems.count) в радаре (⌘⇧A)…",
+                attributes: [.font: HTTypography.micro, .foregroundColor: HTColors.accent]
+            )
+            overflowButton.isHidden = false
+        } else {
+            overflowButton.isHidden = true
+        }
+
+        guard renderedItems != visible else { return }
+        renderedItems = visible
+
+        for row in rowViews {
+            rowsStack.removeArrangedSubview(row)
+            row.removeFromSuperview()
+        }
+        rowViews.removeAll()
+
+        for item in visible {
+            let row = WorkspacePodRadarRowView(item: item, showFolderContext: true) { [weak self] in
+                self?.onContinueSession?(item)
+            }
+            rowsStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: rowsStack.widthAnchor).isActive = true
+            rowViews.append(row)
+        }
+    }
+
+    @objc private func toggleCollapsedTapped() {
+        isCollapsed.toggle()
+        let next = isCollapsed
+        _ = try? HammertimeAppDelegate.sharedUIStateStore.update { state in
+            state.isOtherSessionsRadarCollapsed = next
+        }
+        syncRows()
+    }
+
+    @objc private func openRadarTapped() {
+        onOpenRadar?()
+    }
+
+    override func refreshTheme() {
+        super.refreshTheme()
+        customBorderColorProvider = { HTColors.panelBorder }
+        chevronView.contentTintColor = HTColors.textSecondary
+        iconView.contentTintColor = HTColors.accent
+        titleLabel.textColor = HTColors.textPrimary
+        liveBadgeLabel.textColor = HTColors.signalLive
+        liveBadgeLabel.layer?.backgroundColor = HTColors.signalLive.withAlphaComponent(0.16).resolvedCGColor(in: liveBadgeLabel)
+        headerDivider.refreshTheme()
+        for row in rowViews {
+            row.refreshTheme()
         }
     }
 }

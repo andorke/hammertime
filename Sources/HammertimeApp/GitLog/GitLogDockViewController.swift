@@ -118,6 +118,10 @@ final class GitLogDockViewController: NSViewController, HTThemeRefreshable {
         metadataTask?.cancel()
     }
 
+    func reloadSharedUIPreferences() {
+        branchesController.reloadSharedUIPreferences()
+    }
+
     override func loadView() {
         let root = NSView(frame: NSRect(x: 0, y: 0, width: 1000, height: 320))
         root.wantsLayer = true

@@ -48,6 +48,7 @@ final class WorkspacePodCardView: HTIslandView {
     private let bodyContainer = NSView()
     private let bodyStack = NSStackView()
     private let terminalsStack = NSStackView()
+    private let radarTopDivider = HTHairlineView(orientation: .horizontal)
     private let radarSectionStack = NSStackView()
     private let radarHeaderButton = PodRadarHeaderButton()
     private let radarRowsStack = NSStackView()
@@ -61,7 +62,6 @@ final class WorkspacePodCardView: HTIslandView {
     private var renderedRadarIDs: [RadarSessionItem] = []
     private var currentModel: WorkspacePodCardModel?
     private var isRadarCollapsed = false
-    private static let collapsedRadarDefaultsKey = "Hammertime.collapsedRadarWorkspacePaths"
     private var isHeaderHovered = false
     private var headerTrackingArea: NSTrackingArea?
     private var branchTrailingNormalConstraint: NSLayoutConstraint?
@@ -70,7 +70,7 @@ final class WorkspacePodCardView: HTIslandView {
     private var nameTrailingHoverConstraint: NSLayoutConstraint?
 
     init() {
-        super.init(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
+        super.init(surfaceStep: .islandElevated, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
         setupUI()
         refreshTheme()
     }
@@ -83,6 +83,7 @@ final class WorkspacePodCardView: HTIslandView {
         addSubview(rootStack)
 
         headerContainer.translatesAutoresizingMaskIntoConstraints = false
+        headerContainer.wantsLayer = true
         folderIconView.translatesAutoresizingMaskIntoConstraints = false
         folderIconView.imageScaling = .scaleProportionallyDown
 
@@ -140,12 +141,15 @@ final class WorkspacePodCardView: HTIslandView {
 
         terminalsStack.orientation = .vertical
         terminalsStack.alignment = .leading
-        terminalsStack.spacing = 2
+        terminalsStack.spacing = 4
         terminalsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        radarTopDivider.translatesAutoresizingMaskIntoConstraints = false
+        radarTopDivider.isHidden = true
 
         radarSectionStack.orientation = .vertical
         radarSectionStack.alignment = .leading
-        radarSectionStack.spacing = 3
+        radarSectionStack.spacing = 4
         radarSectionStack.translatesAutoresizingMaskIntoConstraints = false
         radarSectionStack.isHidden = true
 
@@ -155,7 +159,7 @@ final class WorkspacePodCardView: HTIslandView {
 
         radarRowsStack.orientation = .vertical
         radarRowsStack.alignment = .leading
-        radarRowsStack.spacing = 3
+        radarRowsStack.spacing = 4
         radarRowsStack.translatesAutoresizingMaskIntoConstraints = false
 
         radarOverflowButton.isBordered = false
@@ -165,9 +169,11 @@ final class WorkspacePodCardView: HTIslandView {
         radarOverflowButton.action = #selector(openRadarTapped)
         radarOverflowButton.isHidden = true
 
+        radarSectionStack.addArrangedSubview(radarTopDivider)
         radarSectionStack.addArrangedSubview(radarHeaderButton)
         radarSectionStack.addArrangedSubview(radarRowsStack)
         radarSectionStack.addArrangedSubview(radarOverflowButton)
+        radarSectionStack.setCustomSpacing(5, after: radarTopDivider)
 
         emptyContainer.orientation = .horizontal
         emptyContainer.alignment = .centerY
@@ -237,6 +243,7 @@ final class WorkspacePodCardView: HTIslandView {
 
             terminalsStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
             radarSectionStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+            radarTopDivider.widthAnchor.constraint(equalTo: radarSectionStack.widthAnchor),
             radarHeaderButton.widthAnchor.constraint(equalTo: radarSectionStack.widthAnchor),
             radarRowsStack.widthAnchor.constraint(equalTo: radarSectionStack.widthAnchor),
             emptyContainer.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
@@ -258,11 +265,15 @@ final class WorkspacePodCardView: HTIslandView {
         let prev = currentModel
         currentModel = model
 
-        surfaceStep = model.isActiveWorkspace ? .islandElevated : .islandSurface
+        surfaceStep = .islandElevated
         if model.isActiveWorkspace {
-            customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.45) }
+            customBorderWidth = 1.5
+            customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.72) }
+            headerContainer.layer?.backgroundColor = HTColors.accent.withAlphaComponent(0.10).resolvedCGColor(in: headerContainer)
         } else {
-            customBorderColorProvider = nil
+            customBorderWidth = 1.0
+            customBorderColorProvider = { HTColors.islandBorder }
+            headerContainer.layer?.backgroundColor = NSColor.clear.cgColor
         }
 
         let iconName = model.isCollapsed ? "folder" : "folder.fill"
@@ -369,6 +380,7 @@ final class WorkspacePodCardView: HTIslandView {
         }
 
         radarSectionStack.isHidden = false
+        radarTopDivider.isHidden = (currentModel?.terminalRows.isEmpty ?? true)
         radarHeaderButton.configure(
             title: "Возможные сессии (\(sessions.count))",
             isCollapsed: isRadarCollapsed
@@ -420,18 +432,19 @@ final class WorkspacePodCardView: HTIslandView {
     }
 
     private static func isRadarCollapsed(forRootPath path: String) -> Bool {
-        let stored = UserDefaults.standard.stringArray(forKey: collapsedRadarDefaultsKey) ?? []
-        return stored.contains(path)
+        HammertimeAppDelegate.sharedUIStateStore.load().collapsedRadarWorkspaceIDs.contains(path)
     }
 
     private static func setRadarCollapsed(_ collapsed: Bool, forRootPath path: String) {
-        var set = Set(UserDefaults.standard.stringArray(forKey: collapsedRadarDefaultsKey) ?? [])
-        if collapsed {
-            set.insert(path)
-        } else {
-            set.remove(path)
+        _ = try? HammertimeAppDelegate.sharedUIStateStore.update { state in
+            var set = Set(state.collapsedRadarWorkspaceIDs)
+            if collapsed {
+                set.insert(path)
+            } else {
+                set.remove(path)
+            }
+            state.collapsedRadarWorkspaceIDs = Array(set).sorted()
         }
-        UserDefaults.standard.set(Array(set).sorted(), forKey: collapsedRadarDefaultsKey)
     }
 
     @objc private func openRadarTapped() {
@@ -632,11 +645,19 @@ final class WorkspacePodCardView: HTIslandView {
         super.refreshTheme()
         nameLabel.textColor = HTColors.textPrimary
         branchLabel.textColor = HTColors.textSecondary
-        branchLabel.layer?.backgroundColor = HTColors.islandSurface.withAlphaComponent(0.8).resolvedCGColor(in: branchLabel)
+        branchLabel.layer?.backgroundColor = HTColors.islandSurface.withAlphaComponent(0.88).resolvedCGColor(in: branchLabel)
+        branchLabel.layer?.borderWidth = 0.75
+        branchLabel.layer?.borderColor = HTColors.hairline.resolvedCGColor(in: branchLabel)
         emptyLabel.textColor = HTColors.textTertiary
+        bodyDivider.refreshTheme()
+        radarTopDivider.refreshTheme()
         radarHeaderButton.refreshTheme()
         if let model = currentModel {
             folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
+            headerContainer.layer?.backgroundColor = (model.isActiveWorkspace
+                ? HTColors.accent.withAlphaComponent(0.10)
+                : NSColor.clear
+            ).resolvedCGColor(in: headerContainer)
             rebuildStatusChips(summary: model.summary, isCollapsed: model.isCollapsed)
         }
         for row in rowViewsByTabID.values {
@@ -646,21 +667,29 @@ final class WorkspacePodCardView: HTIslandView {
             row.refreshTheme()
         }
     }
+
+    func reloadSharedUIPreferences() {
+        guard let model = currentModel else { return }
+        isRadarCollapsed = Self.isRadarCollapsed(forRootPath: model.rootPath)
+        syncRadarRows(model.radarSessions)
+    }
 }
 
 @MainActor
-private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
+final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
     private let item: RadarSessionItem
+    private let showFolderContext: Bool
     private let onAction: () -> Void
     private let borderLayer = CAShapeLayer()
     private let dotView = HTStatusDotView()
     private let titleLabel = PodPassthroughLabel(labelText: "")
-    private let badgeLabel = PodPassthroughLabel(labelText: "")
     private let detailLabel = PodPassthroughLabel(labelText: "")
+    private let badgeLabel = PodPassthroughLabel(labelText: "")
     private let actionButton: HTPillButton
 
-    init(item: RadarSessionItem, onAction: @escaping () -> Void) {
+    init(item: RadarSessionItem, showFolderContext: Bool = false, onAction: @escaping () -> Void) {
         self.item = item
+        self.showFolderContext = showFolderContext
         self.onAction = onAction
         self.actionButton = HTPillButton(
             title: item.primaryActionTitle,
@@ -679,7 +708,7 @@ private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
 
         borderLayer.fillColor = nil
         borderLayer.lineWidth = 1
-        borderLayer.lineDashPattern = [3, 2]
+        borderLayer.lineDashPattern = item.origin.isLiveExternalProcess ? nil : [3, 2]
         layer?.addSublayer(borderLayer)
 
         dotView.translatesAutoresizingMaskIntoConstraints = false
@@ -690,21 +719,34 @@ private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
         case .idle, .recent: dotView.status = .idle
         }
 
-        titleLabel.stringValue = item.title
-        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        // Give the full top line to the Russian task title (agent tag lives cleanly on line 2).
+        let primaryText = item.compactDisplayTitle.isEmpty ? item.title : item.compactDisplayTitle
+        titleLabel.stringValue = primaryText
+        titleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         badgeLabel.stringValue = " \(item.origin.shortBadge) "
-        badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 9, weight: .semibold)
         badgeLabel.wantsLayer = true
-        badgeLabel.layer?.cornerRadius = 4
+        badgeLabel.layer?.cornerRadius = 3.5
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        detailLabel.stringValue = item.statusDetail
+        var metaParts: [String] = []
+        if showFolderContext {
+            let folderName = item.workingDirectory.lastPathComponent
+            if !folderName.isEmpty {
+                metaParts.append(folderName)
+            }
+        }
+        if item.agentKind.supportsResume {
+            metaParts.append(item.agentKind.shortTag)
+        }
+        metaParts.append(item.statusDetail)
+        detailLabel.stringValue = metaParts.joined(separator: " · ")
         detailLabel.font = HTTypography.micro
         detailLabel.lineBreakMode = .byTruncatingTail
         detailLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -715,16 +757,16 @@ private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
         actionButton.setContentHuggingPriority(.required, for: .horizontal)
         actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        toolTip = "\(item.title)\n\(item.origin.fullSourceDescription)\n\(item.workingDirectory.path)"
+        toolTip = "\(primaryText)\n\(item.origin.fullSourceDescription)\n\(item.workingDirectory.path)"
 
         addSubview(dotView)
         addSubview(titleLabel)
-        addSubview(badgeLabel)
         addSubview(detailLabel)
+        addSubview(badgeLabel)
         addSubview(actionButton)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 36),
+            heightAnchor.constraint(equalToConstant: 40),
 
             dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
             dotView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
@@ -732,15 +774,15 @@ private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
             actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
 
-            badgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -5),
-            badgeLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-
             titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 6),
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeLabel.leadingAnchor, constant: -4),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -6),
 
-            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
-            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
+            badgeLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            badgeLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+
+            detailLabel.leadingAnchor.constraint(equalTo: badgeLabel.trailingAnchor, constant: 5),
+            detailLabel.centerYAnchor.constraint(equalTo: badgeLabel.centerYAnchor),
             detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -6),
         ])
 
@@ -768,14 +810,15 @@ private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
     }
 
     func refreshTheme() {
-        layer?.backgroundColor = HTColors.mainBackground.withAlphaComponent(0.55).resolvedCGColor(in: self)
-        borderLayer.strokeColor = HTColors.islandBorder.resolvedCGColor(in: self)
+        layer?.backgroundColor = HTColors.terminalWell.withAlphaComponent(0.75).resolvedCGColor(in: self)
+        let stroke = item.origin.isLiveExternalProcess ? HTColors.panelBorder : HTColors.islandBorder
+        borderLayer.strokeColor = stroke.resolvedCGColor(in: self)
         titleLabel.textColor = HTColors.textPrimary
         detailLabel.textColor = (item.status == .needsInput) ? HTColors.signalAttention : HTColors.textSecondary
-        badgeLabel.textColor = item.origin.isLiveExternalProcess ? HTColors.accent : HTColors.textTertiary
+        badgeLabel.textColor = item.origin.isLiveExternalProcess ? HTColors.accent : HTColors.textSecondary
         badgeLabel.layer?.backgroundColor = (item.origin.isLiveExternalProcess
-            ? HTColors.accent.withAlphaComponent(0.14)
-            : HTColors.islandElevated
+            ? HTColors.accent.withAlphaComponent(0.16)
+            : HTColors.pillFill
         ).resolvedCGColor(in: badgeLabel)
         dotView.refreshTheme()
         actionButton.refreshTheme()

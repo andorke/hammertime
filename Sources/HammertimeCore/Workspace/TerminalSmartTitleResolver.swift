@@ -156,7 +156,8 @@ public enum TerminalSmartTitleResolver {
     }
 
     /// Resolves the 3-layer terminal presentation:
-    /// 1) manualTitle -> 2) normalized agent currentTask (<= 48 chars) -> 3) non-default branchName (when title is generic) -> 4) foregroundProcess / title.
+    /// 1) manualTitle -> 2) formatted agent currentTask -> 3) formatted detectedSessionSummary (auto Russian title)
+    /// -> 4) non-default branchName (when title is generic) -> 5) foregroundProcess / title.
     public static func resolve(
         session: TerminalSession,
         branchName: String? = nil,
@@ -167,13 +168,20 @@ public enum TerminalSmartTitleResolver {
         // Layer 1: Primary title cascade
         let primaryTitle: String
         let isManual: Bool
+        var hasSmartTaskTitle = false
 
         if let manual = sanitizeAndTruncate(session.manualTitle, maxLength: 64) {
             primaryTitle = manual
             isManual = true
-        } else if let task = sanitizeAndTruncate(session.agentState.currentTask, maxLength: 48) {
+        } else if let cleanedTask = SessionTitleFormatter.cleanPromptText(session.agentState.currentTask),
+                  let task = sanitizeAndTruncate(cleanedTask, maxLength: 48) {
             primaryTitle = task
             isManual = false
+            hasSmartTaskTitle = true
+        } else if let summary = SessionTitleFormatter.format(session.detectedSessionSummary, maxLength: 48) {
+            primaryTitle = summary
+            isManual = false
+            hasSmartTaskTitle = true
         } else if let branch = sanitizeAndTruncate(branchName, maxLength: 40),
                   !defaultBranches.contains(branch.lowercased()),
                   isGenericTitle(session.title) {
@@ -191,10 +199,15 @@ public enum TerminalSmartTitleResolver {
         // Layer 2: Short, clear Russian status description of what is happening right now
         let tickerText = resolveRussianStatus(session: session, isManual: isManual)
 
-        // Layer 3: Compact context metadata (avoid repeating workspace name when cwd == workspace root)
+        // Layer 3: Compact context metadata (avoid repeating workspace name or noisy "[agy] <folder>" chrome)
         var metaParts: [String] = []
-        let cleanTitle = sanitizeAndTruncate(session.title, maxLength: 28)
-        if let cleanTitle, cleanTitle.lowercased() != primaryTitle.lowercased() {
+        if let agentTag = resolvedCompactAgentTag(for: session) {
+            if hasSmartTaskTitle || isManual {
+                metaParts.append(agentTag)
+            }
+        } else if let cleanTitle = sanitizeAndTruncate(session.title, maxLength: 28),
+                  cleanTitle.lowercased() != primaryTitle.lowercased(),
+                  !isGenericTitle(cleanTitle) {
             metaParts.append(cleanTitle)
         }
         let folder = session.workingDirectory.lastPathComponent
@@ -216,6 +229,24 @@ public enum TerminalSmartTitleResolver {
             severity: sev,
             isManualTitle: isManual
         )
+    }
+
+    private static func resolvedCompactAgentTag(for session: TerminalSession) -> String? {
+        if let kind = session.pendingRestore?.agentKind ?? session.detectedAgentKind, kind.supportsResume {
+            return kind.shortTag
+        }
+        let lowerTitle = session.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for tag in ["agy", "codex", "claude", "opencode"] {
+            if lowerTitle.hasPrefix("[\(tag)]") || lowerTitle == tag {
+                return tag
+            }
+        }
+        if let proc = session.foregroundProcess?.lowercased() {
+            for tag in ["agy", "codex", "claude", "opencode"] where containsWord(tag, in: proc) {
+                return tag
+            }
+        }
+        return nil
     }
 
     private static func resolveRussianStatus(session: TerminalSession, isManual: Bool) -> String {
@@ -449,6 +480,12 @@ public enum TerminalSmartTitleResolver {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if trimmed.isEmpty { return true }
         if genericTitles.contains(trimmed) { return true }
+        // Recognize CLI agent OSC window titles like "[agy] hammertime ⚡", "[codex] repo ✓", "[claude] repo".
+        for tag in ["[agy]", "[codex]", "[claude]", "[opencode]", "[antigravity]"] {
+            if trimmed == tag || trimmed.hasPrefix(tag + " ") {
+                return true
+            }
+        }
         // Match numbered defaults like "zsh 1", "Terminal 2", "Claude Code 2"
         for base in genericTitles {
             if trimmed.hasPrefix(base + " ") {

@@ -58,11 +58,18 @@ public enum RadarSessionOrigin: Sendable, Equatable, Hashable {
         switch self {
         case .hammertimeBackground:
             return "Фон HT"
-        case .externalProcess(_, _, let parentAppName, _):
+        case .externalProcess(_, _, let parentAppName, let parentBundleID):
+            if let bundle = parentBundleID?.lowercased() {
+                if bundle.hasSuffix(".dev") && bundle.contains("hammertime") { return "HT Dev" }
+                if bundle.contains("hammertime") { return "HT" }
+            }
             guard let name = parentAppName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
                 return "Снаружи"
             }
             let lower = name.lowercased()
+            if lower.contains("hammertime") {
+                return lower.contains("dev") ? "HT Dev" : "HT"
+            }
             if lower.contains("android studio") { return "AS" }
             if lower.contains("visual studio code") || lower == "code" || lower.contains("cursor") {
                 return lower.contains("cursor") ? "Cursor" : "VSC"
@@ -103,7 +110,7 @@ public enum RadarSessionOrigin: Sendable, Equatable, Hashable {
     }
 }
 
-public enum RadarSessionStatus: Int, Sendable, Equatable, Hashable, Comparable {
+public enum RadarSessionStatus: Int, Codable, Sendable, Equatable, Hashable, Comparable {
     case needsInput = 0
     case error = 1
     case working = 2
@@ -196,6 +203,20 @@ public struct RadarSessionItem: Identifiable, Sendable, Equatable {
             return "Продолжить"
         }
     }
+
+    /// Title stripped of redundant leading `"agy · "` / `"codex · "` prefix when the agent tag
+    /// is already rendered separately as a badge/subtitle in narrow sidebar rows.
+    public var compactDisplayTitle: String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "\(agentKind.shortTag) · "
+        if trimmed.lowercased().hasPrefix(prefix.lowercased()) {
+            let stripped = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return trimmed
+    }
 }
 
 public struct RadarWorkspaceTarget: Sendable, Equatable {
@@ -223,6 +244,7 @@ public struct RadarInternalTerminalSnapshot: Sendable, Equatable {
     public let branchName: String?
     public let isFocused: Bool
     public let agentKind: RadarAgentKind
+    public let resumeSessionID: String?
     public let lastActivityAt: Date
 
     public init(
@@ -236,6 +258,7 @@ public struct RadarInternalTerminalSnapshot: Sendable, Equatable {
         branchName: String?,
         isFocused: Bool,
         agentKind: RadarAgentKind,
+        resumeSessionID: String? = nil,
         lastActivityAt: Date
     ) {
         self.workspaceID = workspaceID
@@ -248,6 +271,7 @@ public struct RadarInternalTerminalSnapshot: Sendable, Equatable {
         self.branchName = branchName
         self.isFocused = isFocused
         self.agentKind = agentKind
+        self.resumeSessionID = resumeSessionID
         self.lastActivityAt = lastActivityAt
     }
 }
@@ -263,6 +287,10 @@ public struct SessionRadarSnapshot: Sendable, Equatable {
 
     public var externalAndRecentItems: [RadarSessionItem] {
         items.filter { $0.origin.isExternalOrHistory }
+    }
+
+    public var unmatchedExternalAndRecentItems: [RadarSessionItem] {
+        items.filter { $0.origin.isExternalOrHistory && $0.matchedWorkspaceID == nil }
     }
 
     public var liveWorkingCount: Int {

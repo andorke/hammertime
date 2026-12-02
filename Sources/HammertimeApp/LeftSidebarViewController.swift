@@ -146,11 +146,11 @@ final class LeftSidebarViewController: NSViewController {
 
     private var gitRows: [GitSidebarRow] = []
     private var collapsedGitSections: Set<GitSidebarSectionKind> = {
-        let raw = UserDefaults.standard.stringArray(forKey: LeftSidebarViewController.collapsedGitSectionsKey) ?? []
+        let raw = HammertimeAppDelegate.sharedUIStateStore.load().collapsedGitSections
         return Set(raw.compactMap { GitSidebarSectionKind(rawValue: $0) })
     }()
     private var collapsedSidebarSections: Set<SidebarSection> = {
-        let raw = UserDefaults.standard.stringArray(forKey: LeftSidebarViewController.collapsedSidebarSectionsKey) ?? []
+        let raw = HammertimeAppDelegate.sharedUIStateStore.load().collapsedSidebarSections
         return Set(raw.compactMap { SidebarSection(rawValue: $0)?.normalizedActiveSection })
     }()
     private var currentGitStatus: GitRepositoryStatus?
@@ -590,16 +590,33 @@ final class LeftSidebarViewController: NSViewController {
         }
     }
 
+    func reloadSharedUIPreferences() {
+        let shared = HammertimeAppDelegate.sharedUIStateStore.load()
+        let nextGit = Set(shared.collapsedGitSections.compactMap { GitSidebarSectionKind(rawValue: $0) })
+        let nextSidebar = Set(shared.collapsedSidebarSections.compactMap { SidebarSection(rawValue: $0)?.normalizedActiveSection })
+        if nextGit != collapsedGitSections {
+            collapsedGitSections = nextGit
+            rebuildGitRows()
+        }
+        if nextSidebar != collapsedSidebarSections {
+            collapsedSidebarSections = nextSidebar
+            updateSidebarSectionCollapseVisuals()
+            sectionsSplitView.layoutSubtreeIfNeeded()
+            applySectionDividerPositions()
+        }
+        workspacePodsController.reloadSharedUIPreferences()
+    }
+
     private func toggleSidebarSectionCollapsed(_ section: SidebarSection) {
         if collapsedSidebarSections.contains(section) {
             collapsedSidebarSections.remove(section)
         } else {
             collapsedSidebarSections.insert(section)
         }
-        UserDefaults.standard.set(
-            collapsedSidebarSections.map(\.rawValue),
-            forKey: Self.collapsedSidebarSectionsKey
-        )
+        let encoded = collapsedSidebarSections.map(\.rawValue).sorted()
+        _ = try? HammertimeAppDelegate.sharedUIStateStore.update { state in
+            state.collapsedSidebarSections = encoded
+        }
         updateSidebarSectionCollapseVisuals()
         sectionsSplitView.layoutSubtreeIfNeeded()
         applySectionDividerPositions()
@@ -1069,10 +1086,10 @@ final class LeftSidebarViewController: NSViewController {
         } else {
             collapsedGitSections.insert(kind)
         }
-        UserDefaults.standard.set(
-            collapsedGitSections.map(\.rawValue),
-            forKey: Self.collapsedGitSectionsKey
-        )
+        let encoded = collapsedGitSections.map(\.rawValue).sorted()
+        _ = try? HammertimeAppDelegate.sharedUIStateStore.update { state in
+            state.collapsedGitSections = encoded
+        }
         rebuildGitRows()
     }
 
@@ -2683,11 +2700,15 @@ private final class SidebarSectionContainerView: NSView, HTThemeRefreshable {
 
     private func applyFocusAppearance() {
         titleLabel.textColor = (isFocused || isHeaderHovered) ? HTColors.textPrimary : HTColors.textSecondary
-        chevronView.contentTintColor = isHeaderHovered ? HTColors.textPrimary : HTColors.textTertiary
-        summaryLabel.textColor = HTColors.textTertiary
-        headerView.layer?.backgroundColor = (isHeaderHovered && onToggleCollapse != nil)
-            ? HTColors.rowHover.resolvedCGColor(in: headerView)
-            : NSColor.clear.cgColor
+        chevronView.contentTintColor = isHeaderHovered ? HTColors.textPrimary : HTColors.textSecondary
+        summaryLabel.textColor = HTColors.textSecondary
+        if isHeaderHovered && onToggleCollapse != nil {
+            headerView.layer?.backgroundColor = HTColors.pillHover.resolvedCGColor(in: headerView)
+        } else {
+            headerView.layer?.backgroundColor = HTColors.islandElevated.withAlphaComponent(0.65).resolvedCGColor(in: headerView)
+        }
+        headerView.layer?.borderWidth = 0.75
+        headerView.layer?.borderColor = HTColors.hairline.resolvedCGColor(in: headerView)
     }
 
     @objc private func addClicked() {

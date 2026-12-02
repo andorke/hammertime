@@ -17,14 +17,40 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         return Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true
     }()
 
-    private let projectStore: HammertimeProjectStore = {
-        guard HammertimeAppDelegate.isDevMode else {
-            return HammertimeProjectStore()
+    static let isIsolatedDevStorage: Bool = {
+        guard isDevMode else { return false }
+        if CommandLine.arguments.contains("--isolated-dev") {
+            return true
         }
+        if let env = ProcessInfo.processInfo.environment["HAMMERTIME_DEV_ISOLATED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           env == "1" || env == "true" {
+            return true
+        }
+        return false
+    }()
+
+    static let storageBaseDirectory: URL = {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return HammertimeProjectStore(baseDirectory: appSupport.appendingPathComponent("Hammertime-Dev", isDirectory: true))
+        let folder = isIsolatedDevStorage ? "Hammertime-Dev" : "Hammertime"
+        return appSupport.appendingPathComponent(folder, isDirectory: true)
     }()
+
+    static let legacyDevBaseDirectory: URL = {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport.appendingPathComponent("Hammertime-Dev", isDirectory: true)
+    }()
+
+    static let sharedUIStateStore = SharedUIStateStore(baseDirectory: storageBaseDirectory)
+
+    private let projectStore = HammertimeProjectStore(baseDirectory: HammertimeAppDelegate.storageBaseDirectory)
+    private let liveInstanceRegistry = LiveInstanceSessionRegistry(baseDirectory: HammertimeAppDelegate.storageBaseDirectory)
+    private var lastPublishedTerminals: [LivePublishedTerminal]?
+    private var pendingManifestWorkItem: DispatchWorkItem?
+    private var appDidBecomeActiveObserver: NSObjectProtocol?
     private var windowControllers: [MainWindowController] = []
     private weak var lastActiveWindowController: MainWindowController?
     private var pendingOpenURLs: [URL] = []
@@ -71,11 +97,29 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if !Self.isIsolatedDevStorage {
+            _ = try? DevReleaseStoreMigrator.migrateIfNeeded(
+                sharedBaseDirectory: Self.storageBaseDirectory,
+                legacyDevBaseDirectory: Self.legacyDevBaseDirectory
+            )
+        }
+        seedSharedUIStateFromLegacyDefaultsIfNeeded()
+
         globalConfig = HammertimeConfigLoader.load()
         NSApp.mainMenu = makeMainMenu()
         applyKeybindingsToApp()
         syncAgentControlServer()
         refreshInstalledHooksIfNeeded()
+
+        appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleApplicationDidBecomeActive()
+            }
+        }
 
         if let saved = projectStore.loadMultiWindow(), !saved.windows.isEmpty {
             for snapshot in saved.windows {
@@ -118,6 +162,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         }
 
         saveMultiWindowSession()
+        scheduleLiveManifestPublish(immediate: true)
         NSApp.activate(ignoringOtherApps: true)
 
         if !OnboardingSheetController.hasCompletedOnboarding {
@@ -235,6 +280,12 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     func applicationWillTerminate(_ notification: Notification) {
         pendingSessionSaveWorkItem?.cancel()
         pendingSessionSaveWorkItem = nil
+        pendingManifestWorkItem?.cancel()
+        pendingManifestWorkItem = nil
+        if let observer = appDidBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            appDidBecomeActiveObserver = nil
+        }
 
         if !hasSavedSessionForTermination && !windowControllers.isEmpty {
             for controller in windowControllers {
@@ -245,8 +296,68 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         for controller in windowControllers {
             controller.shutdownServices()
         }
+        liveInstanceRegistry.remove(pid: getpid())
         controlServer?.stop()
         controlServer = nil
+    }
+
+    private func seedSharedUIStateFromLegacyDefaultsIfNeeded() {
+        let defaults = UserDefaults.standard
+        _ = try? Self.sharedUIStateStore.seedIfNeeded {
+            SharedUIState(
+                collapsedGitSections: defaults.stringArray(forKey: "hammertime.sidebar.collapsedGitSections") ?? [],
+                collapsedSidebarSections: defaults.stringArray(forKey: "hammertime.sidebar.collapsedSidebarSections") ?? [],
+                collapsedRadarWorkspaceIDs: defaults.stringArray(forKey: "Hammertime.collapsedRadarWorkspacePaths") ?? [],
+                favoriteGitBranches: (defaults.array(forKey: "Hammertime.GitLog.FavoriteBranches") as? [String]) ?? [],
+                hasCompletedOnboarding: defaults.bool(forKey: "hammertime.hasCompletedOnboarding"),
+                isOtherSessionsRadarCollapsed: false
+            )
+        }
+    }
+
+    private func handleApplicationDidBecomeActive() {
+        guard hasFinishedLaunching, !isTerminating else { return }
+        for controller in windowControllers {
+            controller.invalidateProjectsCache()
+            controller.reloadSharedUIPreferences()
+            controller.syncProjectFromDiskIfNewer()
+        }
+        scheduleLiveManifestPublish(immediate: true)
+    }
+
+    private func scheduleLiveManifestPublish(immediate: Bool = false) {
+        guard hasFinishedLaunching, !isTerminating else { return }
+        pendingManifestWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.publishLiveInstanceManifestNow()
+        }
+        pendingManifestWorkItem = work
+        if immediate {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
+        }
+    }
+
+    private func publishLiveInstanceManifestNow() {
+        guard !isTerminating else { return }
+        let terminals = windowControllers.flatMap { $0.buildPublishedLiveTerminals() }
+        if lastPublishedTerminals == terminals { return }
+        lastPublishedTerminals = terminals
+
+        let manifest = LiveInstanceManifest(
+            pid: getpid(),
+            uid: UInt32(geteuid()),
+            appDisplayName: Self.isDevMode ? "Hammertime Dev" : "Hammertime",
+            bundleIdentifier: Bundle.main.bundleIdentifier,
+            isDevMode: Self.isDevMode,
+            updatedAt: Date(),
+            terminals: terminals
+        )
+        let registry = liveInstanceRegistry
+        Task.detached(priority: .utility) {
+            try? registry.publish(manifest)
+        }
     }
 
     // MARK: - Window Management
@@ -266,6 +377,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
         syncAgentControlServer()
         saveMultiWindowSession()
+        scheduleLiveManifestPublish(immediate: true)
         return controller
     }
 
@@ -336,6 +448,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         let controller = MainWindowController(
             windowID: windowID,
             projectStore: projectStore,
+            liveInstanceRegistry: liveInstanceRegistry,
             initialProject: project,
             initialFrame: initialFrame,
             cascadeFrom: cascadeFrom,
@@ -350,6 +463,9 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
                 }
             }
         )
+        controller.onLiveTerminalsChanged = { [weak self] in
+            self?.scheduleLiveManifestPublish(immediate: false)
+        }
         controller.onDidBecomeKey = { [weak self] win in
             self?.lastActiveWindowController = win
             self?.refreshSettingsWindow()
@@ -401,6 +517,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         if !isTerminating && windowControllers.count == 1 {
             // Preserve the last manually closed window so relaunch restores it.
             saveMultiWindowSession()
+        scheduleLiveManifestPublish(immediate: true)
         }
 
         windowControllers.removeAll { $0 === controller }
@@ -411,6 +528,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         if !isTerminating {
             if !windowControllers.isEmpty {
                 saveMultiWindowSession()
+        scheduleLiveManifestPublish(immediate: true)
             }
             syncAgentControlServer()
             refreshSettingsWindow()
@@ -1775,10 +1893,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     var onRequestSelectTheme: ((HammertimeTheme) -> Void)?
     var onRequestApplyTheme: ((HammertimeTheme) -> Void)?
     var onPostNotification: ((String, String?, UUID?, UUID?) -> Void)?
+    var onLiveTerminalsChanged: (() -> Void)?
 
     private let projectStore: HammertimeProjectStore
+    private let liveInstanceRegistry: LiveInstanceSessionRegistry
     private let controlSocketPathProvider: (() -> String?)?
     private var currentProject: HammertimeProject
+    private var lastSyncedProjectRevision: Int
+    private var hasLocalUnsavedProjectChanges = false
     private var appState: AppWorkspaceState
     private var sectionHeightRatios: [SidebarSection: Double]
     private var globalConfig: HammertimeConfig
@@ -1876,6 +1998,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     init(
         windowID: UUID = UUID(),
         projectStore: HammertimeProjectStore = HammertimeProjectStore(),
+        liveInstanceRegistry: LiveInstanceSessionRegistry = LiveInstanceSessionRegistry(),
         initialProject: HammertimeProject,
         initialFrame: WindowFrame? = nil,
         cascadeFrom: NSWindow? = nil,
@@ -1885,12 +2008,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     ) {
         self.windowID = windowID
         self.projectStore = projectStore
+        self.liveInstanceRegistry = liveInstanceRegistry
         self.globalConfig = globalConfig
         self.controlSocketPathProvider = controlSocketPathProvider
         self.gitService = GitService(onCommandExecuted: onGitCommandExecuted)
 
         let restored = initialProject.restoreAppState()
         self.currentProject = initialProject
+        self.lastSyncedProjectRevision = initialProject.storeRevision
         self.appState = restored.appState
         self.sectionHeightRatios = restored.sectionHeightRatios
 
@@ -2678,6 +2803,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     branchName: branch,
                     isFocused: isFocused,
                     agentKind: inferredAgent,
+                    resumeSessionID: work.session.detectedResumeSessionID,
                     lastActivityAt: work.session.agentState.updatedAt ?? work.session.lastInteractedAt ?? Date()
                 )
             )
@@ -2694,12 +2820,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         }
 
+        let liveRegistry = liveInstanceRegistry
         radarScanTask?.cancel()
         radarScanTask = Task.detached(priority: .utility) { [weak self] in
             let output = SessionRadarEngine.scanDetailed(
                 workspaces: workspaceTargets,
                 internalTerminals: internalTerminals,
-                resumeCandidates: resumeCandidates
+                resumeCandidates: resumeCandidates,
+                liveRegistry: liveRegistry
             )
             let wasCancelled = Task.isCancelled
             await MainActor.run { [weak self] in
@@ -2719,11 +2847,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 if self.sessionRadarHUDController.isVisible {
                     self.sessionRadarHUDController.update(snapshot: nextSnapshot)
                 }
-                if itemsChanged {
+                if itemsChanged || metadataChanged {
                     self.syncUI()
-                } else if metadataChanged {
+                }
+                if metadataChanged {
                     self.scheduleProjectSave()
                 }
+                self.onLiveTerminalsChanged?()
             }
         }
     }
@@ -2833,18 +2963,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             appState.selectWorkspace(id: wsID)
             appState.setWorkspaceCollapsed(wsID, collapsed: false)
         } else {
-            _ = openOrSelectWorkspace(item.workingDirectory, openDefaultTreeIfEmpty: false)
+            let targetRoot = resolveWorkspaceRootURL(for: item.workingDirectory)
+            _ = openOrSelectWorkspace(targetRoot, openDefaultTreeIfEmpty: false)
         }
         guard let workspace = appState.activeWorkspace else { return }
 
         let resumeCmd = item.resumeCommand
-        let title = resumeCmd != nil ? item.title : "zsh · \(item.workingDirectory.lastPathComponent)"
+        let cleanTitle = item.compactDisplayTitle.isEmpty ? item.title : item.compactDisplayTitle
+        let title = resumeCmd != nil ? cleanTitle : "zsh · \(item.workingDirectory.lastPathComponent)"
+        let validSessionID = item.sessionID.flatMap {
+            SessionRadarResumeCommandBuilder.isValidSessionID($0) ? $0 : nil
+        }
         let session = TerminalSession(
             title: title,
             workingDirectory: item.workingDirectory,
             foregroundProcess: resumeCmd != nil ? item.agentKind.shortTag : "zsh",
             activity: resumeCmd != nil ? .running : .idle,
-            initialCommand: resumeCmd
+            initialCommand: resumeCmd,
+            detectedAgentKind: item.agentKind.supportsResume ? item.agentKind : nil,
+            detectedResumeSessionID: validSessionID,
+            detectedSessionSummary: resumeCmd != nil ? cleanTitle : item.previewText,
+            lastInteractedAt: Date()
         )
         var createdTabID: UUID?
         appState.updateActiveWorkspace { context in
@@ -2857,6 +2996,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             appState.stageLayoutMode = .terminal
             syncUI()
         }
+        scheduleProjectSave()
+        onLiveTerminalsChanged?()
         if let createdTabID {
             mainAreaController.requestTerminalFocus(tabID: createdTabID, leafID: session.id)
         }
@@ -2866,6 +3007,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             try? await Task.sleep(nanoseconds: 600_000_000)
             self?.refreshSessionRadar(force: true)
         }
+    }
+
+    private func resolveWorkspaceRootURL(for directory: URL) -> URL {
+        let normalized = directory.standardizedFileURL
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        if normalized.path == home.path || normalized.path == "/" {
+            return normalized
+        }
+        // Walk up to nearest .git directory/file (stopping before $HOME and /) so sessions started
+        // in a subdirectory open the repository root as a workspace rather than a nested subfolder.
+        var cursor = normalized
+        let fm = FileManager.default
+        for _ in 0..<8 {
+            if cursor.path == home.path || cursor.path == "/" {
+                break
+            }
+            let dotGit = cursor.appendingPathComponent(".git")
+            if fm.fileExists(atPath: dotGit.path) {
+                return cursor
+            }
+            let parent = cursor.deletingLastPathComponent().standardizedFileURL
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        return normalized
     }
 
     private func activateExternalParentApp(for item: RadarSessionItem) {
@@ -3500,6 +3666,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func scheduleProjectSave() {
         guard hasFinishedInit else { return }
+        hasLocalUnsavedProjectChanges = true
+        onLiveTerminalsChanged?()
         pendingSaveWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             self?.saveCurrentProjectNow(force: false)
@@ -3510,6 +3678,116 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func invalidateProjectsCache() {
         cachedProjects = nil
+    }
+
+    func reloadSharedUIPreferences() {
+        leftController.reloadSharedUIPreferences()
+        gitLogController.reloadSharedUIPreferences()
+        syncUI()
+    }
+
+    func buildPublishedLiveTerminals() -> [LivePublishedTerminal] {
+        var published: [LivePublishedTerminal] = []
+        for work in appState.allTerminalWorks() {
+            let branch = work.session.isolationMode.worktreeMetadata?.branch
+                ?? gitStatuses[work.workspaceID]?.branch.head
+            let presentation = TerminalSmartTitleResolver.resolve(
+                session: work.session,
+                branchName: branch,
+                workspaceName: work.workspaceName
+            )
+            let liveCwd = mainAreaController.workingDirectory(forTab: work.tabID, leafID: work.session.id)
+            let cwd = liveCwd ?? work.session.workingDirectory
+            let inferredAgent = Self.inferInternalAgentKind(for: work.session)
+            let status: RadarSessionStatus
+            switch presentation.severity {
+            case .attention: status = .needsInput
+            case .error: status = .error
+            case .working: status = .working
+            case .done, .idle: status = .idle
+            }
+            let wsRootPath = appState.workspaces.first(where: { $0.id == work.workspaceID })?.rootURL.standardizedFileURL.path
+                ?? cwd.standardizedFileURL.path
+            published.append(
+                LivePublishedTerminal(
+                    tabID: work.tabID,
+                    workspaceID: work.workspaceID,
+                    workspaceName: work.workspaceName,
+                    workspaceRootPath: wsRootPath,
+                    title: presentation.primaryTitle,
+                    manualTitle: work.session.manualTitle,
+                    workingDirectoryPath: cwd.standardizedFileURL.path,
+                    branchName: branch,
+                    isWorktree: work.session.isolationMode.isWorktree,
+                    agentKind: inferredAgent.supportsResume ? inferredAgent : (work.session.detectedAgentKind ?? .genericCLI),
+                    resumeSessionID: work.session.detectedResumeSessionID ?? work.session.pendingRestore?.resumeSessionID,
+                    summary: work.session.detectedSessionSummary ?? work.session.agentState.currentTask,
+                    status: status,
+                    lastActivityAt: work.session.agentState.updatedAt ?? work.session.lastInteractedAt ?? Date(),
+                    isPendingRestore: work.session.pendingRestore != nil
+                )
+            )
+        }
+        return published
+    }
+
+    /// Non-destructively merges updates written to disk by another Hammertime instance (Dev <-> Release)
+    /// when this window becomes active without disturbing any live open PTYs in the current window.
+    func syncProjectFromDiskIfNewer() {
+        guard hasFinishedInit, !isTerminating else { return }
+        guard let diskProject = projectStore.loadProject(id: currentProject.id),
+              diskProject.storeRevision > lastSyncedProjectRevision else {
+            return
+        }
+
+        let canonicalPath: (String) -> String = { raw in
+            let url = URL(fileURLWithPath: raw).standardizedFileURL
+            let resolved = FileTreeOperations.resolvedPathForContainment(url)
+            return (resolved.count > 1 && resolved.hasSuffix("/")) ? String(resolved.dropLast()) : resolved
+        }
+
+        var existingIndexByPath: [String: Int] = [:]
+        for (idx, ws) in appState.workspaces.enumerated() {
+            existingIndexByPath[canonicalPath(ws.rootURL.path)] = idx
+        }
+
+        var didChangeUI = false
+        for savedWS in diskProject.workspaces {
+            let key = canonicalPath(savedWS.rootPath)
+            if let idx = existingIndexByPath[key] {
+                // If local workspace has no terminals while the closed/peer instance saved terminals there,
+                // restore them as pendingRestore tabs so the user can resume in 1 click.
+                if appState.workspaces[idx].terminalTabs().isEmpty {
+                    let restoredWS = savedWS.toWorkspaceContext()
+                    let incomingTerminals = restoredWS.terminalTabs()
+                    if !incomingTerminals.isEmpty {
+                        for tab in incomingTerminals {
+                            if case .terminal(let session) = tab.kind {
+                                _ = appState.workspaces[idx].openTerminal(session)
+                                didChangeUI = true
+                            }
+                        }
+                    }
+                }
+            } else {
+                let restoredWS = savedWS.toWorkspaceContext()
+                appState.workspaces.append(restoredWS)
+                let wsConfig = HammertimeConfigLoader.load(projectRoot: restoredWS.rootURL)
+                configs[restoredWS.id] = wsConfig
+                appState.workspaces[appState.workspaces.count - 1].tabLimit = wsConfig.tabLimit
+                startWatcherIfNeeded(for: restoredWS.id, rootURL: restoredWS.rootURL)
+                refreshGitState(for: restoredWS.id)
+                existingIndexByPath[key] = appState.workspaces.count - 1
+                didChangeUI = true
+            }
+        }
+
+        lastSyncedProjectRevision = diskProject.storeRevision
+        currentProject.storeRevision = diskProject.storeRevision
+        if didChangeUI {
+            syncUI()
+        }
+        refreshSessionRadar(force: true)
     }
 
     private func listProjectsCached() -> [HammertimeProject] {
@@ -3543,21 +3821,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             name: currentProject.name,
             appState: appState,
             sectionHeightRatios: sectionHeightRatios,
-            updatedAt: Date()
+            updatedAt: Date(),
+            storeRevision: lastSyncedProjectRevision
         )
 
         if !force && snapshot.hasSameLayout(as: currentProject) {
+            hasLocalUnsavedProjectChanges = false
             return
         }
 
-        currentProject = snapshot
-        try? projectStore.saveProject(snapshot)
-        if var projects = cachedProjects,
-           let idx = projects.firstIndex(where: { $0.id == snapshot.id }) {
-            projects[idx] = snapshot
-            cachedProjects = projects
-        } else {
-            cachedProjects = nil
+        // If an untouched window is terminating while a peer instance wrote a newer revision to disk,
+        // avoid overwriting the fresher peer state with a stale snapshot.
+        if isTerminating && !hasLocalUnsavedProjectChanges && snapshot.hasSameLayout(as: currentProject) {
+            if let diskRev = projectStore.loadProjectRevision(id: currentProject.id),
+               diskRev > lastSyncedProjectRevision {
+                return
+            }
+        }
+
+        if let saved = try? projectStore.saveProjectMerged(snapshot, baseRevision: lastSyncedProjectRevision) {
+            currentProject = saved
+            lastSyncedProjectRevision = saved.storeRevision
+            hasLocalUnsavedProjectChanges = false
+            if var projects = cachedProjects,
+               let idx = projects.firstIndex(where: { $0.id == saved.id }) {
+                projects[idx] = saved
+                cachedProjects = projects
+            } else {
+                cachedProjects = nil
+            }
         }
     }
 
@@ -3588,6 +3880,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let restored = project.restoreAppState()
         currentProject = project
+        lastSyncedProjectRevision = project.storeRevision
+        hasLocalUnsavedProjectChanges = false
         appState = restored.appState
         sectionHeightRatios = restored.sectionHeightRatios
         for index in appState.workspaces.indices {

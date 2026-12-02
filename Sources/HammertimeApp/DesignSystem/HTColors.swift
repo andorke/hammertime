@@ -171,36 +171,43 @@ enum HTColors {
 
     static var pillBorder: NSColor {
         dynamic(
-            dark: NSColor.white.withAlphaComponent(0.09),
-            light: NSColor.black.withAlphaComponent(0.10)
+            dark: NSColor.white.withAlphaComponent(0.17),
+            light: NSColor.black.withAlphaComponent(0.14)
         )
     }
 
     static var islandBorder: NSColor {
         dynamic(
-            dark: NSColor.white.withAlphaComponent(0.08),
-            light: NSColor.black.withAlphaComponent(0.10)
+            dark: NSColor.white.withAlphaComponent(0.16),
+            light: NSColor.black.withAlphaComponent(0.14)
         )
     }
 
     static var panelBorder: NSColor {
         dynamic(
-            dark: NSColor.white.withAlphaComponent(0.10),
-            light: NSColor.black.withAlphaComponent(0.11)
+            dark: NSColor.white.withAlphaComponent(0.20),
+            light: NSColor.black.withAlphaComponent(0.16)
         )
     }
 
     static var hairline: NSColor {
         dynamic(
-            dark: NSColor.white.withAlphaComponent(0.08),
-            light: NSColor.black.withAlphaComponent(0.09)
+            dark: NSColor.white.withAlphaComponent(0.15),
+            light: NSColor.black.withAlphaComponent(0.13)
+        )
+    }
+
+    static var strongDivider: NSColor {
+        dynamic(
+            dark: NSColor.white.withAlphaComponent(0.24),
+            light: NSColor.black.withAlphaComponent(0.20)
         )
     }
 
     static var focusBorder: NSColor {
         dynamic(
-            dark: NSColor.white.withAlphaComponent(0.18),
-            light: NSColor.black.withAlphaComponent(0.20)
+            dark: NSColor.white.withAlphaComponent(0.30),
+            light: NSColor.black.withAlphaComponent(0.26)
         )
     }
 

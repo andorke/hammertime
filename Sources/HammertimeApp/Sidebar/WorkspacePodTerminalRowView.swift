@@ -424,11 +424,11 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         if model.isFocusedOnStage {
             bg = HTColors.selectionSurface
         } else if model.isVisibleOnStage {
-            bg = HTColors.accent.withAlphaComponent(0.11)
+            bg = HTColors.accent.withAlphaComponent(0.12)
         } else if isHovered {
             bg = HTColors.rowHover
         } else {
-            bg = .clear
+            bg = HTColors.terminalWell.withAlphaComponent(0.52)
         }
         layer?.backgroundColor = bg.resolvedCGColor(in: self)
 
@@ -436,14 +436,14 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         focusBar.layer?.backgroundColor = HTColors.accent.resolvedCGColor(in: focusBar)
 
         if model.isFocusedOnStage {
-            layer?.borderWidth = 1
-            layer?.borderColor = HTColors.accent.withAlphaComponent(0.55).resolvedCGColor(in: self)
+            layer?.borderWidth = 1.5
+            layer?.borderColor = HTColors.accent.withAlphaComponent(0.72).resolvedCGColor(in: self)
         } else if model.isVisibleOnStage {
-            layer?.borderWidth = 1
-            layer?.borderColor = HTColors.accent.withAlphaComponent(0.32).resolvedCGColor(in: self)
+            layer?.borderWidth = 1.0
+            layer?.borderColor = HTColors.accent.withAlphaComponent(0.45).resolvedCGColor(in: self)
         } else {
-            layer?.borderWidth = 0
-            layer?.borderColor = nil
+            layer?.borderWidth = 1.0
+            layer?.borderColor = HTColors.hairline.withAlphaComponent(0.85).resolvedCGColor(in: self)
         }
 
         if !slotBadgeLabel.isHidden {

@@ -5,6 +5,7 @@ public struct StoredAgentSessionRecord: Sendable, Equatable {
     public let agentKind: RadarAgentKind
     public let sessionID: String
     public let workingDirectory: URL
+    public let additionalWorkingDirectories: [URL]
     public let title: String
     public let preview: String?
     public let branchName: String?
@@ -16,6 +17,7 @@ public struct StoredAgentSessionRecord: Sendable, Equatable {
         agentKind: RadarAgentKind,
         sessionID: String,
         workingDirectory: URL,
+        additionalWorkingDirectories: [URL] = [],
         title: String,
         preview: String? = nil,
         branchName: String? = nil,
@@ -26,6 +28,7 @@ public struct StoredAgentSessionRecord: Sendable, Equatable {
         self.agentKind = agentKind
         self.sessionID = sessionID
         self.workingDirectory = workingDirectory.standardizedFileURL
+        self.additionalWorkingDirectories = additionalWorkingDirectories.map(\.standardizedFileURL)
         self.title = title
         self.preview = preview
         self.branchName = branchName
@@ -37,15 +40,19 @@ public struct StoredAgentSessionRecord: Sendable, Equatable {
 
 public struct AgentSessionStoreLocations: Sendable {
     public let agyDatabaseURL: URL
+    public let agyBrainDirectory: URL
     public let codexSessionsDirectory: URL
     public let claudeProjectsDirectory: URL
 
     public init(
         agyDatabaseURL: URL,
+        agyBrainDirectory: URL? = nil,
         codexSessionsDirectory: URL,
         claudeProjectsDirectory: URL
     ) {
         self.agyDatabaseURL = agyDatabaseURL
+        self.agyBrainDirectory = agyBrainDirectory
+            ?? agyDatabaseURL.deletingLastPathComponent().appendingPathComponent("brain", isDirectory: true)
         self.codexSessionsDirectory = codexSessionsDirectory
         self.claudeProjectsDirectory = claudeProjectsDirectory
     }
@@ -54,15 +61,88 @@ public struct AgentSessionStoreLocations: Sendable {
         let home = FileManager.default.homeDirectoryForCurrentUser
         return AgentSessionStoreLocations(
             agyDatabaseURL: home.appendingPathComponent(".gemini/antigravity-cli/conversation_summaries.db"),
+            agyBrainDirectory: home.appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true),
             codexSessionsDirectory: home.appendingPathComponent(".codex/sessions"),
             claudeProjectsDirectory: home.appendingPathComponent(".claude/projects")
         )
     }
 }
 
+private struct AgyTranscriptPrompts: Sendable, Equatable {
+    let latestMeaningful: String?
+    let previousMeaningful: String?
+    let firstMeaningful: String?
+    let latestAny: String?
+}
+
+private final class ScannerFileCache: @unchecked Sendable {
+    private struct RecordEntry {
+        let mtime: Date
+        let fileSize: UInt64
+        let record: StoredAgentSessionRecord?
+    }
+
+    private struct PromptEntry {
+        let mtime: Date
+        let fileSize: UInt64
+        let prompts: AgyTranscriptPrompts?
+    }
+
+    private let lock = NSLock()
+    private var recordsByPath: [String: RecordEntry] = [:]
+    private var promptsByPath: [String: PromptEntry] = [:]
+    private let maxEntries = 600
+
+    func cachedRecord(for path: String, mtime: Date, fileSize: UInt64) -> StoredAgentSessionRecord?? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = recordsByPath[path],
+              entry.mtime == mtime,
+              entry.fileSize == fileSize else {
+            return nil
+        }
+        return .some(entry.record)
+    }
+
+    func storeRecord(_ record: StoredAgentSessionRecord?, for path: String, mtime: Date, fileSize: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if recordsByPath.count >= maxEntries {
+            recordsByPath.removeAll(keepingCapacity: true)
+        }
+        recordsByPath[path] = RecordEntry(mtime: mtime, fileSize: fileSize, record: record)
+    }
+
+    func cachedPrompts(for path: String, mtime: Date, fileSize: UInt64) -> AgyTranscriptPrompts?? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = promptsByPath[path],
+              entry.mtime == mtime,
+              entry.fileSize == fileSize else {
+            return nil
+        }
+        return .some(entry.prompts)
+    }
+
+    func storePrompts(_ prompts: AgyTranscriptPrompts?, for path: String, mtime: Date, fileSize: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        if promptsByPath.count >= maxEntries {
+            promptsByPath.removeAll(keepingCapacity: true)
+        }
+        promptsByPath[path] = PromptEntry(mtime: mtime, fileSize: fileSize, prompts: prompts)
+    }
+}
+
 public enum AgentSessionStoreScanner {
     /// Default lookback window for recent local agent sessions (7 days).
     public static let defaultMaxAge: TimeInterval = 7 * 24 * 60 * 60
+    /// Default per-store scan budget (prevents starvation across active multi-repo setups).
+    public static let defaultPerStoreLimit: Int = 200
+    /// Maximum combined `.db + -wal` size eligible for isolated temporary WAL snapshot replay.
+    static let maxWALSnapshotBytes: UInt64 = 16 * 1024 * 1024
+
+    private static let fileCache = ScannerFileCache()
 
     /// Scans read-only local stores for `agy`, `codex`, and `claude` within `maxAge` (default 7 days).
     public static func scanRecentSessions(
@@ -70,11 +150,12 @@ public enum AgentSessionStoreScanner {
         workspaceRoots: [URL] = [],
         now: Date = Date(),
         maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
-        perStoreLimit: Int = 40
+        perStoreLimit: Int = AgentSessionStoreScanner.defaultPerStoreLimit
     ) -> [StoredAgentSessionRecord] {
         var records: [StoredAgentSessionRecord] = []
         records.append(contentsOf: scanAgyDatabase(
             at: locations.agyDatabaseURL,
+            brainDirectory: locations.agyBrainDirectory,
             now: now,
             maxAge: maxAge,
             limit: perStoreLimit
@@ -95,20 +176,24 @@ public enum AgentSessionStoreScanner {
         return records
     }
 
-    // MARK: - Antigravity (SQLite Read-Only with WAL Immutable Fallback)
+    // MARK: - Antigravity (SQLite Read-Only -> WAL Temp Snapshot -> Immutable Fallback)
 
     public static func scanAgyDatabase(
         at dbURL: URL,
+        brainDirectory: URL? = nil,
         now: Date = Date(),
         maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
-        limit: Int = 40
+        limit: Int = AgentSessionStoreScanner.defaultPerStoreLimit
     ) -> [StoredAgentSessionRecord] {
         guard FileManager.default.fileExists(atPath: dbURL.path) else { return [] }
+        let resolvedBrainDir = brainDirectory
+            ?? dbURL.deletingLastPathComponent().appendingPathComponent("brain", isDirectory: true)
 
         // 1. Standard read-only open (reads live WAL frames when -shm is present).
         if let rows = openAndQueryAgyDatabase(
             target: dbURL.path,
             flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+            brainDirectory: resolvedBrainDir,
             now: now,
             maxAge: maxAge,
             limit: limit
@@ -116,21 +201,81 @@ public enum AgentSessionStoreScanner {
             return rows
         }
 
-        // 2. Fallback for WAL-mode DBs whose -shm was removed after agy exited
-        // (standard read-only prepare fails with SQLITE_CANTOPEN = 14).
+        // 2. If standard read-only failed (e.g. SQLITE_CANTOPEN on WAL DB without -shm) AND
+        // a non-empty -wal file exists within a safe size cap, replay WAL in an isolated temp snapshot
+        // so uncheckpointed recent sessions are never missed without touching ~/.gemini/...
+        if let rows = scanAgyDatabaseViaWALSnapshot(
+            dbURL: dbURL,
+            brainDirectory: resolvedBrainDir,
+            now: now,
+            maxAge: maxAge,
+            limit: limit
+        ) {
+            return rows
+        }
+
+        // 3. Final fallback: URI read-only immutable mode.
         let uri = "file:\(sqlitePercentEncodedFilePath(dbURL.path))?mode=ro&immutable=1"
         return openAndQueryAgyDatabase(
             target: uri,
             flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+            brainDirectory: resolvedBrainDir,
             now: now,
             maxAge: maxAge,
             limit: limit
         ) ?? []
     }
 
+    private static func scanAgyDatabaseViaWALSnapshot(
+        dbURL: URL,
+        brainDirectory: URL,
+        now: Date,
+        maxAge: TimeInterval,
+        limit: Int
+    ) -> [StoredAgentSessionRecord]? {
+        let fm = FileManager.default
+        let walURL = URL(fileURLWithPath: dbURL.path + "-wal")
+        guard fm.fileExists(atPath: walURL.path) else { return nil }
+        guard let dbAttrs = try? fm.attributesOfItem(atPath: dbURL.path),
+              let walAttrs = try? fm.attributesOfItem(atPath: walURL.path),
+              let dbSize = dbAttrs[.size] as? UInt64,
+              let walSize = walAttrs[.size] as? UInt64,
+              walSize > 0,
+              dbSize + walSize <= maxWALSnapshotBytes else {
+            return nil
+        }
+
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("ht-agy-wal-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        } catch {
+            return nil
+        }
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let snapDB = tempDir.appendingPathComponent(dbURL.lastPathComponent)
+        let snapWAL = URL(fileURLWithPath: snapDB.path + "-wal")
+        do {
+            try fm.copyItem(at: dbURL, to: snapDB)
+            try fm.copyItem(at: walURL, to: snapWAL)
+        } catch {
+            return nil
+        }
+
+        return openAndQueryAgyDatabase(
+            target: snapDB.path,
+            flags: SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX,
+            brainDirectory: brainDirectory,
+            now: now,
+            maxAge: maxAge,
+            limit: limit
+        )
+    }
+
     private static func openAndQueryAgyDatabase(
         target: String,
         flags: Int32,
+        brainDirectory: URL,
         now: Date,
         maxAge: TimeInterval,
         limit: Int
@@ -174,15 +319,18 @@ public enum AgentSessionStoreScanner {
         while sqlite3_step(stmt) == SQLITE_ROW {
             let convID = readSQLiteText(stmt, column: 0)
             guard SessionRadarResumeCommandBuilder.isValidSessionID(convID) else { continue }
-            let title = readSQLiteText(stmt, column: 1).trimmingCharacters(in: .whitespacesAndNewlines)
-            let preview = readSQLiteText(stmt, column: 2).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = readSQLiteText(stmt, column: 1).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawPreview = readSQLiteText(stmt, column: 2).trimmingCharacters(in: .whitespacesAndNewlines)
             let urisRaw = readSQLiteText(stmt, column: 3)
             let statusRaw = readSQLiteText(stmt, column: 4)
             let notFullyIdle = sqlite3_column_int(stmt, 5) != 0
             let modifiedRaw = readSQLiteText(stmt, column: 6)
             let userInputRaw = readSQLiteText(stmt, column: 7)
 
-            guard let cwd = parseFirstWorkspaceURI(from: urisRaw) else { continue }
+            let parsedURIs = parseWorkspaceURIs(from: urisRaw)
+            guard let cwd = parsedURIs.first else { continue }
+            let additionalCWDs = Array(parsedURIs.dropFirst())
+
             let modifiedDate = validActivityDate(from: modifiedRaw)
             let userInputDate = validActivityDate(from: userInputRaw)
             let activityAt: Date
@@ -199,15 +347,53 @@ public enum AgentSessionStoreScanner {
 
             if now.timeIntervalSince(activityAt) > maxAge { continue }
 
+            let transcriptPrompts = readAgyTranscriptPrompts(
+                conversationID: convID,
+                brainDirectory: brainDirectory
+            )
+            let effectivePreviewCandidate = (rawPreview.isEmpty || rawPreview == rawTitle) ? nil : rawPreview
+            let selectedTitle: String
+            if let transcriptTitle = SessionTitleFormatter.selectBestTitle(
+                candidates: [
+                    transcriptPrompts?.latestMeaningful,
+                    transcriptPrompts?.previousMeaningful,
+                    transcriptPrompts?.firstMeaningful,
+                    transcriptPrompts?.latestAny,
+                ],
+                fallbackTitle: nil,
+                maxLength: 48
+            ), SessionTitleFormatter.containsCyrillic(transcriptTitle) || rawTitle.isEmpty {
+                selectedTitle = transcriptTitle
+            } else if !rawTitle.isEmpty && SessionTitleFormatter.containsCyrillic(rawTitle) {
+                selectedTitle = rawTitle
+            } else if let previewCandidate = effectivePreviewCandidate,
+                      SessionTitleFormatter.containsCyrillic(previewCandidate),
+                      let formattedPreview = SessionTitleFormatter.format(previewCandidate, maxLength: 48) {
+                selectedTitle = formattedPreview
+            } else if !rawTitle.isEmpty {
+                selectedTitle = rawTitle
+            } else {
+                selectedTitle = SessionTitleFormatter.selectBestTitle(
+                    candidates: [effectivePreviewCandidate, transcriptPrompts?.latestAny],
+                    fallbackTitle: "agy · \(cwd.lastPathComponent)",
+                    maxLength: 48
+                ) ?? "agy · \(cwd.lastPathComponent)"
+            }
+
+            let richPreview = SessionTitleFormatter.cleanPromptText(transcriptPrompts?.latestMeaningful)
+                ?? SessionTitleFormatter.cleanPromptText(effectivePreviewCandidate)
+                ?? SessionTitleFormatter.cleanPromptText(transcriptPrompts?.latestAny)
+                ?? (rawPreview.isEmpty ? nil : rawPreview)
+
             let status = mapAgyStatus(raw: statusRaw, notFullyIdle: notFullyIdle, age: now.timeIntervalSince(activityAt))
-            let displayTitle = title.isEmpty ? "agy · \(cwd.lastPathComponent)" : title
             records.append(
                 StoredAgentSessionRecord(
                     agentKind: .agy,
                     sessionID: convID,
                     workingDirectory: cwd,
-                    title: displayTitle,
-                    preview: preview.isEmpty ? nil : String(preview.prefix(240)),
+                    additionalWorkingDirectories: additionalCWDs,
+                    title: selectedTitle,
+                    preview: richPreview.map { truncateSingleLine($0, maxLength: 240) },
                     branchName: nil,
                     status: status,
                     lastModifiedAt: activityAt,
@@ -216,6 +402,75 @@ public enum AgentSessionStoreScanner {
             )
         }
         return records
+    }
+
+    private static func readAgyTranscriptPrompts(
+        conversationID: String,
+        brainDirectory: URL
+    ) -> AgyTranscriptPrompts? {
+        let transcriptURL = brainDirectory
+            .appendingPathComponent(conversationID, isDirectory: true)
+            .appendingPathComponent(".system_generated/logs/transcript.jsonl", isDirectory: false)
+        guard let values = try? transcriptURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true,
+              let mtime = values.contentModificationDate else {
+            return nil
+        }
+        let fileSize = UInt64(max(0, values.fileSize ?? 0))
+        if let cached = fileCache.cachedPrompts(for: transcriptURL.path, mtime: mtime, fileSize: fileSize) {
+            return cached
+        }
+
+        let head = readHeadText(at: transcriptURL, maxBytes: 16 * 1024) ?? ""
+        let tail = fileSize > 16 * 1024
+            ? (readTailText(at: transcriptURL, maxBytes: 24 * 1024) ?? "")
+            : ""
+
+        let headPrompts = extractAgyUserInputs(from: head)
+        let tailPrompts = extractAgyUserInputs(from: tail)
+
+        let firstMeaningful = headPrompts.first(where: { !SessionTitleFormatter.isLowSignalPrompt($0) })
+        let tailMeaningful = tailPrompts.filter { !SessionTitleFormatter.isLowSignalPrompt($0) }
+        let headMeaningful = headPrompts.filter { !SessionTitleFormatter.isLowSignalPrompt($0) }
+        let allMeaningful = headMeaningful + tailMeaningful.filter { candidate in
+            headMeaningful.last != candidate
+        }
+
+        let latestMeaningful = allMeaningful.last
+        let previousMeaningful = allMeaningful.count >= 2 ? allMeaningful[allMeaningful.count - 2] : nil
+        let latestAny = tailPrompts.last ?? headPrompts.last
+
+        let parsed: AgyTranscriptPrompts?
+        if latestMeaningful == nil && firstMeaningful == nil && latestAny == nil {
+            parsed = nil
+        } else {
+            parsed = AgyTranscriptPrompts(
+                latestMeaningful: latestMeaningful,
+                previousMeaningful: previousMeaningful,
+                firstMeaningful: firstMeaningful,
+                latestAny: latestAny
+            )
+        }
+        fileCache.storePrompts(parsed, for: transcriptURL.path, mtime: mtime, fileSize: fileSize)
+        return parsed
+    }
+
+    private static func extractAgyUserInputs(from text: String) -> [String] {
+        guard !text.isEmpty else { return [] }
+        var results: [String] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard line.contains("USER_INPUT"),
+                  let data = line.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = obj["type"] as? String,
+                  type == "USER_INPUT",
+                  let content = obj["content"] as? String,
+                  let cleaned = SessionTitleFormatter.cleanPromptText(content) else {
+                continue
+            }
+            results.append(cleaned)
+        }
+        return results
     }
 
     private static func readTableColumns(db: OpaquePointer, table: String) -> Set<String>? {
@@ -253,19 +508,29 @@ public enum AgentSessionStoreScanner {
     }
 
     static func parseFirstWorkspaceURI(from raw: String) -> URL? {
+        parseWorkspaceURIs(from: raw).first
+    }
+
+    static func parseWorkspaceURIs(from raw: String) -> [URL] {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
-        if let arr = try? JSONDecoder().decode([String].self, from: data) {
-            for item in arr {
-                if let url = URL(string: item), url.isFileURL {
-                    return url.standardizedFileURL
-                }
-                if item.hasPrefix("/") {
-                    return URL(fileURLWithPath: item).standardizedFileURL
-                }
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return [] }
+        guard let arr = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        var urls: [URL] = []
+        var seen: Set<String> = []
+        for item in arr {
+            let resolved: URL?
+            if let url = URL(string: item), url.isFileURL {
+                resolved = url.standardizedFileURL
+            } else if item.hasPrefix("/") {
+                resolved = URL(fileURLWithPath: item).standardizedFileURL
+            } else {
+                resolved = nil
+            }
+            if let resolved, seen.insert(resolved.path).inserted {
+                urls.append(resolved)
             }
         }
-        return nil
+        return urls
     }
 
     static func parseSQLiteTimestamp(_ raw: String) -> Date? {
@@ -300,15 +565,15 @@ public enum AgentSessionStoreScanner {
         in sessionsDirectory: URL,
         now: Date = Date(),
         maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
-        limit: Int = 40
+        limit: Int = AgentSessionStoreScanner.defaultPerStoreLimit
     ) -> [StoredAgentSessionRecord] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sessionsDirectory.path) else { return [] }
 
         // Recursively inspect all .jsonl files by mtime so sessions created in earlier
         // YYYY/MM/DD folders and resumed recently are never missed.
-        var candidateFiles: [(url: URL, mtime: Date)] = []
-        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+        var candidateFiles: [(url: URL, mtime: Date, fileSize: UInt64)] = []
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey]
         if let enumerator = fm.enumerator(
             at: sessionsDirectory,
             includingPropertiesForKeys: keys,
@@ -320,7 +585,8 @@ public enum AgentSessionStoreScanner {
                       values.isRegularFile == true,
                       let mtime = values.contentModificationDate else { continue }
                 if now.timeIntervalSince(mtime) <= maxAge {
-                    candidateFiles.append((url, mtime))
+                    let size = UInt64(max(0, values.fileSize ?? 0))
+                    candidateFiles.append((url, mtime, size))
                 }
             }
         }
@@ -328,8 +594,32 @@ public enum AgentSessionStoreScanner {
         candidateFiles.sort { $0.mtime > $1.mtime }
 
         var records: [StoredAgentSessionRecord] = []
-        for entry in candidateFiles.prefix(max(limit, 60)) {
-            if let record = parseCodexSessionFile(at: entry.url, mtime: entry.mtime, now: now) {
+        let inspectCap = max(limit + 32, 60)
+        for entry in candidateFiles.prefix(inspectCap) {
+            let parsed: StoredAgentSessionRecord?
+            if let cached = fileCache.cachedRecord(for: entry.url.path, mtime: entry.mtime, fileSize: entry.fileSize) {
+                parsed = cached.map { rec in
+                    let age = now.timeIntervalSince(rec.lastModifiedAt)
+                    let updatedStatus: RadarSessionStatus = age < 15 ? .working : .recent
+                    if updatedStatus == rec.status { return rec }
+                    return StoredAgentSessionRecord(
+                        agentKind: rec.agentKind,
+                        sessionID: rec.sessionID,
+                        workingDirectory: rec.workingDirectory,
+                        additionalWorkingDirectories: rec.additionalWorkingDirectories,
+                        title: rec.title,
+                        preview: rec.preview,
+                        branchName: rec.branchName,
+                        status: updatedStatus,
+                        lastModifiedAt: rec.lastModifiedAt,
+                        storeName: rec.storeName
+                    )
+                }
+            } else {
+                parsed = parseCodexSessionFile(at: entry.url, mtime: entry.mtime, now: now)
+                fileCache.storeRecord(parsed, for: entry.url.path, mtime: entry.mtime, fileSize: entry.fileSize)
+            }
+            if let record = parsed {
                 records.append(record)
                 if records.count >= limit { break }
             }
@@ -370,12 +660,15 @@ public enum AgentSessionStoreScanner {
 
         guard let sessionID, let cwd else { return nil }
 
-        // Read tail for the most recent user/agent message snippet
-        let tailPreview = extractCodexTailPreview(at: url) ?? firstPrompt
+        let tailInfo = extractCodexTailInfo(at: url)
+        let tailPreview = tailInfo.latestPreview ?? firstPrompt
         let age = now.timeIntervalSince(mtime)
         let status: RadarSessionStatus = age < 15 ? .working : .recent
-        let titleBase = firstPrompt.map { truncateSingleLine($0, maxLength: 52) }
-            ?? "codex · \(cwd.lastPathComponent)"
+        let titleBase = SessionTitleFormatter.selectBestTitle(
+            candidates: [tailInfo.latestUserPrompt, firstPrompt],
+            fallbackTitle: "codex · \(cwd.lastPathComponent)",
+            maxLength: 48
+        ) ?? "codex · \(cwd.lastPathComponent)"
 
         return StoredAgentSessionRecord(
             agentKind: .codex,
@@ -390,8 +683,11 @@ public enum AgentSessionStoreScanner {
         )
     }
 
-    private static func extractCodexTailPreview(at url: URL) -> String? {
-        guard let tail = readTailText(at: url, maxBytes: 12 * 1024) else { return nil }
+    private static func extractCodexTailInfo(at url: URL) -> (latestUserPrompt: String?, latestPreview: String?) {
+        guard let tail = readTailText(at: url, maxBytes: 16 * 1024) else { return (nil, nil) }
+        var latestPreview: String?
+        var latestMeaningfulUser: String?
+        var latestAnyUser: String?
         for line in tail.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
             guard let data = line.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -399,13 +695,22 @@ public enum AgentSessionStoreScanner {
                   let payload = obj["payload"] as? [String: Any] else { continue }
             if type == "event_msg",
                let msgType = payload["type"] as? String,
-               (msgType == "agent_message" || msgType == "user_message"),
                let text = payload["message"] as? String {
                 let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty { return cleaned }
+                guard !cleaned.isEmpty else { continue }
+                if latestPreview == nil && (msgType == "agent_message" || msgType == "user_message") {
+                    latestPreview = cleaned
+                }
+                if msgType == "user_message" {
+                    if latestAnyUser == nil { latestAnyUser = cleaned }
+                    if latestMeaningfulUser == nil && !SessionTitleFormatter.isLowSignalPrompt(cleaned) {
+                        latestMeaningfulUser = cleaned
+                    }
+                }
+                if latestPreview != nil && latestMeaningfulUser != nil { break }
             }
         }
-        return nil
+        return (latestMeaningfulUser ?? latestAnyUser, latestPreview)
     }
 
     // MARK: - Claude Code JSONL
@@ -415,7 +720,7 @@ public enum AgentSessionStoreScanner {
         workspaceRoots: [URL] = [],
         now: Date = Date(),
         maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
-        limit: Int = 40
+        limit: Int = AgentSessionStoreScanner.defaultPerStoreLimit
     ) -> [StoredAgentSessionRecord] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: projectsDirectory.path) else { return [] }
@@ -432,30 +737,56 @@ public enum AgentSessionStoreScanner {
             encodedRootMap[encodeClaudeProjectDirName(for: root.standardizedFileURL)] = root.standardizedFileURL
         }
 
-        var candidates: [(url: URL, mtime: Date, fallbackCwd: URL?)] = []
+        var candidates: [(url: URL, mtime: Date, fileSize: UInt64, fallbackCwd: URL?)] = []
         for dir in projectDirs {
             guard let vals = try? dir.resourceValues(forKeys: [.isDirectoryKey]),
                   vals.isDirectory == true else { continue }
             let fallbackCwd = encodedRootMap[dir.lastPathComponent]
             guard let files = try? fm.contentsOfDirectory(
                 at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
             for file in files where file.pathExtension.lowercased() == "jsonl" {
-                guard let fVals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+                guard let fVals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey, .fileSizeKey]),
                       fVals.isRegularFile == true,
                       let mtime = fVals.contentModificationDate,
                       now.timeIntervalSince(mtime) <= maxAge else { continue }
-                candidates.append((file, mtime, fallbackCwd))
+                let size = UInt64(max(0, fVals.fileSize ?? 0))
+                candidates.append((file, mtime, size, fallbackCwd))
             }
         }
 
         candidates.sort { $0.mtime > $1.mtime }
 
         var records: [StoredAgentSessionRecord] = []
-        for entry in candidates.prefix(max(limit, 50)) {
-            if let rec = parseClaudeSessionFile(at: entry.url, fallbackCwd: entry.fallbackCwd, mtime: entry.mtime, now: now) {
+        let inspectCap = max(limit + 32, 60)
+        for entry in candidates.prefix(inspectCap) {
+            let cacheKey = "\(entry.url.path)::\(entry.fallbackCwd?.path ?? "")"
+            let parsed: StoredAgentSessionRecord?
+            if let cached = fileCache.cachedRecord(for: cacheKey, mtime: entry.mtime, fileSize: entry.fileSize) {
+                parsed = cached.map { rec in
+                    let age = now.timeIntervalSince(rec.lastModifiedAt)
+                    let updatedStatus: RadarSessionStatus = age < 15 ? .working : .recent
+                    if updatedStatus == rec.status { return rec }
+                    return StoredAgentSessionRecord(
+                        agentKind: rec.agentKind,
+                        sessionID: rec.sessionID,
+                        workingDirectory: rec.workingDirectory,
+                        additionalWorkingDirectories: rec.additionalWorkingDirectories,
+                        title: rec.title,
+                        preview: rec.preview,
+                        branchName: rec.branchName,
+                        status: updatedStatus,
+                        lastModifiedAt: rec.lastModifiedAt,
+                        storeName: rec.storeName
+                    )
+                }
+            } else {
+                parsed = parseClaudeSessionFile(at: entry.url, fallbackCwd: entry.fallbackCwd, mtime: entry.mtime, now: now)
+                fileCache.storeRecord(parsed, for: cacheKey, mtime: entry.mtime, fileSize: entry.fileSize)
+            }
+            if let rec = parsed {
                 records.append(rec)
                 if records.count >= limit { break }
             }
@@ -483,6 +814,7 @@ public enum AgentSessionStoreScanner {
         var cwd: URL? = fallbackCwd
         var branch: String?
         var customTitle: String?
+        var firstPrompt: String?
         var lastPrompt: String?
 
         for text in [head, tail] {
@@ -503,12 +835,16 @@ public enum AgentSessionStoreScanner {
                     if type == "custom-title", let t = obj["customTitle"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         customTitle = t.trimmingCharacters(in: .whitespacesAndNewlines)
                     } else if type == "last-prompt", let p = obj["lastPrompt"] as? String, !p.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        lastPrompt = p.trimmingCharacters(in: .whitespacesAndNewlines)
-                    } else if lastPrompt == nil, type == "user",
+                        let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                        lastPrompt = trimmed
+                        if firstPrompt == nil { firstPrompt = trimmed }
+                    } else if type == "user",
                               let msg = obj["message"] as? [String: Any],
                               let content = msg["content"] as? String,
                               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        lastPrompt = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if firstPrompt == nil { firstPrompt = trimmed }
+                        lastPrompt = trimmed
                     }
                 }
             }
@@ -521,8 +857,12 @@ public enum AgentSessionStoreScanner {
 
         let age = now.timeIntervalSince(mtime)
         let status: RadarSessionStatus = age < 15 ? .working : .recent
-        let title = customTitle.map { truncateSingleLine($0, maxLength: 52) }
-            ?? lastPrompt.map { truncateSingleLine($0, maxLength: 52) }
+        let title = customTitle.flatMap { SessionTitleFormatter.format($0, maxLength: 48) }
+            ?? SessionTitleFormatter.selectBestTitle(
+                candidates: [lastPrompt, firstPrompt],
+                fallbackTitle: "claude · \(cwd.lastPathComponent)",
+                maxLength: 48
+            )
             ?? "claude · \(cwd.lastPathComponent)"
 
         return StoredAgentSessionRecord(
@@ -530,7 +870,7 @@ public enum AgentSessionStoreScanner {
             sessionID: resolvedID,
             workingDirectory: cwd,
             title: title,
-            preview: lastPrompt.map { truncateSingleLine($0, maxLength: 220) },
+            preview: (lastPrompt ?? firstPrompt).map { truncateSingleLine($0, maxLength: 220) },
             branchName: branch,
             status: status,
             lastModifiedAt: mtime,

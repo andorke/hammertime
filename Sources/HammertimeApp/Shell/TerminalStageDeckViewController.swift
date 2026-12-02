@@ -535,9 +535,11 @@ private final class DeckTerminalSlotView: HTIslandView {
         promoteButton.isHidden = !canPromoteToWorktree
 
         if isFocused {
-            customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.65) }
+            customBorderWidth = 1.5
+            customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.78) }
         } else {
-            customBorderColorProvider = nil
+            customBorderWidth = 1.0
+            customBorderColorProvider = { HTColors.panelBorder }
         }
         refreshTheme()
     }
@@ -562,8 +564,12 @@ private final class DeckTerminalSlotView: HTIslandView {
 
     override func refreshTheme() {
         super.refreshTheme()
-        headerView.layer?.backgroundColor = HTColors.islandSurface.resolvedCGColor(in: headerView)
-        titleLabel.textColor = HTColors.textPrimary
+        let headerBg: NSColor = isFocusedSlot
+            ? HTColors.islandElevated
+            : HTColors.islandSurface
+        headerView.layer?.backgroundColor = headerBg.resolvedCGColor(in: headerView)
+        divider.refreshTheme()
+        titleLabel.textColor = isFocusedSlot ? HTColors.textPrimary : HTColors.textSecondary
         switch currentSeverity {
         case .error: statusLabel.textColor = HTColors.signalError
         case .attention: statusLabel.textColor = HTColors.signalAttention
@@ -573,9 +579,13 @@ private final class DeckTerminalSlotView: HTIslandView {
         workspaceLabel.textColor = HTColors.textTertiary
         slotBadgeLabel.textColor = isFocusedSlot ? HTColors.accent : HTColors.textSecondary
         slotBadgeLabel.layer?.backgroundColor = (isFocusedSlot
-            ? HTColors.accent.withAlphaComponent(0.18)
+            ? HTColors.accent.withAlphaComponent(0.22)
             : HTColors.pillFill
         ).resolvedCGColor(in: slotBadgeLabel)
+        slotBadgeLabel.layer?.borderWidth = isFocusedSlot ? 0.75 : 0
+        slotBadgeLabel.layer?.borderColor = isFocusedSlot
+            ? HTColors.accent.withAlphaComponent(0.55).resolvedCGColor(in: slotBadgeLabel)
+            : nil
         statusDot.refreshTheme()
         isolationChip.refreshTheme()
     }

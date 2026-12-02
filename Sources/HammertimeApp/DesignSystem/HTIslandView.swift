@@ -34,6 +34,13 @@ class HTIslandView: NSView, HTThemeRefreshable {
         didSet { applyAppearance() }
     }
 
+    var customBorderWidth: CGFloat? {
+        didSet {
+            guard customBorderWidth != oldValue else { return }
+            applyAppearance()
+        }
+    }
+
     init(
         surfaceStep: SurfaceStep = .islandSurface,
         cornerRadius: CGFloat = HTDesignTokens.Radius.island,
@@ -83,7 +90,7 @@ class HTIslandView: NSView, HTThemeRefreshable {
         layer?.backgroundColor = resolvedSurfaceColor().resolvedCGColor(in: self)
         if showsBorder {
             let borderColor = customBorderColorProvider?() ?? HTColors.islandBorder
-            layer?.borderWidth = HTDesignTokens.Metrics.islandBorderWidth
+            layer?.borderWidth = customBorderWidth ?? HTDesignTokens.Metrics.islandBorderWidth
             layer?.borderColor = borderColor.resolvedCGColor(in: self)
         } else {
             layer?.borderWidth = 0

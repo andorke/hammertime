@@ -48,12 +48,13 @@ public struct SessionRadarScanOutput: Sendable, Equatable {
 }
 
 public enum SessionRadarEngine {
-    /// Performs a full live scan off the main actor: inspects OS processes + local agent stores
-    /// and merges them with Hammertime's own non-focused terminals against open workspaces.
+    /// Performs a full live scan off the main actor: inspects OS processes + peer Hammertime manifests +
+    /// local agent stores and merges them with Hammertime's own non-focused terminals against open workspaces.
     public static func scan(
         workspaces: [RadarWorkspaceTarget],
         internalTerminals: [RadarInternalTerminalSnapshot],
         storeLocations: AgentSessionStoreLocations = .default,
+        liveRegistry: LiveInstanceSessionRegistry? = nil,
         excludedAncestorPID: Int32 = getpid(),
         now: Date = Date()
     ) -> SessionRadarSnapshot {
@@ -62,6 +63,7 @@ public enum SessionRadarEngine {
             internalTerminals: internalTerminals,
             resumeCandidates: [],
             storeLocations: storeLocations,
+            liveRegistry: liveRegistry,
             excludedAncestorPID: excludedAncestorPID,
             now: now
         ).snapshot
@@ -73,6 +75,7 @@ public enum SessionRadarEngine {
         internalTerminals: [RadarInternalTerminalSnapshot],
         resumeCandidates: [InternalTerminalResumeCandidate],
         storeLocations: AgentSessionStoreLocations = .default,
+        liveRegistry: LiveInstanceSessionRegistry? = nil,
         excludedAncestorPID: Int32 = getpid(),
         now: Date = Date()
     ) -> SessionRadarScanOutput {
@@ -80,6 +83,7 @@ public enum SessionRadarEngine {
         let ownProcesses = resumeCandidates.isEmpty
             ? []
             : MacOSProcessScanner.scanOwnDescendantCLIProcesses(ancestorPID: excludedAncestorPID)
+        let peerInstances = liveRegistry?.readPeerManifests(excludingPID: excludedAncestorPID) ?? []
         let workspaceRoots = workspaces.flatMap { [$0.rootURL] + $0.additionalRootURLs }
         let storedSessions = AgentSessionStoreScanner.scanRecentSessions(
             locations: storeLocations,
@@ -91,6 +95,7 @@ public enum SessionRadarEngine {
             internalTerminals: internalTerminals,
             liveProcesses: liveProcesses,
             storedSessions: storedSessions,
+            peerInstances: peerInstances,
             now: now
         )
         let resolved = matchInternalTerminalSessions(
@@ -102,20 +107,29 @@ public enum SessionRadarEngine {
     }
 
     /// Deterministically assigns unique `(agentKind, resumeSessionID, summary)` to Hammertime's own terminal tabs.
-    /// Cascade: explicit initialCommand / existing ID → live child CLI process in same cwd → unique newest store record in same cwd.
+    /// Cascade: explicit initialCommand / existing ID → live child CLI process (exact cwd -> subdirectory) →
+    /// unique newest store record (exact cwd -> subdirectory, excluding broad roots ~ and /).
     public static func matchInternalTerminalSessions(
         candidates: [InternalTerminalResumeCandidate],
         ownProcesses: [LiveCLIProcessRecord],
-        storedSessions: [StoredAgentSessionRecord]
+        storedSessions: [StoredAgentSessionRecord],
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [UUID: ResolvedInternalTerminalMetadata] {
         guard !candidates.isEmpty else { return [:] }
 
-        let normalize: (URL) -> String = { url in
-            let resolved = FileTreeOperations.resolvedPathForContainment(url)
-            return (resolved.count > 1 && resolved.hasSuffix("/")) ? String(resolved.dropLast()) : resolved
+        let normalizedHome = normalizePath(homeDirectory)
+        let sortedStores = storedSessions.sorted {
+            if $0.lastModifiedAt != $1.lastModifiedAt { return $0.lastModifiedAt > $1.lastModifiedAt }
+            return $0.sessionID < $1.sessionID
+        }
+        let sortedOwnProcesses = ownProcesses.sorted { lhs, rhs in
+            if lhs.isRunningActively != rhs.isRunningActively { return lhs.isRunningActively }
+            let lhsStart = lhs.startedAt ?? .distantPast
+            let rhsStart = rhs.startedAt ?? .distantPast
+            if lhsStart != rhsStart { return lhsStart > rhsStart }
+            return lhs.pid < rhs.pid
         }
 
-        let sortedStores = storedSessions.sorted { $0.lastModifiedAt > $1.lastModifiedAt }
         var storeByKey: [String: StoredAgentSessionRecord] = [:]
         for record in sortedStores {
             storeByKey["\(record.agentKind.rawValue)::\(record.sessionID)"] = record
@@ -128,7 +142,7 @@ public enum SessionRadarEngine {
         // Pass 1: explicit initialCommand or already-known session IDs take first claim (prevents stealing)
         var pendingCandidates: [(candidate: InternalTerminalResumeCandidate, cwdPath: String, agentKind: RadarAgentKind?)] = []
         for candidate in candidates {
-            let cwdPath = normalize(candidate.workingDirectory)
+            let cwdPath = normalizePath(candidate.workingDirectory)
             let cmdClassification = candidate.initialCommand.flatMap { parseCommandClassification($0) }
             let explicitKind = cmdClassification?.agentKind ?? candidate.inferredAgentKind
             let explicitID = cmdClassification?.sessionID ?? candidate.existingResumeSessionID
@@ -141,25 +155,30 @@ public enum SessionRadarEngine {
                 result[candidate.tabID] = ResolvedInternalTerminalMetadata(
                     agentKind: kind,
                     resumeSessionID: sid,
-                    summary: store?.title ?? store?.preview
+                    summary: resolvedSummary(from: store)
                 )
             } else {
                 pendingCandidates.append((candidate, cwdPath, explicitKind))
             }
         }
 
-        // Pass 2: match own descendant processes by cwd
+        // Pass 2: match own descendant processes (exact cwd first, then subdirectory containment)
         var unmatchedAfterProc: [(candidate: InternalTerminalResumeCandidate, cwdPath: String, agentKind: RadarAgentKind?)] = []
         for entry in pendingCandidates {
-            if let proc = ownProcesses.first(where: { proc in
-                guard !claimedPIDs.contains(proc.pid), proc.agentKind.supportsResume else { return false }
-                let procCwd = normalize(proc.workingDirectory)
-                guard procCwd == entry.cwdPath else { return false }
-                if let expectedKind = entry.agentKind, expectedKind.supportsResume, expectedKind != proc.agentKind {
-                    return false
-                }
-                return true
-            }) {
+            let matchProc: (Bool) -> LiveCLIProcessRecord? = { allowContainment in
+                sortedOwnProcesses.first(where: { proc in
+                    guard !claimedPIDs.contains(proc.pid), proc.agentKind.supportsResume else { return false }
+                    if let expectedKind = entry.agentKind, expectedKind.supportsResume, expectedKind != proc.agentKind {
+                        return false
+                    }
+                    let procCwd = normalizePath(proc.workingDirectory)
+                    if procCwd == entry.cwdPath { return true }
+                    guard allowContainment else { return false }
+                    return pathsShareRepositoryScope(procCwd, entry.cwdPath, homePath: normalizedHome)
+                })
+            }
+
+            if let proc = matchProc(false) ?? matchProc(true) {
                 claimedPIDs.insert(proc.pid)
                 if let sid = proc.extractedSessionID, SessionRadarResumeCommandBuilder.isValidSessionID(sid) {
                     let key = "\(proc.agentKind.rawValue)::\(sid)"
@@ -168,29 +187,40 @@ public enum SessionRadarEngine {
                     result[entry.candidate.tabID] = ResolvedInternalTerminalMetadata(
                         agentKind: proc.agentKind,
                         resumeSessionID: sid,
-                        summary: store?.title ?? store?.preview
+                        summary: resolvedSummary(from: store)
                     )
                 } else {
-                    unmatchedAfterProc.append((entry.candidate, entry.cwdPath, proc.agentKind))
+                    unmatchedAfterProc.append((entry.candidate, normalizePath(proc.workingDirectory), proc.agentKind))
                 }
             } else {
                 unmatchedAfterProc.append(entry)
             }
         }
 
-        // Pass 3: pair remaining agent terminals uniquely with newest unclaimed store record in the exact cwd
+        // Pass 3: pair remaining agent terminals uniquely with newest unclaimed store record
+        // (exact cwd first, then subdirectory containment; preferring active/working records).
         for entry in unmatchedAfterProc {
             guard let kind = entry.agentKind, kind.supportsResume else { continue }
-            if let store = sortedStores.first(where: { record in
-                record.agentKind == kind
-                    && normalize(record.workingDirectory) == entry.cwdPath
-                    && !claimedSessionKeys.contains("\(record.agentKind.rawValue)::\(record.sessionID)")
-            }) {
+            let findStore: (Bool) -> StoredAgentSessionRecord? = { allowContainment in
+                let eligible = sortedStores.filter { record in
+                    guard record.agentKind == kind,
+                          !claimedSessionKeys.contains("\(record.agentKind.rawValue)::\(record.sessionID)") else {
+                        return false
+                    }
+                    let recordPaths = ([record.workingDirectory] + record.additionalWorkingDirectories).map(normalizePath)
+                    if recordPaths.contains(entry.cwdPath) { return true }
+                    guard allowContainment else { return false }
+                    return recordPaths.contains { pathsShareRepositoryScope($0, entry.cwdPath, homePath: normalizedHome) }
+                }
+                return eligible.first(where: { $0.status == .working }) ?? eligible.first
+            }
+
+            if let store = findStore(false) ?? findStore(true) {
                 claimedSessionKeys.insert("\(store.agentKind.rawValue)::\(store.sessionID)")
                 result[entry.candidate.tabID] = ResolvedInternalTerminalMetadata(
                     agentKind: kind,
                     resumeSessionID: store.sessionID,
-                    summary: store.title.isEmpty ? store.preview : store.title
+                    summary: resolvedSummary(from: store)
                 )
             } else {
                 result[entry.candidate.tabID] = ResolvedInternalTerminalMetadata(
@@ -202,6 +232,14 @@ public enum SessionRadarEngine {
         }
 
         return result
+    }
+
+    private static func resolvedSummary(from store: StoredAgentSessionRecord?) -> String? {
+        guard let store else { return nil }
+        if !store.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return store.title
+        }
+        return store.preview
     }
 
     private static func parseCommandClassification(_ command: String) -> MacOSProcessScanner.ProcessClassification? {
@@ -225,26 +263,65 @@ public enum SessionRadarEngine {
         internalTerminals: [RadarInternalTerminalSnapshot],
         liveProcesses: [LiveCLIProcessRecord],
         storedSessions: [StoredAgentSessionRecord],
+        peerInstances: [LiveInstanceManifest] = [],
         now: Date = Date(),
         maxRecentPerWorkspace: Int = 6,
+        maxUnmatchedRecent: Int = 20,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> SessionRadarSnapshot {
         let matcher = WorkspacePathMatcher(workspaces: workspaces, homeDirectory: homeDirectory)
+        let normalizedHome = normalizePath(homeDirectory)
 
-        // Index stored sessions by (agentKind, sessionID) and by (agentKind, resolvedCwd)
-        var storeByKey: [String: StoredAgentSessionRecord] = [:]
-        var storeByCwd: [String: [StoredAgentSessionRecord]] = [:]
-        for record in storedSessions {
-            storeByKey["\(record.agentKind.rawValue)::\(record.sessionID)"] = record
-            let resolvedPath = matcher.resolvePath(record.workingDirectory)
-            storeByCwd["\(record.agentKind.rawValue)::\(resolvedPath)", default: []].append(record)
+        // Precompute canonical paths and sort stored sessions deterministically (newest first).
+        let sortedStored = storedSessions.sorted {
+            if $0.lastModifiedAt != $1.lastModifiedAt {
+                return $0.lastModifiedAt > $1.lastModifiedAt
+            }
+            return $0.sessionID < $1.sessionID
         }
-        for key in storeByCwd.keys {
-            storeByCwd[key]?.sort { $0.lastModifiedAt > $1.lastModifiedAt }
+
+        struct IndexedStore {
+            let record: StoredAgentSessionRecord
+            let resolvedPaths: [String]
+            let matchedWorkspace: RadarWorkspaceTarget?
+            let key: String
         }
+
+        var storeByKey: [String: IndexedStore] = [:]
+        var storeByCwd: [String: [IndexedStore]] = [:]
+        var storesByAgent: [RadarAgentKind: [IndexedStore]] = [:]
+        var indexedStores: [IndexedStore] = []
+        indexedStores.reserveCapacity(sortedStored.count)
+
+        for record in sortedStored {
+            let paths = ([record.workingDirectory] + record.additionalWorkingDirectories).map { matcher.resolvePath($0) }
+            let matchedWS = paths.compactMap { matcher.match(path: $0) }.first
+            let key = "\(record.agentKind.rawValue)::\(record.sessionID)"
+            let indexed = IndexedStore(record: record, resolvedPaths: paths, matchedWorkspace: matchedWS, key: key)
+            indexedStores.append(indexed)
+            storeByKey[key] = indexed
+            storesByAgent[record.agentKind, default: []].append(indexed)
+            for path in paths {
+                storeByCwd["\(record.agentKind.rawValue)::\(path)", default: []].append(indexed)
+            }
+        }
+
+        // Index peer Hammertime manifests by PID for enrichment.
+        let peersByPID: [Int32: LiveInstanceManifest] = Dictionary(
+            uniqueKeysWithValues: peerInstances.map { ($0.pid, $0) }
+        )
+        var claimedPeerTerminalIDs: Set<UUID> = []
 
         var items: [RadarSessionItem] = []
         var claimedStoreKeys: Set<String> = []
+
+        // Reserve session IDs already owned by Hammertime's own open terminals (focused or background)
+        // so bare external CLI processes in the same repo cannot steal our own session IDs.
+        for term in internalTerminals where term.agentKind.supportsResume {
+            if let sid = term.resumeSessionID, !sid.isEmpty {
+                claimedStoreKeys.insert("\(term.agentKind.rawValue)::\(sid)")
+            }
+        }
 
         // 1. Non-focused background Hammertime terminals
         for term in internalTerminals where !term.isFocused {
@@ -268,38 +345,103 @@ public enum SessionRadarEngine {
                     matchedWorkspaceID: term.workspaceID,
                     matchedWorkspaceName: term.workspaceName,
                     branchName: term.branchName,
-                    sessionID: nil,
+                    sessionID: term.resumeSessionID,
                     commandSummary: nil,
                     lastActivityAt: term.lastActivityAt
                 )
             )
         }
 
-        // 2. Live external CLI processes
-        for proc in liveProcesses {
+        // 2. Live external CLI processes — deterministic 2-pass matching!
+        // Pass 2A: Processes with explicit extractedSessionID claim their store record first.
+        // Pass 2B: Remaining processes sorted deterministically by (isRunningActively DESC, startedAt DESC, pid ASC).
+        let explicitIDProcs = liveProcesses
+            .filter { $0.extractedSessionID != nil }
+            .sorted { $0.pid < $1.pid }
+        let implicitProcs = liveProcesses
+            .filter { $0.extractedSessionID == nil }
+            .sorted { lhs, rhs in
+                if lhs.isRunningActively != rhs.isRunningActively {
+                    return lhs.isRunningActively
+                }
+                let lhsStart = lhs.startedAt ?? .distantPast
+                let rhsStart = rhs.startedAt ?? .distantPast
+                if lhsStart != rhsStart {
+                    return lhsStart > rhsStart
+                }
+                return lhs.pid < rhs.pid
+            }
+
+        for proc in explicitIDProcs + implicitProcs {
             let resolvedCwd = matcher.resolvePath(proc.workingDirectory)
             let matched = matcher.match(path: resolvedCwd)
 
+            // Enrich if this process runs inside a live peer Hammertime instance (Dev <-> Release).
+            let peerManifest = proc.parentAppPID.flatMap { peersByPID[$0] }
+            var matchedPeerTerminal: LivePublishedTerminal?
+            if let peerManifest {
+                matchedPeerTerminal = matchPeerTerminal(
+                    for: proc,
+                    resolvedCwd: resolvedCwd,
+                    peer: peerManifest,
+                    claimedPeerTerminalIDs: claimedPeerTerminalIDs,
+                    homePath: normalizedHome
+                )
+                if let term = matchedPeerTerminal {
+                    claimedPeerTerminalIDs.insert(term.tabID)
+                }
+            }
+
+            let explicitSID = proc.extractedSessionID ?? matchedPeerTerminal?.resumeSessionID
+
             var matchedStore: StoredAgentSessionRecord?
-            if let sid = proc.extractedSessionID {
+            if let sid = explicitSID {
                 let key = "\(proc.agentKind.rawValue)::\(sid)"
                 if let exact = storeByKey[key] {
-                    matchedStore = exact
+                    matchedStore = exact.record
                     claimedStoreKeys.insert(key)
                 }
             }
+
             if matchedStore == nil, proc.agentKind.supportsResume {
-                if let candidates = storeByCwd["\(proc.agentKind.rawValue)::\(resolvedCwd)"] {
-                    if let unclaimed = candidates.first(where: { !claimedStoreKeys.contains("\(proc.agentKind.rawValue)::\($0.sessionID)") }) {
-                        matchedStore = unclaimed
-                        claimedStoreKeys.insert("\(proc.agentKind.rawValue)::\(unclaimed.sessionID)")
+                // Tier 1: exact canonical cwd match (preferring .working status, then freshest lastModifiedAt)
+                if let exactCandidates = storeByCwd["\(proc.agentKind.rawValue)::\(resolvedCwd)"] {
+                    let unclaimed = exactCandidates.filter { !claimedStoreKeys.contains($0.key) }
+                    if let picked = unclaimed.first(where: { $0.record.status == .working }) ?? unclaimed.first {
+                        matchedStore = picked.record
+                        claimedStoreKeys.insert(picked.key)
                     }
                 }
             }
 
-            let sessionID = proc.extractedSessionID ?? matchedStore?.sessionID
+            if matchedStore == nil, proc.agentKind.supportsResume {
+                // Tier 2: subdirectory / worktree containment (excluding broad roots ~ and /)
+                if let agentPool = storesByAgent[proc.agentKind] {
+                    let containmentCandidates = agentPool.filter { candidate in
+                        guard !claimedStoreKeys.contains(candidate.key) else { return false }
+                        if let matchedWS = matched, candidate.matchedWorkspace?.id == matchedWS.id {
+                            return true
+                        }
+                        return candidate.resolvedPaths.contains {
+                            pathsShareRepositoryScope(resolvedCwd, $0, homePath: normalizedHome)
+                        }
+                    }
+                    if let picked = containmentCandidates.first(where: { $0.record.status == .working }) ?? containmentCandidates.first {
+                        matchedStore = picked.record
+                        claimedStoreKeys.insert(picked.key)
+                    }
+                }
+            }
+
+            let sessionID = explicitSID ?? matchedStore?.sessionID
+            if let sid = sessionID {
+                claimedStoreKeys.insert("\(proc.agentKind.rawValue)::\(sid)")
+            }
+
             let status: RadarSessionStatus
-            if let storeStatus = matchedStore?.status, storeStatus == .needsInput || storeStatus == .error {
+            if let peerStatus = matchedPeerTerminal?.status, peerStatus == .needsInput || peerStatus == .error {
+                status = peerStatus
+            } else if let storeStatus = matchedStore?.status, storeStatus == .needsInput || storeStatus == .error {
                 status = storeStatus
             } else if proc.isRunningActively
                         || (matchedStore.map { now.timeIntervalSince($0.lastModifiedAt) < 15 } ?? false) {
@@ -309,8 +451,13 @@ public enum SessionRadarEngine {
             }
 
             let title: String
-            if let storeTitle = matchedStore?.title, !storeTitle.isEmpty {
+            if let peerManual = matchedPeerTerminal?.manualTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !peerManual.isEmpty {
+                title = "\(proc.agentKind.shortTag) · \(peerManual)"
+            } else if let storeTitle = matchedStore?.title, !storeTitle.isEmpty {
                 title = "\(proc.agentKind.shortTag) · \(storeTitle)"
+            } else if let peerSummary = matchedPeerTerminal?.summary.flatMap({ SessionTitleFormatter.format($0, maxLength: 48) }) {
+                title = "\(proc.agentKind.shortTag) · \(peerSummary)"
             } else if proc.agentKind.supportsResume {
                 let suffix = sessionID.map { String($0.prefix(8)) } ?? proc.workingDirectory.lastPathComponent
                 title = "\(proc.agentKind.shortTag) · \(suffix)"
@@ -318,14 +465,22 @@ public enum SessionRadarEngine {
                 title = proc.commandLineSummary
             }
 
+            let effectiveParentName = peerManifest?.appDisplayName ?? proc.parentAppName
+            let effectiveParentBundle = peerManifest?.bundleIdentifier
             let statusDetail = buildLiveProcessDetail(
-                proc: proc,
+                parentAppName: effectiveParentName,
+                tty: proc.tty,
+                startedAt: proc.startedAt,
                 status: status,
                 now: now
             )
 
-            let baseActivityAt = matchedStore?.lastModifiedAt ?? proc.startedAt ?? now
-            let activityAt = proc.isRunningActively ? max(baseActivityAt, now) : baseActivityAt
+            let baseActivityAt = max(
+                matchedStore?.lastModifiedAt ?? .distantPast,
+                matchedPeerTerminal?.lastActivityAt ?? .distantPast
+            )
+            let fallbackActivity = baseActivityAt == .distantPast ? (proc.startedAt ?? now) : baseActivityAt
+            let activityAt = proc.isRunningActively ? max(fallbackActivity, now) : fallbackActivity
 
             items.append(
                 RadarSessionItem(
@@ -334,17 +489,17 @@ public enum SessionRadarEngine {
                     origin: .externalProcess(
                         pid: proc.pid,
                         tty: proc.tty,
-                        parentAppName: proc.parentAppName,
-                        parentBundleID: nil
+                        parentAppName: effectiveParentName,
+                        parentBundleID: effectiveParentBundle
                     ),
                     status: status,
                     title: title,
                     statusDetail: statusDetail,
-                    previewText: matchedStore?.preview,
+                    previewText: matchedStore?.preview ?? matchedPeerTerminal?.summary,
                     workingDirectory: proc.workingDirectory,
                     matchedWorkspaceID: matched?.id,
                     matchedWorkspaceName: matched?.name,
-                    branchName: matchedStore?.branchName,
+                    branchName: matchedPeerTerminal?.branchName ?? matchedStore?.branchName,
                     sessionID: sessionID,
                     commandSummary: proc.commandLineSummary,
                     lastActivityAt: activityAt
@@ -352,37 +507,97 @@ public enum SessionRadarEngine {
             )
         }
 
-        // 3. Recent stored sessions not already paired with a live external process
-        // (Also skip sessions whose exact cwd + agent is currently focused inside Hammertime only if
-        // they were updated < 15s ago and there's a focused terminal in that workspace of the same agent.)
-        let focusedAgentKeys: Set<String> = Set(
-            internalTerminals
-                .filter { $0.isFocused && $0.agentKind.supportsResume }
-                .map { "\($0.agentKind.rawValue)::\(matcher.resolvePath($0.workingDirectory))" }
-        )
+        // 2C. Live peer Hammertime agent terminals not paired with an OS process (e.g. newly started or pending transition)
+        for peer in peerInstances {
+            for term in peer.terminals where !term.isPendingRestore && !claimedPeerTerminalIDs.contains(term.tabID) {
+                guard term.agentKind.supportsResume else { continue }
+                if let sid = term.resumeSessionID {
+                    let key = "\(term.agentKind.rawValue)::\(sid)"
+                    if claimedStoreKeys.contains(key) { continue }
+                    claimedStoreKeys.insert(key)
+                }
+                let cwdURL = URL(fileURLWithPath: term.workingDirectoryPath).standardizedFileURL
+                let resolvedCwd = matcher.resolvePath(cwdURL)
+                let matched = matcher.match(path: resolvedCwd)
+                let displayTitle = "\(term.agentKind.shortTag) · \(term.effectiveDisplayTitle)"
+                let detail = buildLiveProcessDetail(
+                    parentAppName: peer.appDisplayName,
+                    tty: nil,
+                    startedAt: nil,
+                    status: term.status,
+                    now: now
+                )
+                items.append(
+                    RadarSessionItem(
+                        id: "peer::\(peer.pid)::\(term.tabID.uuidString)",
+                        agentKind: term.agentKind,
+                        origin: .externalProcess(
+                            pid: peer.pid,
+                            tty: nil,
+                            parentAppName: peer.appDisplayName,
+                            parentBundleID: peer.bundleIdentifier
+                        ),
+                        status: term.status,
+                        title: displayTitle,
+                        statusDetail: detail,
+                        previewText: term.summary,
+                        workingDirectory: cwdURL,
+                        matchedWorkspaceID: matched?.id,
+                        matchedWorkspaceName: matched?.name,
+                        branchName: term.branchName,
+                        sessionID: term.resumeSessionID,
+                        commandSummary: nil,
+                        lastActivityAt: term.lastActivityAt
+                    )
+                )
+            }
+        }
+
+        // 3. Recent stored sessions not already paired with a live external process.
+        // Targeted focused-terminal suppression:
+        // - Hide exact `resumeSessionID` of focused Hammertime tabs;
+        // - For a focused tab without a resolved `resumeSessionID`, hide at most 1 freshest matching record (<120s),
+        //   never suppressing sibling sessions of the same agent in the same workspace!
+        var focusedSessionKeys: Set<String> = []
+        var unidentifiedFocusedBudget: [String: Int] = [:]
+        for term in internalTerminals where term.isFocused && term.agentKind.supportsResume {
+            if let sid = term.resumeSessionID, !sid.isEmpty {
+                focusedSessionKeys.insert("\(term.agentKind.rawValue)::\(sid)")
+            } else {
+                let cwdKey = "\(term.agentKind.rawValue)::\(matcher.resolvePath(term.workingDirectory))"
+                unidentifiedFocusedBudget[cwdKey, default: 0] += 1
+            }
+        }
 
         var recentCountsByWorkspace: [UUID: Int] = [:]
         var unmatchedRecentCount = 0
-        let sortedStored = storedSessions.sorted { $0.lastModifiedAt > $1.lastModifiedAt }
 
-        for record in sortedStored {
-            let key = "\(record.agentKind.rawValue)::\(record.sessionID)"
-            guard !claimedStoreKeys.contains(key) else { continue }
+        for indexed in indexedStores {
+            let record = indexed.record
+            guard !claimedStoreKeys.contains(indexed.key) else { continue }
+            guard !focusedSessionKeys.contains(indexed.key) else { continue }
 
-            let resolvedCwd = matcher.resolvePath(record.workingDirectory)
-            // Avoid echoing the exact currently focused Hammertime agent session back as "External/Recent"
-            if focusedAgentKeys.contains("\(record.agentKind.rawValue)::\(resolvedCwd)"),
-               now.timeIntervalSince(record.lastModifiedAt) < 120 {
-                continue
+            // Check at-most-1 suppression for focused tabs lacking a known resumeSessionID
+            if now.timeIntervalSince(record.lastModifiedAt) < 120 {
+                var suppressed = false
+                for path in indexed.resolvedPaths {
+                    let cwdKey = "\(record.agentKind.rawValue)::\(path)"
+                    if let remaining = unidentifiedFocusedBudget[cwdKey], remaining > 0 {
+                        unidentifiedFocusedBudget[cwdKey] = remaining - 1
+                        suppressed = true
+                        break
+                    }
+                }
+                if suppressed { continue }
             }
 
-            let matched = matcher.match(path: resolvedCwd)
+            let matched = indexed.matchedWorkspace
             if let wsID = matched?.id {
                 let count = recentCountsByWorkspace[wsID] ?? 0
                 guard count < maxRecentPerWorkspace else { continue }
                 recentCountsByWorkspace[wsID] = count + 1
             } else {
-                guard unmatchedRecentCount < 6 else { continue }
+                guard unmatchedRecentCount < maxUnmatchedRecent else { continue }
                 unmatchedRecentCount += 1
             }
 
@@ -401,7 +616,7 @@ public enum SessionRadarEngine {
 
             items.append(
                 RadarSessionItem(
-                    id: "store::\(key)",
+                    id: "store::\(indexed.key)",
                     agentKind: record.agentKind,
                     origin: .recentHistory(storeName: record.storeName),
                     status: record.status,
@@ -435,19 +650,80 @@ public enum SessionRadarEngine {
         return SessionRadarSnapshot(scannedAt: now, items: items)
     }
 
+    private static func matchPeerTerminal(
+        for proc: LiveCLIProcessRecord,
+        resolvedCwd: String,
+        peer: LiveInstanceManifest,
+        claimedPeerTerminalIDs: Set<UUID>,
+        homePath: String
+    ) -> LivePublishedTerminal? {
+        let candidates = peer.terminals.filter { term in
+            !term.isPendingRestore && !claimedPeerTerminalIDs.contains(term.tabID)
+        }
+        // 1. Exact resumeSessionID match
+        if let sid = proc.extractedSessionID {
+            if let exact = candidates.first(where: { $0.agentKind == proc.agentKind && $0.resumeSessionID == sid }) {
+                return exact
+            }
+        }
+        // 2. Exact cwd + matching agentKind
+        if let exactCwd = candidates.first(where: {
+            $0.agentKind == proc.agentKind
+                && normalizePath(URL(fileURLWithPath: $0.workingDirectoryPath)) == resolvedCwd
+        }) {
+            return exactCwd
+        }
+        // 3. Exact cwd (even if peer tab didn't classify agentKind yet)
+        if let anyExactCwd = candidates.first(where: {
+            normalizePath(URL(fileURLWithPath: $0.workingDirectoryPath)) == resolvedCwd
+        }) {
+            return anyExactCwd
+        }
+        // 4. Subdirectory / worktree containment with same agentKind
+        return candidates.first(where: {
+            $0.agentKind == proc.agentKind
+                && pathsShareRepositoryScope(
+                    resolvedCwd,
+                    normalizePath(URL(fileURLWithPath: $0.workingDirectoryPath)),
+                    homePath: homePath
+                )
+        })
+    }
+
+    private static func pathsShareRepositoryScope(_ lhs: String, _ rhs: String, homePath: String) -> Bool {
+        if lhs == rhs { return true }
+        // Never allow ~ or / to swallow child repositories via prefix containment.
+        if lhs == homePath || rhs == homePath || lhs == "/" || rhs == "/" {
+            return false
+        }
+        let lhsPrefix = lhs.hasSuffix("/") ? lhs : lhs + "/"
+        let rhsPrefix = rhs.hasSuffix("/") ? rhs : rhs + "/"
+        return lhs.hasPrefix(rhsPrefix) || rhs.hasPrefix(lhsPrefix)
+    }
+
+    private static func normalizePath(_ url: URL) -> String {
+        let resolved = FileTreeOperations.resolvedPathForContainment(url)
+        if resolved.count > 1 && resolved.hasSuffix("/") {
+            return String(resolved.dropLast())
+        }
+        return resolved
+    }
+
     private static func buildLiveProcessDetail(
-        proc: LiveCLIProcessRecord,
+        parentAppName: String?,
+        tty: String?,
+        startedAt: Date?,
         status: RadarSessionStatus,
         now: Date
     ) -> String {
         var parts: [String] = [status.russianLabel]
-        if let app = proc.parentAppName, !app.isEmpty {
+        if let app = parentAppName, !app.isEmpty {
             parts.append(app)
         }
-        if let tty = proc.tty, !tty.isEmpty {
+        if let tty, !tty.isEmpty {
             parts.append(tty)
         }
-        if let started = proc.startedAt {
+        if let started = startedAt {
             let elapsed = max(0, now.timeIntervalSince(started))
             if elapsed >= 60 {
                 parts.append(formatRussianDurationShort(elapsed))

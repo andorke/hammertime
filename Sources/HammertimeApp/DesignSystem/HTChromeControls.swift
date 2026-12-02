@@ -212,8 +212,114 @@ extension HTFrostedView: HTThemeRefreshable {
 
 @MainActor
 class HTSplitView: NSSplitView {
-    override var dividerThickness: CGFloat { 1 }
-    override var dividerColor: NSColor { HTColors.hairline }
+    private var hoveredDividerIndex: Int?
+    private var trackingArea: NSTrackingArea?
+
+    override var dividerThickness: CGFloat { 5 }
+    override var dividerColor: NSColor { HTColors.strongDivider }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let nextHover = dividerIndex(at: point)
+        if nextHover != hoveredDividerIndex {
+            hoveredDividerIndex = nextHover
+            needsDisplay = true
+        }
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredDividerIndex != nil {
+            hoveredDividerIndex = nil
+            needsDisplay = true
+        }
+        super.mouseExited(with: event)
+    }
+
+    private func dividerIndex(at point: NSPoint) -> Int? {
+        let count = arrangedSubviews.count
+        guard count > 1 else { return nil }
+        for index in 0..<(count - 1) {
+            let rect = dividerRect(at: index)
+            if rect.insetBy(dx: -3, dy: -3).contains(point) {
+                return index
+            }
+        }
+        return nil
+    }
+
+    private func dividerRect(at index: Int) -> NSRect {
+        let first = arrangedSubviews[index].frame
+        if isVertical {
+            return NSRect(x: first.maxX, y: 0, width: dividerThickness, height: bounds.height)
+        } else {
+            return NSRect(x: 0, y: first.maxY, width: bounds.width, height: dividerThickness)
+        }
+    }
+
+    override func drawDivider(in rect: NSRect) {
+        let isHovered = hoveredDividerIndex.map { dividerRect(at: $0).intersects(rect.insetBy(dx: -2, dy: -2)) } ?? false
+        let lineColor = (isHovered ? HTColors.accent : HTColors.strongDivider).resolvedColor(in: self)
+        let gripColor = (isHovered ? HTColors.accent : HTColors.focusBorder).resolvedColor(in: self)
+
+        lineColor.setFill()
+        if isVertical {
+            let lineW: CGFloat = isHovered ? 2.0 : 1.5
+            let lineRect = NSRect(
+                x: rect.midX - lineW / 2,
+                y: rect.minY,
+                width: lineW,
+                height: rect.height
+            )
+            lineRect.fill()
+
+            let pillH = min(30, max(14, rect.height * 0.14))
+            let pillW: CGFloat = 3
+            let pillRect = NSRect(
+                x: rect.midX - pillW / 2,
+                y: rect.midY - pillH / 2,
+                width: pillW,
+                height: pillH
+            )
+            gripColor.setFill()
+            NSBezierPath(roundedRect: pillRect, xRadius: 1.5, yRadius: 1.5).fill()
+        } else {
+            let lineH: CGFloat = isHovered ? 2.0 : 1.5
+            let lineRect = NSRect(
+                x: rect.minX,
+                y: rect.midY - lineH / 2,
+                width: rect.width,
+                height: lineH
+            )
+            lineRect.fill()
+
+            let pillW = min(32, max(16, rect.width * 0.16))
+            let pillH: CGFloat = 3
+            let pillRect = NSRect(
+                x: rect.midX - pillW / 2,
+                y: rect.midY - pillH / 2,
+                width: pillW,
+                height: pillH
+            )
+            gripColor.setFill()
+            NSBezierPath(roundedRect: pillRect, xRadius: 1.5, yRadius: 1.5).fill()
+        }
+    }
 }
 
 @MainActor

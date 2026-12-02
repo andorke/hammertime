@@ -63,11 +63,17 @@ final class GitLogBranchesViewController: NSViewController, NSOutlineViewDataSou
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        if let saved = UserDefaults.standard.array(forKey: Self.favoritesDefaultsKey) as? [String] {
-            favorites = Set(saved)
-        }
+        favorites = Set(HammertimeAppDelegate.sharedUIStateStore.load().favoriteGitBranches)
         setupUI()
         refreshTheme()
+    }
+
+    func reloadSharedUIPreferences() {
+        let next = Set(HammertimeAppDelegate.sharedUIStateStore.load().favoriteGitBranches)
+        if next != favorites {
+            favorites = next
+            rebuildTree()
+        }
     }
 
     private func setupUI() {
@@ -529,7 +535,10 @@ final class GitLogBranchesViewController: NSViewController, NSOutlineViewDataSou
         } else {
             favorites.insert(item.fullName)
         }
-        UserDefaults.standard.set(Array(favorites), forKey: Self.favoritesDefaultsKey)
+        let encoded = Array(favorites).sorted()
+        _ = try? HammertimeAppDelegate.sharedUIStateStore.update { state in
+            state.favoriteGitBranches = encoded
+        }
         rebuildTree()
     }
 

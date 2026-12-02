@@ -1,4 +1,51 @@
+import Darwin
 import Foundation
+
+@_silgen_name("flock")
+private func bsdFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
+public enum StoreFileLock {
+    private static let threadDictPrefix = "dev.hammertime.storeFileLock."
+
+    /// Acquires an inter-process POSIX `flock` (`LOCK_EX`) on `<directory>/.store.lock`
+    /// with per-thread re-entrancy so nested store/migrator calls on the same thread never deadlock.
+    public static func withExclusiveLock<T>(in directory: URL, _ body: () throws -> T) throws -> T {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let lockURL = directory.standardizedFileURL.appendingPathComponent(".store.lock", isDirectory: false)
+        let key = threadDictPrefix + FileTreeOperations.resolvedPathForContainment(lockURL)
+
+        let threadDict = Thread.current.threadDictionary
+        let currentDepth = (threadDict[key] as? Int) ?? 0
+        if currentDepth > 0 {
+            threadDict[key] = currentDepth + 1
+            defer { threadDict[key] = currentDepth }
+            return try body()
+        }
+
+        let fd = lockURL.path.withCString { cPath in
+            Darwin.open(cPath, O_CREAT | O_RDWR, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            return try body()
+        }
+
+        var lockResult: Int32
+        repeat {
+            lockResult = bsdFlock(fd, LOCK_EX)
+        } while lockResult != 0 && errno == EINTR
+
+        threadDict[key] = 1
+        defer {
+            threadDict.removeObject(forKey: key)
+            if lockResult == 0 {
+                _ = bsdFlock(fd, LOCK_UN)
+            }
+            Darwin.close(fd)
+        }
+        return try body()
+    }
+}
 
 public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     public static let defaultSectionHeightRatios: [String: Double] = [
@@ -9,6 +56,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public var name: String
     public var updatedAt: Date
+    public var storeRevision: Int
     public var workspaces: [SavedWorkspaceSnapshot]
     public var activeWorkspaceID: UUID?
     public var isSidebarVisible: Bool
@@ -24,6 +72,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         case id
         case name
         case updatedAt
+        case storeRevision
         case workspaces
         case activeWorkspaceID
         case isSidebarVisible
@@ -40,6 +89,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         id: UUID = UUID(),
         name: String,
         updatedAt: Date = Date(),
+        storeRevision: Int = 0,
         workspaces: [SavedWorkspaceSnapshot] = [],
         activeWorkspaceID: UUID? = nil,
         isSidebarVisible: Bool = true,
@@ -54,6 +104,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         self.id = id
         self.name = name
         self.updatedAt = updatedAt
+        self.storeRevision = storeRevision
         self.workspaces = workspaces
         self.activeWorkspaceID = activeWorkspaceID
         self.isSidebarVisible = isSidebarVisible
@@ -71,6 +122,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        storeRevision = try container.decodeIfPresent(Int.self, forKey: .storeRevision) ?? 0
         workspaces = try container.decode([SavedWorkspaceSnapshot].self, forKey: .workspaces)
         activeWorkspaceID = try container.decodeIfPresent(UUID.self, forKey: .activeWorkspaceID)
         isSidebarVisible = try container.decode(Bool.self, forKey: .isSidebarVisible)
@@ -88,7 +140,8 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         name: String,
         appState: AppWorkspaceState,
         sectionHeightRatios: [SidebarSection: Double],
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        storeRevision: Int = 0
     ) -> HammertimeProject {
         var encodedRatios: [String: Double] = [:]
         for (section, ratio) in sectionHeightRatios {
@@ -115,6 +168,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
             id: id,
             name: name,
             updatedAt: updatedAt,
+            storeRevision: storeRevision,
             workspaces: appState.workspaces.map { SavedWorkspaceSnapshot(workspace: $0) },
             activeWorkspaceID: appState.activeWorkspaceID,
             isSidebarVisible: appState.isSidebarVisible,
@@ -133,14 +187,102 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         sectionHeightRatios: [SidebarSection: Double],
         updatedAt: Date = Date()
     ) {
+        let preservedRevision = storeRevision
         let next = Self.snapshot(
             id: id,
             name: name,
             appState: appState,
             sectionHeightRatios: sectionHeightRatios,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            storeRevision: preservedRevision
         )
         self = next
+    }
+
+    /// Non-destructively merges concurrent updates written by another Hammertime instance (`disk`)
+    /// into the current instance's snapshot (`local`):
+    /// - Preserves `local`'s workspace order, active selection, and live terminal tabs.
+    /// - Appends workspaces added on `disk` (deduplicated by canonical `rootPath`) with all their saved tabs.
+    /// - For workspaces present in both, adopts `disk`'s saved terminal tabs if `local` has none,
+    ///   or appends tabs created/interacted with more recently than `local.updatedAt`.
+    public static func mergingConcurrentChanges(
+        disk: HammertimeProject,
+        local: HammertimeProject
+    ) -> HammertimeProject {
+        var merged = local
+        merged.updatedAt = max(disk.updatedAt, local.updatedAt)
+        merged.workspaces = mergeWorkspaces(
+            primary: local.workspaces,
+            secondary: disk.workspaces,
+            unionAllTabs: false,
+            newerTabCutoff: local.updatedAt
+        )
+        if merged.activeWorkspaceID == nil {
+            merged.activeWorkspaceID = disk.activeWorkspaceID ?? merged.workspaces.first?.id
+        }
+        return merged
+    }
+
+    /// Non-destructively unions workspaces and saved tabs during one-time Dev -> Release migration.
+    public static func mergingForMigration(
+        into target: HammertimeProject,
+        from source: HammertimeProject
+    ) -> HammertimeProject {
+        var merged = target
+        merged.updatedAt = max(target.updatedAt, source.updatedAt)
+        merged.storeRevision = max(target.storeRevision, source.storeRevision) + 1
+        merged.workspaces = mergeWorkspaces(
+            primary: target.workspaces,
+            secondary: source.workspaces,
+            unionAllTabs: true,
+            newerTabCutoff: nil
+        )
+        if merged.activeWorkspaceID == nil {
+            merged.activeWorkspaceID = source.activeWorkspaceID ?? merged.workspaces.first?.id
+        }
+        return merged
+    }
+
+    private static func mergeWorkspaces(
+        primary: [SavedWorkspaceSnapshot],
+        secondary: [SavedWorkspaceSnapshot],
+        unionAllTabs: Bool,
+        newerTabCutoff: Date?
+    ) -> [SavedWorkspaceSnapshot] {
+        var result = primary
+        var indexByCanonicalPath: [String: Int] = [:]
+        var indexByID: [UUID: Int] = [:]
+        for (idx, ws) in result.enumerated() {
+            indexByCanonicalPath[canonicalWorkspaceKey(ws.rootPath)] = idx
+            indexByID[ws.id] = idx
+        }
+
+        for candidate in secondary {
+            let key = canonicalWorkspaceKey(candidate.rootPath)
+            if let existingIdx = indexByID[candidate.id] ?? indexByCanonicalPath[key] {
+                result[existingIdx] = result[existingIdx].mergingTabs(
+                    from: candidate,
+                    unionAllTabs: unionAllTabs,
+                    newerTabCutoff: newerTabCutoff
+                )
+            } else {
+                let newIndex = result.count
+                result.append(candidate)
+                indexByCanonicalPath[key] = newIndex
+                indexByID[candidate.id] = newIndex
+            }
+        }
+        return result
+    }
+
+    static func canonicalWorkspaceKey(_ rawPath: String) -> String {
+        guard !rawPath.isEmpty else { return "" }
+        let url = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let resolved = FileTreeOperations.resolvedPathForContainment(url)
+        if resolved.count > 1 && resolved.hasSuffix("/") {
+            return String(resolved.dropLast())
+        }
+        return resolved
     }
 
     public func hasSameLayout(as other: HammertimeProject) -> Bool {
@@ -321,6 +463,73 @@ public struct SavedWorkspaceSnapshot: Codable, Identifiable, Equatable, Sendable
             recentFileURLs: recentURLs
         )
     }
+
+    func mergingTabs(
+        from other: SavedWorkspaceSnapshot,
+        unionAllTabs: Bool,
+        newerTabCutoff: Date?
+    ) -> SavedWorkspaceSnapshot {
+        var copy = self
+        var mergedRecent = copy.recentFilePaths
+        var seenRecent = Set(mergedRecent)
+        for path in other.recentFilePaths where !seenRecent.contains(path) {
+            mergedRecent.append(path)
+            seenRecent.insert(path)
+        }
+        copy.recentFilePaths = Array(mergedRecent.prefix(32))
+
+        let existingTabs = copy.mainPaneRoot.allSavedTabs()
+        let existingTabIDs = Set(existingTabs.map(\.id))
+        let existingTerminalCount = existingTabs.filter {
+            if case .terminal = $0.kind { return true }
+            return false
+        }.count
+        let existingResumeKeys: Set<String> = Set(existingTabs.compactMap { tab in
+            guard case .terminal(let saved) = tab.kind,
+                  let kind = saved.agentKind,
+                  let sid = saved.resumeSessionID else { return nil }
+            return "\(kind.rawValue)::\(sid)"
+        })
+
+        let incomingTabs = other.mainPaneRoot.allSavedTabs()
+        var toAppend: [SavedTabItem] = []
+        var appendedResumeKeys = existingResumeKeys
+
+        for tab in incomingTabs {
+            guard !existingTabIDs.contains(tab.id) else { continue }
+            switch tab.kind {
+            case .terminal(let saved):
+                if let kind = saved.agentKind, let sid = saved.resumeSessionID {
+                    let key = "\(kind.rawValue)::\(sid)"
+                    if appendedResumeKeys.contains(key) { continue }
+                    appendedResumeKeys.insert(key)
+                }
+                let shouldInclude: Bool
+                if unionAllTabs || existingTerminalCount == 0 {
+                    shouldInclude = true
+                } else if let cutoff = newerTabCutoff, let activeAt = saved.lastActiveAt {
+                    shouldInclude = activeAt > cutoff
+                } else {
+                    shouldInclude = false
+                }
+                if shouldInclude {
+                    toAppend.append(tab)
+                }
+            case .file, .diff, .projectTree:
+                if unionAllTabs && existingTabs.isEmpty {
+                    toAppend.append(tab)
+                }
+            }
+        }
+
+        if !toAppend.isEmpty {
+            copy.mainPaneRoot = copy.mainPaneRoot.appendingTabs(toAppend, toGroupID: copy.activeGroupID)
+        }
+        if copy.preferredIsolationMode == .local && other.preferredIsolationMode.isWorktree {
+            copy.preferredIsolationMode = other.preferredIsolationMode
+        }
+        return copy
+    }
 }
 
 public indirect enum SavedPaneNode: Codable, Equatable, Sendable {
@@ -403,6 +612,43 @@ public indirect enum SavedPaneNode: Codable, Equatable, Sendable {
                 ratio: min(max(ratio, 0.1), 0.9),
                 first: first.toMainPaneNode(workspaceRoot: workspaceRoot),
                 second: second.toMainPaneNode(workspaceRoot: workspaceRoot)
+            )
+        }
+    }
+
+    public func allSavedTabs() -> [SavedTabItem] {
+        switch self {
+        case .tabs(let group):
+            return group.tabs
+        case .split(_, _, let first, let second):
+            return first.allSavedTabs() + second.allSavedTabs()
+        }
+    }
+
+    func appendingTabs(_ tabs: [SavedTabItem], toGroupID targetID: UUID) -> SavedPaneNode {
+        guard !tabs.isEmpty else { return self }
+        if containsGroup(id: targetID) {
+            return appendingTabsRecursive(tabs, targetID: targetID)
+        }
+        return appendingTabsRecursive(tabs, targetID: firstGroupID)
+    }
+
+    private func appendingTabsRecursive(_ tabs: [SavedTabItem], targetID: UUID) -> SavedPaneNode {
+        switch self {
+        case .tabs(var group):
+            if group.id == targetID {
+                group.tabs.append(contentsOf: tabs)
+                if group.activeTabID == nil {
+                    group.activeTabID = group.tabs.first?.id
+                }
+            }
+            return .tabs(group)
+        case .split(let axis, let ratio, let first, let second):
+            return .split(
+                axis: axis,
+                ratio: ratio,
+                first: first.appendingTabsRecursive(tabs, targetID: targetID),
+                second: second.appendingTabsRecursive(tabs, targetID: targetID)
             )
         }
     }
@@ -735,6 +981,108 @@ public final class HammertimeProjectStore: Sendable {
 
     public func listProjects() -> [HammertimeProject] {
         let fm = FileManager.default
+        guard fm.fileExists(atPath: projectsDirectory.path) else { return [] }
+        return (try? StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            listProjectsUnlocked()
+        }) ?? listProjectsUnlocked()
+    }
+
+    public func loadProject(id: UUID) -> HammertimeProject? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: projectFileURL(for: id).path) else { return nil }
+        return (try? StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            loadProjectUnlocked(id: id)
+        }) ?? loadProjectUnlocked(id: id)
+    }
+
+    public func loadProjectRevision(id: UUID) -> Int? {
+        loadProject(id: id)?.storeRevision
+    }
+
+    public func saveProject(_ project: HammertimeProject) throws {
+        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            try saveProjectUnlocked(project)
+        }
+    }
+
+    /// Saves a project under an exclusive inter-process file lock with optimistic revision checking.
+    /// If another Hammertime instance incremented `storeRevision` on disk beyond `baseRevision`,
+    /// merges concurrent disk changes non-destructively before writing `disk.storeRevision + 1`.
+    @discardableResult
+    public func saveProjectMerged(_ project: HammertimeProject, baseRevision: Int) throws -> HammertimeProject {
+        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            let disk = loadProjectUnlocked(id: project.id)
+            var toWrite: HammertimeProject
+            if let disk, disk.storeRevision > baseRevision {
+                toWrite = HammertimeProject.mergingConcurrentChanges(disk: disk, local: project)
+                toWrite.storeRevision = disk.storeRevision + 1
+            } else {
+                toWrite = project
+                toWrite.storeRevision = max(baseRevision, disk?.storeRevision ?? 0) + 1
+            }
+            try saveProjectUnlocked(toWrite)
+            return toWrite
+        }
+    }
+
+    public func deleteProject(id: UUID) throws {
+        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            let fm = FileManager.default
+            let url = projectFileURL(for: id)
+            if fm.fileExists(atPath: url.path) {
+                try fm.removeItem(at: url)
+            }
+            if let data = try? Data(contentsOf: sessionFileURL),
+               let multiWindow = try? Self.makeDecoder().decode(MultiWindowState.self, from: data) {
+                let remaining = multiWindow.windows.filter { $0.projectID != id }
+                if remaining.count != multiWindow.windows.count {
+                    let updated = MultiWindowState(
+                        version: multiWindow.version,
+                        windows: remaining,
+                        activeWindowID: multiWindow.activeWindowID
+                    )
+                    try saveMultiWindowUnlocked(updated)
+                }
+            } else if let pointer = readSessionPointer(), pointer.lastProjectID == id {
+                try setLastProjectIDUnlocked(nil)
+            }
+        }
+    }
+
+    public func loadLastProject() -> HammertimeProject? {
+        if let multiWindow = loadMultiWindow() {
+            let activeWindow = multiWindow.windows.first { $0.id == multiWindow.activeWindowID }
+                ?? multiWindow.windows.first
+            guard let projectID = activeWindow?.projectID else {
+                return nil
+            }
+            return loadProject(id: projectID)
+        }
+        return nil
+    }
+
+    public func setLastProjectID(_ id: UUID?) throws {
+        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            try setLastProjectIDUnlocked(id)
+        }
+    }
+
+    public func saveMultiWindow(_ state: MultiWindowState) throws {
+        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            try saveMultiWindowUnlocked(state)
+        }
+    }
+
+    public func loadMultiWindow() -> MultiWindowState? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sessionFileURL.path) else { return nil }
+        return (try? StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            loadMultiWindowUnlocked()
+        }) ?? loadMultiWindowUnlocked()
+    }
+
+    private func listProjectsUnlocked() -> [HammertimeProject] {
+        let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: projectsDirectory,
             includingPropertiesForKeys: nil,
@@ -762,7 +1110,7 @@ public final class HammertimeProjectStore: Sendable {
         }
     }
 
-    public func loadProject(id: UUID) -> HammertimeProject? {
+    private func loadProjectUnlocked(id: UUID) -> HammertimeProject? {
         let url = projectFileURL(for: id)
         guard let data = try? Data(contentsOf: url) else {
             return nil
@@ -770,62 +1118,28 @@ public final class HammertimeProjectStore: Sendable {
         return try? Self.makeDecoder().decode(HammertimeProject.self, from: data)
     }
 
-    public func saveProject(_ project: HammertimeProject) throws {
+    private func saveProjectUnlocked(_ project: HammertimeProject) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: projectsDirectory, withIntermediateDirectories: true)
         let data = try Self.makeEncoder().encode(project)
         try data.write(to: projectFileURL(for: project.id), options: .atomic)
     }
 
-    public func deleteProject(id: UUID) throws {
-        let fm = FileManager.default
-        let url = projectFileURL(for: id)
-        if fm.fileExists(atPath: url.path) {
-            try fm.removeItem(at: url)
-        }
-        if let data = try? Data(contentsOf: sessionFileURL),
-           let multiWindow = try? Self.makeDecoder().decode(MultiWindowState.self, from: data) {
-            let remaining = multiWindow.windows.filter { $0.projectID != id }
-            if remaining.count != multiWindow.windows.count {
-                let updated = MultiWindowState(
-                    version: multiWindow.version,
-                    windows: remaining,
-                    activeWindowID: multiWindow.activeWindowID
-                )
-                try saveMultiWindow(updated)
-            }
-        } else if let pointer = readSessionPointer(), pointer.lastProjectID == id {
-            try setLastProjectID(nil)
-        }
-    }
-
-    public func loadLastProject() -> HammertimeProject? {
-        if let multiWindow = loadMultiWindow() {
-            let activeWindow = multiWindow.windows.first { $0.id == multiWindow.activeWindowID }
-                ?? multiWindow.windows.first
-            guard let projectID = activeWindow?.projectID else {
-                return nil
-            }
-            return loadProject(id: projectID)
-        }
-        return nil
-    }
-
-    public func setLastProjectID(_ id: UUID?) throws {
+    private func setLastProjectIDUnlocked(_ id: UUID?) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         let data = try Self.makeEncoder().encode(SessionPointer(lastProjectID: id))
         try data.write(to: sessionFileURL, options: .atomic)
     }
 
-    public func saveMultiWindow(_ state: MultiWindowState) throws {
+    private func saveMultiWindowUnlocked(_ state: MultiWindowState) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
         let data = try Self.makeEncoder().encode(state)
         try data.write(to: sessionFileURL, options: .atomic)
     }
 
-    public func loadMultiWindow() -> MultiWindowState? {
+    private func loadMultiWindowUnlocked() -> MultiWindowState? {
         guard let data = try? Data(contentsOf: sessionFileURL) else {
             return nil
         }
