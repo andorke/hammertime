@@ -3453,6 +3453,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         shellToolbar.onToggleStagePanel = { [weak self] in
             self?.toggleRightStagePanel()
         }
+        shellToolbar.onDropIntoStage = { [weak self] item in
+            self?.handleStageDrop(item)
+        }
         shellToolbar.onOpenCommandPalette = { [weak self] in
             self?.showCommandPalette()
         }
@@ -3593,6 +3596,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         rightStageController.onRequestOpenFileInStage = { [weak self] fileURL in
             self?.openFileInRightStage(fileURL: fileURL)
+        }
+        rightStageController.onReceiveStageDrop = { [weak self] item in
+            self?.handleStageDrop(item)
         }
 
         gitLogController.onGitMutationCompleted = { [weak self] rootURL in
@@ -5649,6 +5655,112 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainHostController.setRightStageVisible(true)
         rightStageController.setWideState(mainHostController.isRightStageWideMode)
         syncUI()
+    }
+
+    func handleStageDrop(_ item: StageDropItem) {
+        switch item {
+        case .gitDiff(let fileURL, let staged):
+            openDiffInRightStage(fileURL: fileURL, staged: staged)
+
+        case .gitCommitFile(let commitHash, let path, let parentHash):
+            openCommitFileDiffInRightStage(commitHash: commitHash, path: path, parentHash: parentHash)
+
+        case .mainTab(let tabID, let sourceGroupID):
+            guard let workspace = appState.activeWorkspace,
+                  let tab = workspace.mainPaneRoot.tab(withID: tabID) else {
+                NSSound.beep()
+                return
+            }
+            switch tab.kind {
+            case .diff(let staged):
+                if let fileURL = tab.fileURL {
+                    openDiffInRightStage(fileURL: fileURL, staged: staged)
+                }
+            case .file:
+                if let fileURL = tab.fileURL {
+                    openFileInRightStage(fileURL: fileURL)
+                }
+            case .terminal:
+                appState.stageLayoutMode = .terminal
+                appState.updateActiveWorkspace { context in
+                    _ = context.splitTabIntoNewGroup(tabID: tabID, fromGroup: sourceGroupID, axis: .vertical)
+                }
+                syncUI()
+            case .projectTree:
+                mainHostController.setRightStageVisible(true)
+                rightStageController.setWideState(mainHostController.isRightStageWideMode)
+                syncUI()
+            }
+
+        case .stageTarget(let target):
+            switch target {
+            case .localFile(let url):
+                openFileInRightStage(fileURL: url)
+            case .webURL:
+                let wsID = appState.activeWorkspaceID
+                let wsRoot = appState.activeWorkspace?.rootURL
+                rightStageController.openTarget(
+                    target,
+                    requestedTab: .preview,
+                    workspaceID: wsID,
+                    workspaceRootURL: wsRoot
+                )
+                mainHostController.setRightStageVisible(true)
+                rightStageController.setWideState(mainHostController.isRightStageWideMode)
+                syncUI()
+            }
+        }
+    }
+
+    private func openCommitFileDiffInRightStage(commitHash: String, path: String, parentHash: String?) {
+        guard let workspace = appState.activeWorkspace,
+              let wsID = appState.activeWorkspaceID else { return }
+        let rootURL = workspace.rootURL
+        let fileURL = rootURL.appendingPathComponent(path).standardizedFileURL
+        let title = "\(fileURL.lastPathComponent) @ \(String(commitHash.prefix(7)))"
+        let service = gitService
+        let terminals = workspace.terminalTabs().map { DiffTerminalTarget(tabID: $0.id, title: $0.title) }
+        let preferredTerminal = workspace.preferredTerminalTabID()
+
+        stageDiffLoadGeneration &+= 1
+        let generation = stageDiffLoadGeneration
+
+        mainHostController.setRightStageVisible(true)
+        rightStageController.setWideState(mainHostController.isRightStageWideMode)
+
+        Task { [weak self] in
+            let parsed: GitFileDiff?
+            do {
+                let raw = try await service.readCommitFileDiff(
+                    in: rootURL,
+                    hash: commitHash,
+                    path: path,
+                    parentHash: parentHash
+                )
+                parsed = GitDiffParser.parseSingle(raw)
+            } catch {
+                parsed = nil
+            }
+            await MainActor.run {
+                guard let self,
+                      self.stageDiffLoadGeneration == generation,
+                      self.appState.activeWorkspaceID == wsID else { return }
+                self.rightStageController.showDiff(
+                    workspaceRootURL: rootURL,
+                    fileURL: fileURL,
+                    title: title,
+                    diff: parsed,
+                    staged: false,
+                    isUntracked: false,
+                    isReadOnly: true,
+                    availableTerminals: terminals,
+                    preferredTerminalTabID: preferredTerminal
+                )
+                self.mainHostController.setRightStageVisible(true)
+                self.rightStageController.setWideState(self.mainHostController.isRightStageWideMode)
+                self.syncUI()
+            }
+        }
     }
 
     private func preferredStagedFlag(for fileURL: URL, in workspace: WorkspaceContext, workspaceID: UUID) -> Bool {

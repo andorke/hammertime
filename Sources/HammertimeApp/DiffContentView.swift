@@ -1342,6 +1342,7 @@ private final class DiffHunkCardView: NSView, HTThemeRefreshable {
         let codeView = DiffCodeTextView()
         codeView.isEditable = false
         codeView.isSelectable = true
+        codeView.unregisterDraggedTypes()
         codeView.drawsBackground = false
         codeView.isVerticallyResizable = true
         codeView.isHorizontallyResizable = false

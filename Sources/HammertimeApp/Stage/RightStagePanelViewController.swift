@@ -22,8 +22,10 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     var openFilesProvider: (() -> [(title: String, fileURL: URL)])?
     var onRequestLoadDiffInStage: ((URL, Bool) -> Void)?
     var onRequestOpenFileInStage: ((URL) -> Void)?
+    var onReceiveStageDrop: ((StageDropItem) -> Void)?
 
     private let islandView = HTIslandView(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
+    private let dropOverlayView = StageDropOverlayView()
     private let headerBar = NSView()
     private let tabSwitcher = HTSegmentedPillView(
         items: [
@@ -64,7 +66,7 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     private let diffView = DiffContentView()
     private let emptyStateStack = NSStackView()
     private let emptyDiffLabel = NSTextField(
-        wrappingLabelWithString: "Правая панель Stage — diff, код или веб-превью рядом с терминалом, без переключения вкладок.\n\n• ⌥+клик или ПКМ по файлу в Git → «Open Diff in Stage»\n• ПКМ по файлу в Files или по вкладке → «Open in Stage»\n• Шорткат ⌘⌥E или кнопка «Выбрать» сверху\n• Из терминала: hammer open-stage <файл или URL>"
+        wrappingLabelWithString: "Правая панель Stage — diff, код или веб-превью рядом с терминалом, без переключения вкладок.\n\n• Перетащите сюда (или на кнопку Stage) файл, вкладку, Git-изменение, файл из Git Log или URL\n• ⌥+клик или ПКМ по файлу в Git → «Open Diff in Stage»\n• ПКМ по файлу в Files или по вкладке → «Open in Stage»\n• Шорткат ⌘⌥E, кнопка «Выбрать» или hammer open-stage <путь/URL>"
     )
     private let emptyPickButton = HTActionButton(title: "Выбрать файл или diff", role: .primary, symbolName: "doc.text.magnifyingglass")
     private var sourceEditorController: EditorDocumentViewController?
@@ -84,11 +86,20 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     private var currentPalette: HammertimeColorPalette?
 
     override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 700))
-        root.wantsLayer = true
+        let root = StageDropReceiverView(frame: NSRect(x: 0, y: 0, width: 460, height: 700))
+        root.currentDirectoryProvider = { [weak self] in
+            self?.currentWorkspaceRootURL
+        }
+        root.onDragHoverChanged = { [weak self] item in
+            self?.updateDropOverlay(for: item)
+        }
+        root.onDropItem = { [weak self] item in
+            self?.onReceiveStageDrop?(item)
+        }
         view = root
 
         view.addSubview(islandView)
+        view.addSubview(dropOverlayView)
 
         headerBar.translatesAutoresizingMaskIntoConstraints = false
         headerBar.wantsLayer = true
@@ -121,6 +132,11 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
             islandView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
             islandView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             islandView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4),
+
+            dropOverlayView.topAnchor.constraint(equalTo: islandView.topAnchor),
+            dropOverlayView.leadingAnchor.constraint(equalTo: islandView.leadingAnchor),
+            dropOverlayView.trailingAnchor.constraint(equalTo: islandView.trailingAnchor),
+            dropOverlayView.bottomAnchor.constraint(equalTo: islandView.bottomAnchor),
 
             headerBar.topAnchor.constraint(equalTo: islandView.topAnchor),
             headerBar.leadingAnchor.constraint(equalTo: islandView.leadingAnchor),
@@ -431,6 +447,7 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
         editor.refreshTheme(theme: currentTheme, palette: currentPalette)
         addChild(editor)
         let editorView = editor.view
+        editor.disableDragDropInterception()
         editorView.translatesAutoresizingMaskIntoConstraints = false
         diffSourceBody.addSubview(editorView)
         NSLayoutConstraint.activate([
@@ -462,6 +479,12 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
         let preview = StageWebPreviewViewController(workspaceID: currentWorkspaceID)
         preview.onSendTextToAgent = { [weak self] text in
             self?.onSendTextToAgent?(text)
+        }
+        preview.onStageDropHover = { [weak self] item in
+            self?.updateDropOverlay(for: item)
+        }
+        preview.onStageDropItem = { [weak self] item in
+            self?.onReceiveStageDrop?(item)
         }
         addChild(preview)
         let previewView = preview.view
@@ -553,6 +576,14 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
         onRequestOpenFileInStage?(url)
     }
 
+    private func updateDropOverlay(for item: StageDropItem?) {
+        if let item {
+            dropOverlayView.show(for: item)
+        } else {
+            dropOverlayView.hide()
+        }
+    }
+
     // MARK: - Theme
 
     func refreshTheme(theme: HammertimeTheme, palette: HammertimeColorPalette?) {
@@ -565,6 +596,7 @@ final class RightStagePanelViewController: NSViewController, HTThemeRefreshable 
     func refreshTheme() {
         view.layer?.backgroundColor = HTColors.canvasFrame.resolvedCGColor(in: view)
         islandView.refreshTheme()
+        dropOverlayView.refreshTheme()
         headerBar.layer?.backgroundColor = HTColors.tabBarBackground.resolvedCGColor(in: headerBar)
         diffSubHeader.layer?.backgroundColor = HTColors.islandSurface.resolvedCGColor(in: diffSubHeader)
         fileTitleLabel.textColor = HTColors.textPrimary

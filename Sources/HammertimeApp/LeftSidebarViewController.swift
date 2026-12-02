@@ -899,6 +899,8 @@ final class LeftSidebarViewController: NSViewController {
         gitContextMenu.autoenablesItems = false
         gitContextMenu.delegate = self
         gitTableView.menu = gitContextMenu
+        gitTableView.setDraggingSourceOperationMask([.copy], forLocal: true)
+        gitTableView.setDraggingSourceOperationMask([.copy], forLocal: false)
 
         gitEmptyLabel.font = .systemFont(ofSize: 11.5)
         gitEmptyLabel.textColor = HTColors.textTertiary
@@ -1523,6 +1525,23 @@ extension LeftSidebarViewController: NSTableViewDataSource, NSTableViewDelegate 
             return terminalRows.count
         }
         return gitRows.count
+    }
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
+        guard tableView === gitTableView,
+              gitRows.indices.contains(row),
+              case .entry(let entry, let staged) = gitRows[row],
+              let rootURL = activeWorkspaceRootURL else {
+            return nil
+        }
+        let fileURL = rootURL.appendingPathComponent(entry.path).standardizedFileURL
+        let item = NSPasteboardItem()
+        let payload = GitDiffDragPayload(filePath: fileURL.path, staged: staged)
+        if let data = try? JSONEncoder().encode(payload) {
+            item.setData(data, forType: .hammertimeGitDiffDrag)
+        }
+        item.setData(fileURL.dataRepresentation, forType: .fileURL)
+        return item
     }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {

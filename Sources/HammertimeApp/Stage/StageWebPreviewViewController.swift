@@ -5,6 +5,8 @@ import HammertimeCore
 @MainActor
 final class StageWebPreviewViewController: NSViewController, WKNavigationDelegate, WKScriptMessageHandler, NSTextFieldDelegate, HTThemeRefreshable {
     var onSendTextToAgent: ((String) -> Void)?
+    var onStageDropHover: ((StageDropItem?) -> Void)?
+    var onStageDropItem: ((StageDropItem) -> Void)?
 
     private let toolbarView = NSView()
     private let backButton = HTHoverButton(symbolName: "chevron.left", iconSize: 12, pointSize: 12, cornerRadius: 5, toolTip: "Back")
@@ -17,7 +19,7 @@ final class StageWebPreviewViewController: NSViewController, WKNavigationDelegat
     private let topDivider = HTHairlineView(orientation: .horizontal)
 
     private let viewportBackdrop = NSView()
-    private let webView: WKWebView
+    private let webView: StageDroppableWebView
     private let bridgeContentController: WKUserContentController
     private var fullWidthConstraints: [NSLayoutConstraint] = []
     private var mobileWidthConstraints: [NSLayoutConstraint] = []
@@ -56,12 +58,21 @@ final class StageWebPreviewViewController: NSViewController, WKNavigationDelegat
         config.userContentController = userContent
 
         self.bridgeContentController = userContent
-        self.webView = WKWebView(frame: .zero, configuration: config)
+        self.webView = StageDroppableWebView(frame: .zero, configuration: config)
         super.init(nibName: nil, bundle: nil)
 
         let weakHandler = WeakScriptMessageHandler(delegate: self)
         userContent.add(weakHandler, name: StageBridgeScript.handlerName)
         webView.navigationDelegate = self
+        webView.currentDirectoryProvider = { [weak self] in
+            self?.workspaceRootURL
+        }
+        webView.onDragHoverChanged = { [weak self] item in
+            self?.onStageDropHover?(item)
+        }
+        webView.onDropItem = { [weak self] item in
+            self?.onStageDropItem?(item)
+        }
     }
 
     @available(*, unavailable)
@@ -473,5 +484,60 @@ final class StageWebPreviewViewController: NSViewController, WKNavigationDelegat
         if currentMarkdownSource != nil {
             renderCurrentMarkdown()
         }
+    }
+}
+
+@MainActor
+private final class StageDroppableWebView: WKWebView {
+    var currentDirectoryProvider: (() -> URL?)?
+    var onDragHoverChanged: ((StageDropItem?) -> Void)?
+    var onDropItem: ((StageDropItem) -> Void)?
+
+    override init(frame: CGRect, configuration: WKWebViewConfiguration) {
+        super.init(frame: frame, configuration: configuration)
+        registerForDraggedTypes(StageDropExtractor.draggedTypes)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let cwd = currentDirectoryProvider?()
+        if let item = StageDropExtractor.extract(from: sender, currentDirectory: cwd) {
+            onDragHoverChanged?(item)
+            return StageDropExtractor.dragOperation(for: sender, currentDirectory: cwd)
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let cwd = currentDirectoryProvider?()
+        if let item = StageDropExtractor.extract(from: sender, currentDirectory: cwd) {
+            onDragHoverChanged?(item)
+            return StageDropExtractor.dragOperation(for: sender, currentDirectory: cwd)
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        onDragHoverChanged?(nil)
+        super.draggingExited(sender)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        onDragHoverChanged?(nil)
+        super.draggingEnded(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onDragHoverChanged?(nil)
+        let cwd = currentDirectoryProvider?()
+        if let item = StageDropExtractor.extract(from: sender, currentDirectory: cwd) {
+            onDropItem?(item)
+            return true
+        }
+        return super.performDragOperation(sender)
     }
 }

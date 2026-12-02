@@ -78,6 +78,11 @@ final class EditorDocumentViewController: NSViewController {
     var isEditableTextDocument: Bool {
         displayKind == .text
     }
+
+    func disableDragDropInterception() {
+        textView.unregisterDraggedTypes()
+        editorScrollView.unregisterDraggedTypes()
+    }
     private var isProgrammaticEdit = false
     private var editorFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
     private var editorFontName: String = "SFMono-Regular"

@@ -7,6 +7,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
     var onJumpAttention: (() -> Void)?
     var onToggleGitLog: (() -> Void)?
     var onToggleStagePanel: (() -> Void)?
+    var onDropIntoStage: ((StageDropItem) -> Void)?
     var onOpenCommandPalette: (() -> Void)?
     var onOpenProjectMenu: ((NSView) -> Void)?
     var onBifrostTapped: (() -> Void)?
@@ -45,6 +46,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         verticalPadding: 3,
         toolTip: "Jump to next terminal needing input (⌘J)"
     )
+    private let stageDropHost = StageToolbarDropHostView()
     private let stageButton = HTHoverButton(
         symbolName: "sidebar.right",
         lucideName: "panel-right",
@@ -53,7 +55,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         weight: .medium,
         title: "Stage",
         cornerRadius: 6,
-        toolTip: "Toggle Right Stage Panel (⌘E)"
+        toolTip: "Toggle Right Stage Panel (⌘E) — или перетащите сюда файл / diff / вкладку / URL"
     )
     private let gitLogButton = HTHoverButton(
         symbolName: "arrow.triangle.branch",
@@ -128,7 +130,18 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         stageButton.font = HTTypography.control
         stageButton.target = self
         stageButton.action = #selector(stageTapped)
-        stageButton.isHidden = true
+
+        stageDropHost.isHidden = true
+        stageDropHost.onDropItem = { [weak self] item in
+            self?.onDropIntoStage?(item)
+        }
+        stageDropHost.addSubview(stageButton)
+        NSLayoutConstraint.activate([
+            stageButton.topAnchor.constraint(equalTo: stageDropHost.topAnchor),
+            stageButton.leadingAnchor.constraint(equalTo: stageDropHost.leadingAnchor),
+            stageButton.trailingAnchor.constraint(equalTo: stageDropHost.trailingAnchor),
+            stageButton.bottomAnchor.constraint(equalTo: stageDropHost.bottomAnchor),
+        ])
 
         gitLogButton.target = self
         gitLogButton.action = #selector(gitLogTapped)
@@ -137,7 +150,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         paletteButton.action = #selector(paletteTapped)
 
         rightStack.addArrangedSubview(attentionBeacon)
-        rightStack.addArrangedSubview(stageButton)
+        rightStack.addArrangedSubview(stageDropHost)
         rightStack.addArrangedSubview(gitLogButton)
         rightStack.addArrangedSubview(paletteButton)
 
@@ -203,7 +216,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
             attentionBeacon.isHidden = true
         }
 
-        stageButton.isHidden = !showsStageButton
+        stageDropHost.isHidden = !showsStageButton
         stageButton.isActiveState = isStageOpen
         gitLogButton.isActiveState = isGitLogOpen
     }

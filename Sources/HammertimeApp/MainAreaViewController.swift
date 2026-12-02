@@ -823,15 +823,6 @@ final class MainAreaViewController: NSViewController {
     }
 }
 
-private extension NSPasteboard.PasteboardType {
-    static let hammertimeMainTabDrag = NSPasteboard.PasteboardType("com.hammertime.mainTabDrag")
-}
-
-private struct MainTabDragPayload: Codable {
-    let tabID: UUID
-    let sourceGroupID: UUID
-}
-
 @MainActor
 final class MainTabGroupViewController: NSViewController {
     var onActivateGroup: ((UUID) -> Void)?
@@ -1975,6 +1966,9 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
 
         let pasteboardItem = NSPasteboardItem()
         pasteboardItem.setData(data, forType: .hammertimeMainTabDrag)
+        if let fileURL = tab.fileURL {
+            pasteboardItem.setData(fileURL.standardizedFileURL.dataRepresentation, forType: .fileURL)
+        }
 
         let draggingItem = NSDraggingItem(pasteboardWriter: pasteboardItem)
         let snapshot = makeDragSnapshotImage()
@@ -1997,7 +1991,7 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
         _ session: NSDraggingSession,
         sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
-        context == .withinApplication ? .move : []
+        context == .withinApplication ? [.move, .copy] : []
     }
 
     func draggingSession(

@@ -136,6 +136,8 @@ final class ProjectTreeViewController: NSViewController {
         outlineView.delegate = self
         outlineView.target = self
         outlineView.doubleAction = #selector(outlineDoubleClicked)
+        outlineView.setDraggingSourceOperationMask([.copy], forLocal: true)
+        outlineView.setDraggingSourceOperationMask([.copy], forLocal: false)
         outlineView.onCopySelection = { [weak self] in
             self?.copySelection()
         }
@@ -1113,6 +1115,11 @@ extension ProjectTreeViewController: NSOutlineViewDataSource, NSOutlineViewDeleg
 
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
         (item as? ProjectOutlineNode)?.node.isDirectory ?? false
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> (any NSPasteboardWriting)? {
+        guard let node = item as? ProjectOutlineNode else { return nil }
+        return node.node.url.standardizedFileURL as NSURL
     }
 
     func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {

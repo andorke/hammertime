@@ -124,6 +124,7 @@ final class GitLogInspectorViewController: NSViewController, NSOutlineViewDataSo
         filesOutline.target = self
         filesOutline.action = #selector(fileClicked)
         filesOutline.doubleAction = #selector(fileClicked)
+        filesOutline.setDraggingSourceOperationMask([.copy], forLocal: true)
 
         filesScroll.translatesAutoresizingMaskIntoConstraints = false
         filesScroll.drawsBackground = false
@@ -554,6 +555,24 @@ final class GitLogInspectorViewController: NSViewController, NSOutlineViewDataSo
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
         guard let node = item as? FileTreeNode else { return false }
         return !node.children.isEmpty
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, pasteboardWriterForItem item: Any) -> (any NSPasteboardWriting)? {
+        guard let node = item as? FileTreeNode,
+              let file = node.file,
+              let commitHash = currentDetails?.hash ?? currentSelectedHashes.first else {
+            return nil
+        }
+        let payload = GitCommitFileDragPayload(
+            commitHash: commitHash,
+            path: file.path,
+            parentHash: currentDetails?.parentHashes.first
+        )
+        let pbItem = NSPasteboardItem()
+        if let data = try? JSONEncoder().encode(payload) {
+            pbItem.setData(data, forType: .hammertimeGitCommitFileDrag)
+        }
+        return pbItem
     }
 
     func outlineViewSelectionDidChange(_ notification: Notification) {
