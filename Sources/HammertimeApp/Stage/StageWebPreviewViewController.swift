@@ -7,6 +7,7 @@ final class StageWebPreviewViewController: NSViewController, WKNavigationDelegat
     var onSendTextToAgent: ((String) -> Void)?
     var onStageDropHover: ((StageDropItem?) -> Void)?
     var onStageDropItem: ((StageDropItem) -> Void)?
+    var onNavigatedURL: ((URL) -> Void)?
 
     private let toolbarView = NSView()
     private let backButton = HTHoverButton(symbolName: "chevron.left", iconSize: 12, pointSize: 12, cornerRadius: 5, toolTip: "Back")
@@ -288,6 +289,12 @@ final class StageWebPreviewViewController: NSViewController, WKNavigationDelegat
 
     // MARK: - Loading
 
+    func focusURLField() {
+        loadViewIfNeeded()
+        view.window?.makeFirstResponder(urlField)
+        urlField.selectText(nil)
+    }
+
     func load(target: StageTarget, workspaceRootURL: URL?) {
         loadViewIfNeeded()
         self.workspaceRootURL = workspaceRootURL
@@ -438,6 +445,7 @@ final class StageWebPreviewViewController: NSViewController, WKNavigationDelegat
         forwardButton.isEnabled = webView.canGoForward
         if let url = webView.url, currentMarkdownSource == nil, url.absoluteString != "about:blank" {
             urlField.stringValue = url.isFileURL ? url.path : url.absoluteString
+            onNavigatedURL?(url)
         }
         if isInspectEnabled {
             webView.evaluateJavaScript("window.__htSetInspectMode && window.__htSetInspectMode(true);", completionHandler: nil)

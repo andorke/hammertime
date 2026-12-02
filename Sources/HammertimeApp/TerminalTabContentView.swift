@@ -90,6 +90,8 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     var onOpenFileLink: ((URL, Int?, Int?) -> Void)?
     var onPromoteToWorktree: ((UUID) -> Void)?
     var onMergeWorktree: ((UUID) -> Void)?
+    var onResumePendingSession: ((UUID) -> Void)?
+    var onOpenPendingShellOnly: ((UUID) -> Void)?
 
     let tabID: UUID
 
@@ -105,6 +107,7 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     private let mergeWorktreeButton = HTPillButton(title: "Squash & Merge", fontSize: 10.5, cornerRadius: 4, horizontalPadding: 7, verticalPadding: 1, toolTip: "Squash & merge this worktree back into its base branch")
     private let headerDivider = HTHairlineView(orientation: .horizontal)
     private let splitHostContainer = NSView()
+    private var restoreOverlayView: TerminalRestoreOverlayView?
     private var headerHeightConstraint: NSLayoutConstraint?
     private var showsIsolationHeader = true
     private var lastIsolationMode: TerminalIsolationMode = .local
@@ -236,6 +239,7 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         applyStatusColor()
         statusDot.refreshTheme()
         isolationChip.refreshTheme()
+        restoreOverlayView?.refreshTheme()
     }
 
     private func applyStatusColor() {
@@ -362,6 +366,14 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             mergeWorktreeButton.isHidden = true
         }
 
+        if let pendingRestore = session.pendingRestore {
+            promoteButton.isHidden = true
+            mergeWorktreeButton.isHidden = true
+            showRestoreOverlay(session: session, descriptor: pendingRestore)
+            return
+        }
+        hideRestoreOverlayIfNeeded()
+
         let leaves = session.splitRoot.leafSessionIDs
         let validLeafIDs = Set(leaves)
         let isMultiPane = leaves.count > 1
@@ -416,7 +428,44 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             host.terminalView.delegate = nil
         }
         leafHosts.removeAll()
+        restoreOverlayView?.removeFromSuperview()
+        restoreOverlayView = nil
         splitHostContainer.subviews.forEach { $0.removeFromSuperview() }
+    }
+
+    private func showRestoreOverlay(session: TerminalSession, descriptor: TerminalRestoreDescriptor) {
+        let overlay: TerminalRestoreOverlayView
+        if let existing = restoreOverlayView {
+            overlay = existing
+        } else {
+            let created = TerminalRestoreOverlayView()
+            created.onResume = { [weak self] in
+                guard let self else { return }
+                self.onResumePendingSession?(self.tabID)
+            }
+            created.onOpenShell = { [weak self] in
+                guard let self else { return }
+                self.onOpenPendingShellOnly?(self.tabID)
+            }
+            created.translatesAutoresizingMaskIntoConstraints = false
+            splitHostContainer.addSubview(created)
+            NSLayoutConstraint.activate([
+                created.topAnchor.constraint(equalTo: splitHostContainer.topAnchor),
+                created.leadingAnchor.constraint(equalTo: splitHostContainer.leadingAnchor),
+                created.trailingAnchor.constraint(equalTo: splitHostContainer.trailingAnchor),
+                created.bottomAnchor.constraint(equalTo: splitHostContainer.bottomAnchor),
+            ])
+            restoreOverlayView = created
+            overlay = created
+        }
+        overlay.isHidden = false
+        overlay.configure(session: session, descriptor: descriptor)
+    }
+
+    private func hideRestoreOverlayIfNeeded() {
+        guard let overlay = restoreOverlayView else { return }
+        overlay.removeFromSuperview()
+        restoreOverlayView = nil
     }
 
     private func ensureLeafHost(
@@ -970,5 +1019,244 @@ private final class TerminalSplitView: HTSplitView {
         guard total > 40 else { return }
         didApplyInitialRatio = true
         setPosition(total * initialRatio, ofDividerAt: 0)
+    }
+}
+
+@MainActor
+private final class TerminalRestoreOverlayView: NSView, HTThemeRefreshable {
+    var onResume: (() -> Void)?
+    var onOpenShell: (() -> Void)?
+
+    private let card = HTIslandView(surfaceStep: .islandElevated, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
+    private let stack = NSStackView()
+    private let badgesRow = NSStackView()
+    private let agentBadge = NSTextField(labelWithString: "")
+    private let isolationChip = HTIsolationChipView(mode: .local)
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let summaryLabel = NSTextField(wrappingLabelWithString: "")
+    private let pathLabel = NSTextField(labelWithString: "")
+    private let warningLabel = NSTextField(wrappingLabelWithString: "")
+    private let commandCard = NSView()
+    private let commandLabel = NSTextField(labelWithString: "")
+    private let buttonsRow = NSStackView()
+    private let resumeButton = HTActionButton(
+        title: "Продолжить сессию",
+        role: .accent,
+        symbolName: "play.fill",
+        iconSize: 11,
+        cornerRadius: 7,
+        horizontalPadding: 12,
+        verticalPadding: 5
+    )
+    private let shellButton = HTPillButton(
+        title: "Открыть shell",
+        symbolName: "terminal",
+        lucideName: "terminal",
+        iconSize: 12,
+        symbolPointSize: 11.5,
+        fontSize: 12,
+        cornerRadius: 7,
+        horizontalPadding: 11,
+        verticalPadding: 5
+    )
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupUI()
+        refreshTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupUI() {
+        addSubview(card)
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        badgesRow.orientation = .horizontal
+        badgesRow.alignment = .centerY
+        badgesRow.spacing = 6
+        badgesRow.translatesAutoresizingMaskIntoConstraints = false
+
+        agentBadge.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        agentBadge.wantsLayer = true
+        agentBadge.layer?.cornerRadius = 5
+        agentBadge.layer?.cornerCurve = .continuous
+        agentBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        badgesRow.addArrangedSubview(agentBadge)
+        badgesRow.addArrangedSubview(isolationChip)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        summaryLabel.font = HTTypography.caption
+        summaryLabel.maximumNumberOfLines = 2
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        pathLabel.font = HTTypography.monoCaption
+        pathLabel.lineBreakMode = .byTruncatingMiddle
+        pathLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        warningLabel.font = HTTypography.caption
+        warningLabel.maximumNumberOfLines = 2
+        warningLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        commandCard.wantsLayer = true
+        commandCard.layer?.cornerRadius = 6
+        commandCard.layer?.cornerCurve = .continuous
+        commandCard.layer?.borderWidth = 1
+        commandCard.translatesAutoresizingMaskIntoConstraints = false
+
+        commandLabel.font = HTTypography.monoCaption
+        commandLabel.lineBreakMode = .byTruncatingMiddle
+        commandLabel.isSelectable = true
+        commandLabel.translatesAutoresizingMaskIntoConstraints = false
+        commandCard.addSubview(commandLabel)
+
+        resumeButton.target = self
+        resumeButton.action = #selector(resumeTapped)
+
+        shellButton.target = self
+        shellButton.action = #selector(shellTapped)
+
+        buttonsRow.orientation = .horizontal
+        buttonsRow.alignment = .centerY
+        buttonsRow.spacing = 8
+        buttonsRow.translatesAutoresizingMaskIntoConstraints = false
+        buttonsRow.addArrangedSubview(resumeButton)
+        buttonsRow.addArrangedSubview(shellButton)
+
+        stack.addArrangedSubview(badgesRow)
+        stack.addArrangedSubview(titleLabel)
+        stack.addArrangedSubview(summaryLabel)
+        stack.addArrangedSubview(pathLabel)
+        stack.addArrangedSubview(warningLabel)
+        stack.addArrangedSubview(commandCard)
+        stack.addArrangedSubview(buttonsRow)
+
+        NSLayoutConstraint.activate([
+            card.centerXAnchor.constraint(equalTo: centerXAnchor),
+            card.centerYAnchor.constraint(equalTo: centerYAnchor),
+            card.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 20),
+            card.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -20),
+            card.widthAnchor.constraint(lessThanOrEqualToConstant: 440),
+
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 18),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 18),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -18),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -18),
+
+            titleLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            summaryLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            pathLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            warningLabel.widthAnchor.constraint(lessThanOrEqualTo: stack.widthAnchor),
+            commandCard.widthAnchor.constraint(equalTo: stack.widthAnchor),
+
+            commandLabel.topAnchor.constraint(equalTo: commandCard.topAnchor, constant: 6),
+            commandLabel.bottomAnchor.constraint(equalTo: commandCard.bottomAnchor, constant: -6),
+            commandLabel.leadingAnchor.constraint(equalTo: commandCard.leadingAnchor, constant: 8),
+            commandLabel.trailingAnchor.constraint(equalTo: commandCard.trailingAnchor, constant: -8),
+        ])
+    }
+
+    func configure(session: TerminalSession, descriptor: TerminalRestoreDescriptor) {
+        let displayTitle = session.manualTitle ?? session.title
+        titleLabel.stringValue = displayTitle
+
+        if let agent = descriptor.agentKind, agent.supportsResume {
+            agentBadge.stringValue = " \(agent.displayName) "
+        } else {
+            agentBadge.stringValue = " Shell "
+        }
+
+        switch session.isolationMode {
+        case .worktree(let meta):
+            isolationChip.mode = .worktree
+            isolationChip.customText = "WT · \(meta.branch)"
+        case .local:
+            isolationChip.mode = .local
+            isolationChip.customText = "Local"
+        }
+
+        if let summary = descriptor.lastSummary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
+            summaryLabel.stringValue = summary
+            summaryLabel.isHidden = false
+        } else {
+            summaryLabel.isHidden = true
+        }
+
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        let rawPath = session.workingDirectory.path
+        let prettyPath = rawPath.hasPrefix(homePath) ? "~" + rawPath.dropFirst(homePath.count) : rawPath
+        pathLabel.stringValue = prettyPath
+        pathLabel.toolTip = rawPath
+
+        if descriptor.missingSavedDirectory {
+            warningLabel.stringValue = "Сохранённая папка или worktree не найдена — запуск в корне воркспейса"
+            warningLabel.isHidden = false
+        } else {
+            warningLabel.isHidden = true
+        }
+
+        if let cmd = descriptor.resumeCommand {
+            commandLabel.stringValue = cmd
+            commandCard.isHidden = false
+            resumeButton.title = "Продолжить сессию"
+            resumeButton.isHidden = false
+            shellButton.isHidden = false
+        } else if let fallback = descriptor.agentLaunchFallbackCommand, let agent = descriptor.agentKind {
+            commandLabel.stringValue = fallback
+            commandCard.isHidden = false
+            resumeButton.title = "Запустить \(agent.shortTag)"
+            resumeButton.isHidden = false
+            shellButton.isHidden = false
+        } else {
+            commandCard.isHidden = true
+            resumeButton.isHidden = true
+            shellButton.isHidden = false
+        }
+
+        refreshTheme()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshTheme()
+    }
+
+    func refreshTheme() {
+        layer?.backgroundColor = HTColors.terminalWell.resolvedCGColor(in: self)
+        card.refreshTheme()
+        agentBadge.textColor = HTColors.accent
+        agentBadge.layer?.backgroundColor = HTColors.accent.withAlphaComponent(0.15).resolvedCGColor(in: agentBadge)
+        isolationChip.refreshTheme()
+        titleLabel.textColor = HTColors.textPrimary
+        summaryLabel.textColor = HTColors.textSecondary
+        pathLabel.textColor = HTColors.textTertiary
+        warningLabel.textColor = HTColors.signalAttention
+        commandCard.layer?.backgroundColor = HTColors.terminalWell.resolvedCGColor(in: commandCard)
+        commandCard.layer?.borderColor = HTColors.hairline.resolvedCGColor(in: commandCard)
+        commandLabel.textColor = HTColors.textPrimary
+        resumeButton.refreshTheme()
+        shellButton.refreshTheme()
+    }
+
+    @objc private func resumeTapped() {
+        onResume?()
+    }
+
+    @objc private func shellTapped() {
+        onOpenShell?()
     }
 }

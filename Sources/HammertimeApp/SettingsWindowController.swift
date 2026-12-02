@@ -80,6 +80,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         target: nil,
         action: nil
     )
+    private let sessionRestorePopup = NSPopUpButton(frame: .zero, pullsDown: false)
 
     // Shortcuts controls
     private let shortcutsStack = NSStackView()
@@ -478,6 +479,31 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         generalStack.addArrangedSubview(editorHeader)
         generalStack.addArrangedSubview(editorCard)
         editorCard.widthAnchor.constraint(equalTo: generalStack.widthAnchor).isActive = true
+
+        // Terminal Sessions Section
+        let sessionsHeader = SettingsSectionHeader(title: "Терминалы и сессии")
+        let sessionsCard = SettingsCardView()
+
+        sessionRestorePopup.removeAllItems()
+        sessionRestorePopup.addItems(withTitles: [
+            "По клику (1 клик)",
+            "Автоматически продолжать",
+        ])
+        sessionRestorePopup.target = self
+        sessionRestorePopup.action = #selector(sessionRestoreModeChanged)
+        sessionRestorePopup.translatesAutoresizingMaskIntoConstraints = false
+        sessionRestorePopup.widthAnchor.constraint(equalToConstant: 220).isActive = true
+
+        let restoreRow = makeSettingRow(
+            title: "Восстановление после перезапуска",
+            subtitle: "«По клику» восстанавливает вкладки без запуска процессов; «Автоматически» сразу продолжает CLI-сессии",
+            control: sessionRestorePopup
+        )
+        sessionsCard.addRow(restoreRow)
+
+        generalStack.addArrangedSubview(sessionsHeader)
+        generalStack.addArrangedSubview(sessionsCard)
+        sessionsCard.widthAnchor.constraint(equalTo: generalStack.widthAnchor).isActive = true
     }
 
     private func setupShortcutsTab() {
@@ -838,6 +864,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
 
             // Format on save
             formatOnSaveCheckbox.state = settings.formatOnSave ? .on : .off
+
+            // Session restore mode
+            sessionRestorePopup.selectItem(at: settings.sessionRestoreMode == .auto ? 1 : 0)
 
         case .shortcuts:
             allowCtrlInTerminalCheckbox.state = state.allowCtrlShortcutsInTerminal ? .on : .off
@@ -1405,6 +1434,15 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         guard !isSyncingControls else { return }
         state.editableSettings.formatOnSave = (formatOnSaveCheckbox.state == .on)
         emitSettingsUpdate()
+    }
+
+    @objc private func sessionRestoreModeChanged() {
+        guard !isSyncingControls else { return }
+        let selected: SessionRestoreMode = (sessionRestorePopup.indexOfSelectedItem == 1) ? .auto : .prompt
+        if state.editableSettings.sessionRestoreMode != selected {
+            state.editableSettings.sessionRestoreMode = selected
+            emitSettingsUpdate()
+        }
     }
 
     @objc private func agentControlToggled() {

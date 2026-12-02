@@ -313,4 +313,197 @@ struct SessionRadarTests {
         #expect(recentItem?.primaryActionTitle == "Продолжить")
         #expect(recentItem?.resumeCommand == "claude --resume bab232db-3d27-4c3b-b4da-256c18c30707")
     }
+
+    @Test("Reads WAL-mode agy DB without -shm via immutable URI fallback, filters subagents, and scans old Codex folders by mtime")
+    func scansWalAgyFallbackAndRecursiveCodex() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hammertime-radar-wal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let repoURL = tmp.appendingPathComponent("wal-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoURL, withIntermediateDirectories: true)
+        let now = Date()
+
+        // 1. WAL-mode SQLite DB in a read-only directory (no -shm can be created -> triggers immutable fallback!)
+        let roDir = tmp.appendingPathComponent("ro-db-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let agyDB = roDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(agyDB.path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nil, nil, nil) == SQLITE_OK)
+        let createSQL = """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            workspace_uris TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT '',
+            not_fully_idle INTEGER NOT NULL DEFAULT 0,
+            killed INTEGER NOT NULL DEFAULT 0,
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            last_modified_time TEXT NOT NULL DEFAULT '',
+            last_user_input_time TEXT NOT NULL DEFAULT ''
+        );
+        """
+        #expect(sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let oldModified = iso.string(from: now.addingTimeInterval(-3600)).replacingOccurrences(of: "T", with: " ")
+        let newerInput = iso.string(from: now.addingTimeInterval(-120)).replacingOccurrences(of: "T", with: " ")
+        let urisJSON = "[\"file://\(repoURL.path)\"]"
+        let insertMain = """
+        INSERT INTO conversation_summaries
+        (conversation_id, title, preview, workspace_uris, status, not_fully_idle, killed, nesting_depth, last_modified_time, last_user_input_time)
+        VALUES ('11111111-1111-4111-8111-111111111111', 'Main Task', 'Updated recently', '\(urisJSON)', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 0, '\(oldModified)', '\(newerInput)');
+        """
+        let insertSubagent = """
+        INSERT INTO conversation_summaries
+        (conversation_id, title, preview, workspace_uris, status, not_fully_idle, killed, nesting_depth, last_modified_time, last_user_input_time)
+        VALUES ('22222222-2222-4222-8222-222222222222', '', 'Internal subagent', '\(urisJSON)', 'CASCADE_RUN_STATUS_IDLE', 0, 0, 1, '\(newerInput)', '0001-01-01 00:00:00+00:00');
+        """
+        #expect(sqlite3_exec(db, insertMain, nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(db, insertSubagent, nil, nil, nil) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        // Remove -wal/-shm and lock directory read-only so standard read-only WAL prepare returns SQLITE_CANTOPEN
+        try? FileManager.default.removeItem(atPath: agyDB.path + "-shm")
+        try? FileManager.default.removeItem(atPath: agyDB.path + "-wal")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
+
+        let agyRecords = AgentSessionStoreScanner.scanAgyDatabase(at: agyDB, now: now)
+        #expect(agyRecords.count == 1)
+        #expect(agyRecords[0].sessionID == "11111111-1111-4111-8111-111111111111")
+        #expect(agyRecords[0].title == "Main Task")
+        // Activity date picks newer last_user_input_time (~2m ago) rather than older last_modified_time (~1h ago)
+        #expect(abs(now.timeIntervalSince(agyRecords[0].lastModifiedAt) - 120) < 5)
+
+        // 2. Codex file inside a folder from 15 days ago but freshly modified today
+        let codexDir = tmp.appendingPathComponent("codex-sessions", isDirectory: true)
+        let oldFolder = codexDir.appendingPathComponent("2025/01/15", isDirectory: true)
+        try FileManager.default.createDirectory(at: oldFolder, withIntermediateDirectories: true)
+        let codexFile = oldFolder.appendingPathComponent("rollout-2025-01-15-33333333-3333-4333-8333-333333333333.jsonl")
+        let codexLines = """
+        {"type":"session_meta","payload":{"id":"33333333-3333-4333-8333-333333333333","cwd":"\(repoURL.path)","git":{"branch":"feat/resumed"}}}
+        {"type":"event_msg","payload":{"type":"user_message","message":"Продолжаем старую ветку"}}
+        """
+        try codexLines.write(to: codexFile, atomically: true, encoding: .utf8)
+
+        let codexRecords = AgentSessionStoreScanner.scanCodexSessions(in: codexDir, now: now)
+        #expect(codexRecords.count == 1)
+        #expect(codexRecords[0].sessionID == "33333333-3333-4333-8333-333333333333")
+        #expect(codexRecords[0].branchName == "feat/resumed")
+    }
+
+    @Test("Sorts radar items strictly by last-used time and prevents home workspace from swallowing nested repos")
+    func sortsByLastUsedAndIsolatesHomeWorkspace() {
+        let now = Date()
+        let fakeHome = URL(fileURLWithPath: "/tmp/fake-home-user")
+        let homeWS = RadarWorkspaceTarget(id: UUID(), name: "fake-home-user", rootURL: fakeHome)
+        let nestedRepo = fakeHome.appendingPathComponent("other-unopened-repo")
+
+        let stored = [
+            // Older session in ~ directly (created later? irrelevant — lastModifiedAt = -600s)
+            StoredAgentSessionRecord(
+                agentKind: .codex,
+                sessionID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                workingDirectory: fakeHome,
+                title: "Older Home Session",
+                status: .needsInput,
+                lastModifiedAt: now.addingTimeInterval(-600),
+                storeName: "Codex JSONL"
+            ),
+            // Newer session in ~ directly (lastModifiedAt = -30s -> MUST come first despite status .recent!)
+            StoredAgentSessionRecord(
+                agentKind: .agy,
+                sessionID: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                workingDirectory: fakeHome,
+                title: "Newest Home Session",
+                status: .recent,
+                lastModifiedAt: now.addingTimeInterval(-30),
+                storeName: "agy DB"
+            ),
+            // Session in nested ~/other-unopened-repo -> must NOT match homeWS!
+            StoredAgentSessionRecord(
+                agentKind: .agy,
+                sessionID: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                workingDirectory: nestedRepo,
+                title: "Nested Repo Session",
+                status: .recent,
+                lastModifiedAt: now.addingTimeInterval(-10),
+                storeName: "agy DB"
+            ),
+        ]
+
+        let snapshot = SessionRadarEngine.aggregate(
+            workspaces: [homeWS],
+            internalTerminals: [],
+            liveProcesses: [],
+            storedSessions: stored,
+            now: now,
+            homeDirectory: fakeHome
+        )
+
+        // Overall sort is strictly by lastActivityAt desc: nested (-10s), newest home (-30s), older home (-600s)
+        #expect(snapshot.items.map(\.sessionID) == [
+            "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        ])
+
+        // Only the two exact home sessions belong to homeWS; ~/other-unopened-repo stays unmatched
+        let homeItems = snapshot.externalItems(forWorkspaceID: homeWS.id)
+        #expect(homeItems.map(\.sessionID) == [
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        ])
+        let nestedItem = snapshot.items.first { $0.sessionID == "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }
+        #expect(nestedItem?.matchedWorkspaceID == nil)
+
+        // Russian age helper formats multi-day ages cleanly
+        #expect(SessionRadarEngine.formatRussianAge(3 * 24 * 3600) == "3 д назад")
+    }
+
+    @Test("Assigns unique resumeSessionIDs across multiple open tabs of the same agent in the same directory")
+    func assignsUniqueResumeSessionIDsPerTab() {
+        let now = Date()
+        let repo = URL(fileURLWithPath: "/tmp/shared-agent-repo")
+        let tab1 = UUID()
+        let tab2 = UUID()
+
+        let candidates = [
+            InternalTerminalResumeCandidate(tabID: tab1, workingDirectory: repo, inferredAgentKind: .agy),
+            InternalTerminalResumeCandidate(tabID: tab2, workingDirectory: repo, inferredAgentKind: .agy),
+        ]
+        let stores = [
+            StoredAgentSessionRecord(
+                agentKind: .agy,
+                sessionID: "11111111-1111-4111-8111-111111111111",
+                workingDirectory: repo,
+                title: "исправления",
+                status: .working,
+                lastModifiedAt: now.addingTimeInterval(-10),
+                storeName: "agy DB"
+            ),
+            StoredAgentSessionRecord(
+                agentKind: .agy,
+                sessionID: "22222222-2222-4222-8222-222222222222",
+                workingDirectory: repo,
+                title: "фичи",
+                status: .working,
+                lastModifiedAt: now.addingTimeInterval(-40),
+                storeName: "agy DB"
+            ),
+        ]
+
+        let resolved = SessionRadarEngine.matchInternalTerminalSessions(
+            candidates: candidates,
+            ownProcesses: [],
+            storedSessions: stores
+        )
+        #expect(resolved[tab1]?.resumeSessionID == "11111111-1111-4111-8111-111111111111")
+        #expect(resolved[tab2]?.resumeSessionID == "22222222-2222-4222-8222-222222222222")
+        #expect(resolved[tab1]?.resumeSessionID != resolved[tab2]?.resumeSessionID)
+    }
 }

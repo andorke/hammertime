@@ -11,6 +11,7 @@ final class MainAreaViewController: NSViewController {
     var onMoveTab: ((UUID, UUID, UUID, Int?) -> Void)?
     var onSplitGroup: ((UUID, TerminalSplitAxis) -> Void)?
     var onSplitTab: ((UUID, UUID, TerminalSplitAxis) -> Void)?
+    var onCloseGroup: ((UUID) -> Void)?
     var onOpenTabInStage: ((UUID, UUID) -> Void)?
     var onNewFile: (() -> Void)?
     var onNewTerminal: (() -> Void)?
@@ -62,6 +63,8 @@ final class MainAreaViewController: NSViewController {
     var onTerminalOpenFileLink: ((URL, Int?, Int?) -> Void)?
     var onPromoteTerminalToWorktree: ((UUID) -> Void)?
     var onMergeTerminalWorktree: ((UUID) -> Void)?
+    var onResumePendingTerminal: ((UUID) -> Void)?
+    var onOpenPendingShellOnly: ((UUID) -> Void)?
 
     private let emptyStateContainer = NSView()
     private let emptyHeaderBar = HTTitlebarDragView()
@@ -610,6 +613,9 @@ final class MainAreaViewController: NSViewController {
         controller.onSplitTab = { [weak self] gID, tID, axis in
             self?.onSplitTab?(gID, tID, axis)
         }
+        controller.onCloseGroup = { [weak self] gID in
+            self?.onCloseGroup?(gID)
+        }
         controller.onOpenTabInStage = { [weak self] gID, tID in
             self?.onOpenTabInStage?(gID, tID)
         }
@@ -772,6 +778,7 @@ final class MainAreaViewController: NSViewController {
     ) -> TerminalTabContentView {
         borrowedTerminalIDs.insert(tabID)
         let terminalView = ensureTerminalView(for: tabID)
+        terminalView.isHidden = false
         terminalView.setIsolationHeaderVisible(false)
         terminalView.update(
             session: session,
@@ -780,6 +787,7 @@ final class MainAreaViewController: NSViewController {
             envVars: environment,
             isGitRepository: true
         )
+        terminalView.setSurfaceActive(true)
         return terminalView
     }
 
@@ -818,6 +826,12 @@ final class MainAreaViewController: NSViewController {
         terminalView.onMergeWorktree = { [weak self] tID in
             self?.onMergeTerminalWorktree?(tID)
         }
+        terminalView.onResumePendingSession = { [weak self] tID in
+            self?.onResumePendingTerminal?(tID)
+        }
+        terminalView.onOpenPendingShellOnly = { [weak self] tID in
+            self?.onOpenPendingShellOnly?(tID)
+        }
         terminalViews[tabID] = terminalView
         return terminalView
     }
@@ -832,6 +846,7 @@ final class MainTabGroupViewController: NSViewController {
     var onMoveTab: ((UUID, UUID, UUID, Int?) -> Void)?
     var onSplitGroup: ((UUID, TerminalSplitAxis) -> Void)?
     var onSplitTab: ((UUID, UUID, TerminalSplitAxis) -> Void)?
+    var onCloseGroup: ((UUID) -> Void)?
     var onOpenTabInStage: ((UUID, UUID) -> Void)?
     var onNewFile: (() -> Void)?
     var onNewTerminal: (() -> Void)?
@@ -876,6 +891,16 @@ final class MainTabGroupViewController: NSViewController {
         cornerRadius: HTDesignTokens.Radius.s,
         toolTip: "Split Down (Cmd+Shift+\\)"
     )
+    private let closePaneButton = HTHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 12,
+        pointSize: 11.5,
+        weight: .medium,
+        cornerRadius: HTDesignTokens.Radius.s,
+        toolTip: "Закрыть панель (⌘W)"
+    )
+    private let paneActionsStack = NSStackView()
     private let headerSeparator = HTHairlineView(orientation: .horizontal)
     private let contentContainer = NSView()
     private let emptyStateView = MainEmptyStateView()
@@ -938,11 +963,17 @@ final class MainTabGroupViewController: NSViewController {
         setupHeaderBar()
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
+        contentContainer.wantsLayer = true
+        contentContainer.layer?.masksToBounds = true
 
         emptyStateView.onOpenFolder = { [weak self] in self?.onOpenFolder?() }
         emptyStateView.onNewTerminal = { [weak self] in self?.onNewTerminal?() }
         emptyStateView.onQuickOpen = { [weak self] in self?.onQuickOpen?() }
         emptyStateView.onBifrostTapped = { [weak self] in self?.onBifrostTapped?() }
+        emptyStateView.onClosePane = { [weak self] in
+            guard let self else { return }
+            self.onCloseGroup?(self.groupID)
+        }
 
         view.addSubview(headerBar)
         view.addSubview(headerSeparator)
@@ -966,6 +997,8 @@ final class MainTabGroupViewController: NSViewController {
 
             emptyStateView.centerXAnchor.constraint(equalTo: contentContainer.centerXAnchor),
             emptyStateView.centerYAnchor.constraint(equalTo: contentContainer.centerYAnchor),
+            emptyStateView.leadingAnchor.constraint(greaterThanOrEqualTo: contentContainer.leadingAnchor, constant: 12),
+            emptyStateView.trailingAnchor.constraint(lessThanOrEqualTo: contentContainer.trailingAnchor, constant: -12),
         ])
 
         applyGroupAppearance()
@@ -992,6 +1025,8 @@ final class MainTabGroupViewController: NSViewController {
         self.currentTabCount = group.tabs.count
         isActiveGroupState = isActiveGroup
         showActiveGroupBorderState = showActiveGroupBorder
+        closePaneButton.isHidden = !showActiveGroupBorder
+        emptyStateView.setCanClosePane(showActiveGroupBorder)
         applyGroupAppearance()
 
         tabsLeadingExpandedConstraint?.isActive = !needsTrafficLightsClearance
@@ -1107,10 +1142,22 @@ final class MainTabGroupViewController: NSViewController {
         splitDownButton.action = #selector(splitDownTapped)
         splitDownButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        closePaneButton.target = self
+        closePaneButton.action = #selector(closePaneTapped)
+        closePaneButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        closePaneButton.isHidden = true
+
+        paneActionsStack.orientation = .horizontal
+        paneActionsStack.alignment = .centerY
+        paneActionsStack.spacing = 2
+        paneActionsStack.translatesAutoresizingMaskIntoConstraints = false
+        paneActionsStack.addArrangedSubview(splitRightButton)
+        paneActionsStack.addArrangedSubview(splitDownButton)
+        paneActionsStack.addArrangedSubview(closePaneButton)
+
         headerBar.addSubview(tabsScrollView)
         headerBar.addSubview(addTabButton)
-        headerBar.addSubview(splitRightButton)
-        headerBar.addSubview(splitDownButton)
+        headerBar.addSubview(paneActionsStack)
         headerBar.addSubview(dropIndicatorView)
 
         let expandedLeading = tabsScrollView.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: HTDesignTokens.Spacing.sm)
@@ -1140,20 +1187,20 @@ final class MainTabGroupViewController: NSViewController {
             scrollPreferredWidth,
 
             addTabButton.leadingAnchor.constraint(equalTo: tabsScrollView.trailingAnchor, constant: HTDesignTokens.Spacing.xs),
-            addTabButton.trailingAnchor.constraint(lessThanOrEqualTo: splitRightButton.leadingAnchor, constant: -HTDesignTokens.Spacing.s),
+            addTabButton.trailingAnchor.constraint(lessThanOrEqualTo: paneActionsStack.leadingAnchor, constant: -HTDesignTokens.Spacing.s),
             addTabButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             addTabButton.widthAnchor.constraint(equalToConstant: 26),
             addTabButton.heightAnchor.constraint(equalToConstant: 26),
 
-            splitRightButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             splitRightButton.widthAnchor.constraint(equalToConstant: 26),
             splitRightButton.heightAnchor.constraint(equalToConstant: 26),
-            splitRightButton.trailingAnchor.constraint(equalTo: splitDownButton.leadingAnchor, constant: -2),
-
-            splitDownButton.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
             splitDownButton.widthAnchor.constraint(equalToConstant: 26),
             splitDownButton.heightAnchor.constraint(equalToConstant: 26),
-            splitDownButton.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -HTDesignTokens.Spacing.s),
+            closePaneButton.widthAnchor.constraint(equalToConstant: 26),
+            closePaneButton.heightAnchor.constraint(equalToConstant: 26),
+
+            paneActionsStack.centerYAnchor.constraint(equalTo: headerBar.centerYAnchor),
+            paneActionsStack.trailingAnchor.constraint(equalTo: headerBar.trailingAnchor, constant: -HTDesignTokens.Spacing.s),
         ])
     }
 
@@ -1508,8 +1555,19 @@ final class MainTabGroupViewController: NSViewController {
         splitDownItem.target = self
         menu.addItem(splitDownItem)
 
+        if showActiveGroupBorderState {
+            let closePaneItem = NSMenuItem(title: "Закрыть панель", action: #selector(closePaneTapped), keyEquivalent: "")
+            closePaneItem.target = self
+            menu.addItem(closePaneItem)
+        }
+
         let anchor = NSPoint(x: 0, y: addTabButton.bounds.height + 4)
         menu.popUp(positioning: nil, at: anchor, in: addTabButton)
+    }
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        emptyStateView.updateLayout(forAvailableWidth: contentContainer.bounds.width)
     }
 
     @objc private func quickOpenTapped() {
@@ -1546,6 +1604,10 @@ final class MainTabGroupViewController: NSViewController {
     @objc private func splitDownTapped() {
         onActivateGroup?(groupID)
         onSplitGroup?(groupID, .horizontal)
+    }
+
+    @objc private func closePaneTapped() {
+        onCloseGroup?(groupID)
     }
 }
 
@@ -1869,7 +1931,15 @@ private final class MainTabPillView: NSControl, NSDraggingSource, HTThemeRefresh
                 stageItem.target = self
                 menu.addItem(stageItem)
             }
-        case .terminal, .projectTree:
+        case .projectTree:
+            let stageItem = NSMenuItem(
+                title: "Open in Right Stage",
+                action: #selector(contextOpenInStageTapped),
+                keyEquivalent: ""
+            )
+            stageItem.target = self
+            menu.addItem(stageItem)
+        case .terminal:
             break
         }
 
@@ -2193,11 +2263,13 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
     var onNewTerminal: (() -> Void)?
     var onQuickOpen: (() -> Void)?
     var onBifrostTapped: (() -> Void)?
+    var onClosePane: (() -> Void)?
 
     private let hammerHero = HTBifrostHammerView(style: .appIconTile)
     private let titleLabel = NSTextField(labelWithString: "Hammertime")
     private let aideBadge = MainAIDEBadgeView()
     private let splitFlapAnimator = HTSplitFlapAnimator()
+    private let actionsRow = NSStackView()
     private let openFolderButton = HTPillButton(
         title: "Open Folder",
         symbolName: "folder",
@@ -2234,6 +2306,18 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
         verticalPadding: 6,
         toolTip: "Quick Open (Cmd+Shift+O)"
     )
+    private let closePaneButton = HTPillButton(
+        title: "Закрыть панель",
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 12,
+        symbolPointSize: 11,
+        fontSize: 12,
+        cornerRadius: HTDesignTokens.Radius.m,
+        horizontalPadding: 12,
+        verticalPadding: 5,
+        toolTip: "Закрыть пустую панель (Cmd+W)"
+    )
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -2246,6 +2330,8 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
 
         titleLabel.font = .systemFont(ofSize: 21, weight: .semibold)
         titleLabel.textColor = HTColors.textPrimary
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         aideBadge.toolTip = "Hammertime AIDE"
@@ -2265,16 +2351,27 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
         newTerminalButton.action = #selector(newTerminalTapped)
         quickOpenButton.target = self
         quickOpenButton.action = #selector(quickOpenTapped)
+        closePaneButton.target = self
+        closePaneButton.action = #selector(closePaneTapped)
+        closePaneButton.isHidden = true
 
-        let actionsRow = NSStackView(views: [openFolderButton, newTerminalButton, quickOpenButton])
         actionsRow.orientation = .horizontal
         actionsRow.alignment = .centerY
         actionsRow.spacing = HTDesignTokens.Spacing.s
         actionsRow.translatesAutoresizingMaskIntoConstraints = false
+        actionsRow.addArrangedSubview(openFolderButton)
+        actionsRow.addArrangedSubview(newTerminalButton)
+        actionsRow.addArrangedSubview(quickOpenButton)
+
+        let rootStack = NSStackView(views: [actionsRow, closePaneButton])
+        rootStack.orientation = .vertical
+        rootStack.alignment = .centerX
+        rootStack.spacing = HTDesignTokens.Spacing.s
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
 
         addSubview(hammerHero)
         addSubview(titleRow)
-        addSubview(actionsRow)
+        addSubview(rootStack)
 
         NSLayoutConstraint.activate([
             hammerHero.topAnchor.constraint(equalTo: topAnchor),
@@ -2284,11 +2381,13 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
 
             titleRow.topAnchor.constraint(equalTo: hammerHero.bottomAnchor, constant: HTDesignTokens.Spacing.sm),
             titleRow.centerXAnchor.constraint(equalTo: centerXAnchor),
+            titleRow.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
+            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
 
-            actionsRow.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: HTDesignTokens.Spacing.m),
-            actionsRow.leadingAnchor.constraint(equalTo: leadingAnchor),
-            actionsRow.trailingAnchor.constraint(equalTo: trailingAnchor),
-            actionsRow.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rootStack.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: HTDesignTokens.Spacing.m),
+            rootStack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
 
         applyAppearance()
@@ -2297,6 +2396,21 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func setCanClosePane(_ canClose: Bool) {
+        closePaneButton.isHidden = !canClose
+    }
+
+    func updateLayout(forAvailableWidth width: CGFloat) {
+        guard width > 0 else { return }
+        let isCompact = width < 380
+        let desiredOrientation: NSUserInterfaceLayoutOrientation = isCompact ? .vertical : .horizontal
+        if actionsRow.orientation != desiredOrientation {
+            actionsRow.orientation = desiredOrientation
+            actionsRow.alignment = isCompact ? .centerX : .centerY
+        }
+        aideBadge.isHidden = width < 220
     }
 
     func playMolotilkaSplitFlap() {
@@ -2350,6 +2464,10 @@ private final class MainEmptyStateView: NSView, HTThemeRefreshable {
 
     @objc private func quickOpenTapped() {
         onQuickOpen?()
+    }
+
+    @objc private func closePaneTapped() {
+        onClosePane?()
     }
 }
 

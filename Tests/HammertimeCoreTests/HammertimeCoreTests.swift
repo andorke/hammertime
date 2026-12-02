@@ -2106,6 +2106,164 @@ struct HammertimeCoreTests {
         #expect(!movedInvalid)
         #expect(context.mainPaneRoot == beforeInvalid)
     }
+
+    @Test("WorkspaceContext.closeGroup removes empty and populated split panes while protecting the last group")
+    func workspaceContextCloseGroup() {
+        let root = URL(fileURLWithPath: "/tmp/close-group-repo")
+        var context = WorkspaceContext(rootURL: root)
+        let firstGroupID = context.activeGroupID
+
+        // Cannot close sole remaining group
+        let closedSole = context.closeGroup(id: firstGroupID)
+        #expect(!closedSole)
+        #expect(context.mainPaneRoot.allTabGroups.count == 1)
+
+        // Create two empty split groups alongside the first
+        let secondGroupID = context.splitGroup(id: firstGroupID, axis: .vertical)
+        let thirdGroupID = context.splitGroup(id: secondGroupID, axis: .vertical)
+        #expect(context.mainPaneRoot.allTabGroups.count == 3)
+        #expect(context.activeGroupID == thirdGroupID)
+
+        // Close active empty group -> repairs activeGroupID cleanly
+        let closedThird = context.closeGroup(id: thirdGroupID)
+        #expect(closedThird)
+        #expect(context.mainPaneRoot.allTabGroups.count == 2)
+        #expect(context.activeGroupID == firstGroupID)
+
+        // Close second group containing a terminal -> clears lastFocusedTerminalTabID
+        let term = context.openTerminal(TerminalSession(title: "shell", workingDirectory: root), inGroup: secondGroupID)
+        #expect(context.lastFocusedTerminalTabID == term.id)
+        let closedSecond = context.closeGroup(id: secondGroupID)
+        #expect(closedSecond)
+        #expect(context.mainPaneRoot.allTabGroups.count == 1)
+        #expect(context.lastFocusedTerminalTabID == nil)
+        let closedRemaining = context.closeGroup(id: firstGroupID)
+        #expect(!closedRemaining)
+    }
+
+    @Test("StageTabStripState opens, deduplicates, switches submodes, and closes tabs cleanly")
+    func stageTabStripStateOperations() {
+        var strip = StageTabStripState()
+        let wsID = UUID()
+        let root = URL(fileURLWithPath: "/tmp/stage-tabs")
+        let fileA = root.appendingPathComponent("A.swift")
+        let fileB = root.appendingPathComponent("B.swift")
+
+        let tabA = strip.openOrUpdate(
+            title: "A.swift",
+            kind: .diffSource(fileURL: fileA, staged: false, isUntracked: false, isReadOnly: true, subMode: .diff)
+        )
+        let tabFiles = strip.openOrUpdate(
+            title: "Files",
+            kind: .projectTree(workspaceID: wsID, rootURL: root)
+        )
+        let tabPreview = strip.openOrUpdate(
+            title: "localhost:3000",
+            kind: .preview(target: .webURL(URL(string: "http://localhost:3000")!))
+        )
+        #expect(strip.tabs.count == 3)
+        #expect(strip.activeTabID == tabPreview.id)
+        #expect(strip.hasPreviewTab)
+
+        // Deduplicating Files focuses existing tab without creating a duplicate
+        let sameFiles = strip.openOrUpdate(
+            title: "Files",
+            kind: .projectTree(workspaceID: wsID, rootURL: root)
+        )
+        #expect(sameFiles.id == tabFiles.id)
+        #expect(strip.tabs.count == 3)
+        #expect(strip.activeTabID == tabFiles.id)
+
+        // Switching submode on file tab
+        let switchedToSource = strip.setSubMode(.source, forTabID: tabA.id)
+        #expect(switchedToSource)
+        if case .diffSource(_, _, _, _, let subMode) = strip.tabs[0].kind {
+            #expect(subMode == .source)
+        } else {
+            Issue.record("Expected diffSource tab")
+        }
+
+        // Closing middle tab selects neighbor
+        let closedFiles = strip.close(id: tabFiles.id)
+        #expect(closedFiles)
+        #expect(strip.tabs.count == 2)
+        #expect(strip.activeTabID == tabPreview.id)
+
+        // Closing preview clears hasPreviewTab
+        let closedPreview = strip.close(id: tabPreview.id)
+        #expect(closedPreview)
+        #expect(!strip.hasPreviewTab)
+        #expect(strip.activeTabID == tabA.id)
+
+        // Open B and test closeOthers + closeAll
+        let tabB = strip.openOrUpdate(
+            title: "B.swift",
+            kind: .diffSource(fileURL: fileB, staged: false, isUntracked: false, isReadOnly: true, subMode: .source)
+        )
+        strip.closeOthers(keeping: tabB.id)
+        #expect(strip.tabs.map(\.id) == [tabB.id])
+        strip.closeAll()
+        #expect(strip.tabs.isEmpty)
+        #expect(strip.activeTabID == nil)
+    }
+
+    @Test("AppWorkspaceState.visibleStageTerminalSlots provides single source of truth across Split, Swarm, and Multi-Pane Terminal")
+    func visibleStageTerminalSlotsResolution() {
+        let root = URL(fileURLWithPath: "/tmp/slots-repo")
+        var state = AppWorkspaceState()
+        let ws = state.addOrSelectWorkspace(rootURL: root)
+
+        var t1ID = UUID()
+        var t2ID = UUID()
+        var t3ID = UUID()
+        state.updateWorkspace(id: ws.id) { ctx in
+            let tab1 = ctx.openTerminal(TerminalSession(title: "исправления", workingDirectory: root))
+            let tab2 = ctx.openTerminal(TerminalSession(title: "фичи", workingDirectory: root))
+            let tab3 = ctx.openTerminal(TerminalSession(title: "тесты", workingDirectory: root))
+            t1ID = tab1.id
+            t2ID = tab2.id
+            t3ID = tab3.id
+            // Make non-terminal Files tab active to verify Split still picks two distinct terminals
+            _ = ctx.openProjectTree()
+        }
+
+        // Split mode with non-terminal active tab still selects two distinct terminals
+        state.stageLayoutMode = .split
+        let autoSplitSlots = state.visibleStageTerminalSlots()
+        #expect(autoSplitSlots.count == 2)
+        #expect(autoSplitSlots[0].badge == .splitLeft)
+        #expect(autoSplitSlots[1].badge == .splitRight)
+        #expect(autoSplitSlots[0].work.tabID != autoSplitSlots[1].work.tabID)
+
+        // Pinning primary=t1, secondary=t2 keeps slot order stable even when t2 is focused
+        state.primarySplitTerminalID = t1ID
+        state.secondarySplitTerminalID = t2ID
+        state.focusTerminal(tabID: t2ID, in: ws.id)
+        let pinnedSplitSlots = state.visibleStageTerminalSlots()
+        #expect(pinnedSplitSlots.count == 2)
+        #expect(pinnedSplitSlots[0].work.tabID == t1ID)
+        #expect(pinnedSplitSlots[0].badge == .splitLeft)
+        #expect(!pinnedSplitSlots[0].isFocused)
+        #expect(pinnedSplitSlots[1].work.tabID == t2ID)
+        #expect(pinnedSplitSlots[1].badge == .splitRight)
+        #expect(pinnedSplitSlots[1].isFocused)
+
+        // Swarm mode labels 1..3
+        state.stageLayoutMode = .swarm
+        let swarmSlots = state.visibleStageTerminalSlots()
+        #expect(swarmSlots.count == 3)
+        #expect(swarmSlots.map(\.badge) == [.swarm(1), .swarm(2), .swarm(3)])
+
+        // Multi-pane terminal mode labels П1 / П2
+        state.stageLayoutMode = .terminal
+        state.updateWorkspace(id: ws.id) { ctx in
+            let groupID = ctx.activeGroupID
+            _ = ctx.splitTabIntoNewGroup(tabID: t3ID, fromGroup: groupID, axis: .vertical)
+        }
+        let multiPaneSlots = state.visibleStageTerminalSlots()
+        #expect(multiPaneSlots.count == 2)
+        #expect(multiPaneSlots.map(\.badge) == [.pane(1), .pane(2)])
+    }
 }
 
 private func runShellGit(_ arguments: [String], in repoURL: URL) throws {

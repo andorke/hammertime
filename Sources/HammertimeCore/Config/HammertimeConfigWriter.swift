@@ -9,6 +9,7 @@ public enum HammertimeConfigWriter: Sendable {
         public var tabLimit: Int
         public var formatOnSave: Bool
         public var enableAgentControl: Bool
+        public var sessionRestoreMode: SessionRestoreMode
 
         public init(
             theme: HammertimeTheme = .system,
@@ -17,7 +18,8 @@ public enum HammertimeConfigWriter: Sendable {
             tabWidth: Int = 4,
             tabLimit: Int = 0,
             formatOnSave: Bool = true,
-            enableAgentControl: Bool = false
+            enableAgentControl: Bool = false,
+            sessionRestoreMode: SessionRestoreMode = .prompt
         ) {
             self.theme = theme
             self.editorFontName = editorFontName
@@ -26,6 +28,7 @@ public enum HammertimeConfigWriter: Sendable {
             self.tabLimit = tabLimit
             self.formatOnSave = formatOnSave
             self.enableAgentControl = enableAgentControl
+            self.sessionRestoreMode = sessionRestoreMode
         }
 
         public init(config: HammertimeConfig) {
@@ -36,6 +39,7 @@ public enum HammertimeConfigWriter: Sendable {
             self.tabLimit = config.tabLimit
             self.formatOnSave = config.formatOnSave
             self.enableAgentControl = config.enableAgentControl
+            self.sessionRestoreMode = config.sessionRestoreMode
         }
     }
 
@@ -115,6 +119,7 @@ public enum HammertimeConfigWriter: Sendable {
             ("tablimit", "tab_limit", String(settings.tabLimit)),
             ("formatonsave", "format_on_save", settings.formatOnSave ? "true" : "false"),
             ("enableagentcontrol", "enable_agent_control", settings.enableAgentControl ? "true" : "false"),
+            ("sessionrestoremode", "session_restore_mode", quoteTOMLString(settings.sessionRestoreMode.rawValue)),
         ]
     }
 

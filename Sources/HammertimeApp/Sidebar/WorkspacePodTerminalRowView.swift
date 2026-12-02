@@ -4,13 +4,15 @@ import HammertimeCore
 struct WorkspacePodTerminalRowModel: Equatable {
     let work: TerminalWorkItem
     let presentation: TerminalDisplayPresentation
-    let isActivePrimary: Bool
-    let isActiveSecondarySplit: Bool
+    let slotBadge: StageTerminalSlotBadge?
+    let isFocusedOnStage: Bool
     let showAgentStatus: Bool
     let isolationChipMode: HTIsolationChipView.IsolationMode?
     let isolationChipLabel: String?
     let canPromoteToWorktree: Bool
     let canMergeWorktree: Bool
+
+    var isVisibleOnStage: Bool { slotBadge != nil }
 }
 
 @MainActor
@@ -23,12 +25,14 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
     var onPromoteToWorktree: (() -> Void)?
     var onMergeWorktree: (() -> Void)?
 
+    private let focusBar = NSView()
     private let outerStack = NSStackView()
     private let mainRowContainer = NSView()
     private let topLineStack = NSStackView()
     private let statusDot = HTStatusDotView(status: .idle)
     private let titleLabel = TerminalRowPassthroughLabel(labelText: "")
     private let isolationSlot = NSStackView()
+    private let slotBadgeLabel = TerminalRowPassthroughLabel(labelText: "")
     private let isolationChip = HTIsolationChipView(mode: .local)
     private let subagentChevronButton = HTHoverButton(symbolName: "chevron.right", iconSize: 10, pointSize: 10, cornerRadius: 4, toolTip: "Toggle Subagents")
     private let splitButton = HTHoverButton(symbolName: "rectangle.split.2x1", iconSize: 11, pointSize: 11, cornerRadius: 4, toolTip: "Open Side-by-Side (Split)")
@@ -59,6 +63,12 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
     }
 
     private func setupUI() {
+        focusBar.translatesAutoresizingMaskIntoConstraints = false
+        focusBar.wantsLayer = true
+        focusBar.layer?.cornerRadius = 1.25
+        focusBar.isHidden = true
+        addSubview(focusBar)
+
         outerStack.orientation = .vertical
         outerStack.alignment = .leading
         outerStack.spacing = 2
@@ -79,11 +89,21 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         titleLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
+        slotBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        slotBadgeLabel.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        slotBadgeLabel.wantsLayer = true
+        slotBadgeLabel.layer?.cornerRadius = 4
+        slotBadgeLabel.layer?.cornerCurve = .continuous
+        slotBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        slotBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        slotBadgeLabel.isHidden = true
+
         isolationSlot.orientation = .horizontal
         isolationSlot.alignment = .centerY
         isolationSlot.spacing = 4
         isolationSlot.translatesAutoresizingMaskIntoConstraints = false
         isolationChip.isHidden = true
+        isolationSlot.addArrangedSubview(slotBadgeLabel)
         isolationSlot.addArrangedSubview(isolationChip)
 
         subagentChevronButton.target = self
@@ -127,8 +147,13 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         outerStack.addArrangedSubview(subagentsStack)
 
         NSLayoutConstraint.activate([
+            focusBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 1.5),
+            focusBar.topAnchor.constraint(equalTo: topAnchor, constant: 5),
+            focusBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
+            focusBar.widthAnchor.constraint(equalToConstant: 2.5),
+
             outerStack.topAnchor.constraint(equalTo: topAnchor, constant: 5),
-            outerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            outerStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
             outerStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             outerStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
 
@@ -169,16 +194,24 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         // Layer 1: primary title
         titleLabel.stringValue = model.presentation.primaryTitle
 
-        // Isolation chip slot (for Worktree Orchestrator)
+        // Slot badge (Слева / Справа / #1..#4 / П1..) + Isolation chip
+        let shortSlotLabel = model.slotBadge?.shortLabel
+        if let shortSlotLabel {
+            slotBadgeLabel.stringValue = " \(shortSlotLabel) "
+            slotBadgeLabel.isHidden = false
+        } else {
+            slotBadgeLabel.stringValue = ""
+            slotBadgeLabel.isHidden = true
+        }
+
         if let isoMode = model.isolationChipMode {
             isolationChip.mode = isoMode
             isolationChip.customText = model.isolationChipLabel
             isolationChip.isHidden = false
-            isolationSlot.isHidden = false
         } else {
             isolationChip.isHidden = true
-            isolationSlot.isHidden = true
         }
+        isolationSlot.isHidden = slotBadgeLabel.isHidden && isolationChip.isHidden
 
         // Layer 2: live ticker
         if let ticker = model.presentation.tickerText, !ticker.isEmpty {
@@ -388,10 +421,10 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         }
 
         let bg: NSColor
-        if model.isActivePrimary {
+        if model.isFocusedOnStage {
             bg = HTColors.selectionSurface
-        } else if model.isActiveSecondarySplit {
-            bg = HTColors.accent.withAlphaComponent(0.14)
+        } else if model.isVisibleOnStage {
+            bg = HTColors.accent.withAlphaComponent(0.11)
         } else if isHovered {
             bg = HTColors.rowHover
         } else {
@@ -399,12 +432,28 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
         }
         layer?.backgroundColor = bg.resolvedCGColor(in: self)
 
-        if model.isActiveSecondarySplit {
+        focusBar.isHidden = !model.isFocusedOnStage
+        focusBar.layer?.backgroundColor = HTColors.accent.resolvedCGColor(in: focusBar)
+
+        if model.isFocusedOnStage {
             layer?.borderWidth = 1
-            layer?.borderColor = HTColors.accent.withAlphaComponent(0.45).resolvedCGColor(in: self)
+            layer?.borderColor = HTColors.accent.withAlphaComponent(0.55).resolvedCGColor(in: self)
+        } else if model.isVisibleOnStage {
+            layer?.borderWidth = 1
+            layer?.borderColor = HTColors.accent.withAlphaComponent(0.32).resolvedCGColor(in: self)
         } else {
             layer?.borderWidth = 0
             layer?.borderColor = nil
+        }
+
+        if !slotBadgeLabel.isHidden {
+            slotBadgeLabel.textColor = model.isFocusedOnStage ? HTColors.accent : HTColors.textPrimary
+            slotBadgeLabel.layer?.backgroundColor = (model.isFocusedOnStage
+                ? HTColors.accent.withAlphaComponent(0.22)
+                : HTColors.accent.withAlphaComponent(0.13)
+            ).resolvedCGColor(in: slotBadgeLabel)
+            slotBadgeLabel.layer?.borderWidth = 0.75
+            slotBadgeLabel.layer?.borderColor = HTColors.accent.withAlphaComponent(model.isFocusedOnStage ? 0.55 : 0.35).resolvedCGColor(in: slotBadgeLabel)
         }
 
         switch model.presentation.severity {
@@ -418,7 +467,7 @@ final class WorkspacePodTerminalRowView: NSView, HTThemeRefreshable {
             titleLabel.textColor = HTColors.textPrimary
             tickerLabel.textColor = HTColors.signalLive
         case .done, .idle:
-            titleLabel.textColor = model.isActivePrimary ? HTColors.textPrimary : HTColors.textSecondary
+            titleLabel.textColor = model.isVisibleOnStage ? HTColors.textPrimary : HTColors.textSecondary
             tickerLabel.textColor = HTColors.textSecondary
         }
 

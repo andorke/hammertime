@@ -65,6 +65,31 @@ public enum MacOSProcessScanner {
         excludedAncestorPID: Int32 = getpid(),
         currentUID: uid_t = geteuid()
     ) -> [LiveCLIProcessRecord] {
+        scanCLIProcesses(
+            ancestorPID: excludedAncestorPID,
+            includeDescendantsOnly: false,
+            currentUID: currentUID
+        )
+    }
+
+    /// Scans CLI agent processes running INSIDE Hammertime's own PTYs (descendants of `ancestorPID`)
+    /// so open terminal tabs can capture live `agentKind` and `extractedSessionID` for session restore.
+    public static func scanOwnDescendantCLIProcesses(
+        ancestorPID: Int32 = getpid(),
+        currentUID: uid_t = geteuid()
+    ) -> [LiveCLIProcessRecord] {
+        scanCLIProcesses(
+            ancestorPID: ancestorPID,
+            includeDescendantsOnly: true,
+            currentUID: currentUID
+        )
+    }
+
+    private static func scanCLIProcesses(
+        ancestorPID: Int32,
+        includeDescendantsOnly: Bool,
+        currentUID: uid_t
+    ) -> [LiveCLIProcessRecord] {
         let allPIDs = listAllPIDs()
         guard !allPIDs.isEmpty else { return [] }
 
@@ -76,16 +101,16 @@ public enum MacOSProcessScanner {
             }
         }
 
-        // Cache ancestor check to quickly filter Hammertime's own child PTYs.
-        var isDescendantOfExcludedCache: [Int32: Bool] = [excludedAncestorPID: true]
-        func isDescendantOfExcluded(_ pid: Int32) -> Bool {
-            if let cached = isDescendantOfExcludedCache[pid] { return cached }
+        // Cache ancestor check to filter Hammertime's own child PTYs.
+        var isDescendantOfAncestorCache: [Int32: Bool] = [ancestorPID: true]
+        func isDescendantOfAncestor(_ pid: Int32) -> Bool {
+            if let cached = isDescendantOfAncestorCache[pid] { return cached }
             var chain: [Int32] = []
             var cursor = pid
             var depth = 0
             var matched = false
             while cursor > 1 && depth < 32 {
-                if let cached = isDescendantOfExcludedCache[cursor] {
+                if let cached = isDescendantOfAncestorCache[cursor] {
                     matched = cached
                     break
                 }
@@ -97,7 +122,7 @@ public enum MacOSProcessScanner {
                 depth += 1
             }
             for item in chain {
-                isDescendantOfExcludedCache[item] = matched
+                isDescendantOfAncestorCache[item] = matched
             }
             return matched
         }
@@ -114,7 +139,13 @@ public enum MacOSProcessScanner {
 
         for (pid, info) in bsdByPID {
             guard info.pbi_uid == currentUID else { continue }
-            guard !isDescendantOfExcluded(pid) else { continue }
+            guard pid != ancestorPID else { continue }
+            let isDescendant = isDescendantOfAncestor(pid)
+            if includeDescendantsOnly {
+                guard isDescendant else { continue }
+            } else {
+                guard !isDescendant else { continue }
+            }
 
             let ttyDev = info.e_tdev
             let hasTTY = (ttyDev != 0 && ttyDev != UInt32(bitPattern: -1))

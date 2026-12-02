@@ -219,6 +219,16 @@ public enum TerminalSmartTitleResolver {
     }
 
     private static func resolveRussianStatus(session: TerminalSession, isManual: Bool) -> String {
+        if let restore = session.pendingRestore {
+            if let agent = restore.agentKind, restore.resumeCommand != nil {
+                return "Восстановить · \(agent.shortTag)"
+            }
+            if let agent = restore.agentKind, agent.supportsResume {
+                return "Перезапуск · \(agent.shortTag)"
+            }
+            return "Восстановить shell"
+        }
+
         let isAgent = isAgentSession(session)
         let activeProcess = nonShellProcess(session.foregroundProcess)
 

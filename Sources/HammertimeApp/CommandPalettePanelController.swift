@@ -77,6 +77,15 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
     }
 
     private let headerLabel = NSTextField(labelWithString: "Command Palette (Cmd+Shift+P)")
+    private let closeButton = HTHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 11,
+        pointSize: 11,
+        weight: .medium,
+        cornerRadius: 6,
+        toolTip: "Закрыть (Esc)"
+    )
     private let searchField = NSTextField()
     private let emptyLabel = NSTextField(labelWithString: "No matching commands")
     private let scrollView = NSScrollView()
@@ -107,6 +116,9 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
 
         super.init(window: panel)
         panel.delegate = self
+        panel.onDismiss = { [weak self] in
+            self?.closePanel()
+        }
         setupUI(in: panel)
     }
 
@@ -163,6 +175,7 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
 
     func refreshTheme() {
         headerLabel.textColor = HTColors.textSecondary
+        closeButton.applyAppearance()
         searchField.textColor = HTColors.textPrimary
         emptyLabel.textColor = HTColors.textSecondary
         refreshHTThemeHierarchy(in: window?.contentView)
@@ -238,6 +251,9 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         headerLabel.textColor = HTColors.textSecondary
         headerLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        closeButton.target = self
+        closeButton.action = #selector(closeButtonTapped)
+
         searchField.font = .systemFont(ofSize: 15)
         searchField.textColor = HTColors.textPrimary
         searchField.focusRingType = .none
@@ -272,6 +288,7 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
         container.addSubview(headerLabel)
+        container.addSubview(closeButton)
         container.addSubview(searchField)
         container.addSubview(separator)
         container.addSubview(scrollView)
@@ -280,7 +297,12 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
         NSLayoutConstraint.activate([
             headerLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: HTDesignTokens.Spacing.sm),
             headerLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            headerLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            headerLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+
+            closeButton.centerYAnchor.constraint(equalTo: headerLabel.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
 
             searchField.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 6),
             searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
@@ -369,11 +391,31 @@ final class CommandPalettePanelController: NSWindowController, NSWindowDelegate,
             onSelectTheme?(theme)
         }
     }
+
+    @objc private func closeButtonTapped() {
+        closePanel()
+    }
 }
 
+@MainActor
 private final class CommandPalettePanel: NSPanel {
+    var onDismiss: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onDismiss?()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 || (flags == .command && event.charactersIgnoringModifiers?.lowercased() == "w") {
+            onDismiss?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 @MainActor

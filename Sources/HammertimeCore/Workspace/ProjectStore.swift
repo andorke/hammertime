@@ -16,6 +16,9 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     public var sidebarWidth: Double
     public var sectionHeightRatios: [String: Double]
     public var collapsedWorkspaceIDs: [UUID]
+    public var stageLayoutMode: MainStageLayoutMode
+    public var primarySplitTerminalID: UUID?
+    public var secondarySplitTerminalID: UUID?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -28,6 +31,9 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         case sidebarWidth
         case sectionHeightRatios
         case collapsedWorkspaceIDs
+        case stageLayoutMode
+        case primarySplitTerminalID
+        case secondarySplitTerminalID
     }
 
     public init(
@@ -40,7 +46,10 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         visibleSections: [SidebarSection] = SidebarSection.activeCases,
         sidebarWidth: Double = 260,
         sectionHeightRatios: [String: Double] = HammertimeProject.defaultSectionHeightRatios,
-        collapsedWorkspaceIDs: [UUID] = []
+        collapsedWorkspaceIDs: [UUID] = [],
+        stageLayoutMode: MainStageLayoutMode = .terminal,
+        primarySplitTerminalID: UUID? = nil,
+        secondarySplitTerminalID: UUID? = nil
     ) {
         self.id = id
         self.name = name
@@ -52,6 +61,9 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         self.sidebarWidth = sidebarWidth
         self.sectionHeightRatios = sectionHeightRatios
         self.collapsedWorkspaceIDs = collapsedWorkspaceIDs
+        self.stageLayoutMode = stageLayoutMode
+        self.primarySplitTerminalID = primarySplitTerminalID
+        self.secondarySplitTerminalID = secondarySplitTerminalID
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,6 +78,9 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         sidebarWidth = try container.decode(Double.self, forKey: .sidebarWidth)
         sectionHeightRatios = try container.decode([String: Double].self, forKey: .sectionHeightRatios)
         collapsedWorkspaceIDs = try container.decodeIfPresent([UUID].self, forKey: .collapsedWorkspaceIDs) ?? []
+        stageLayoutMode = try container.decodeIfPresent(MainStageLayoutMode.self, forKey: .stageLayoutMode) ?? .terminal
+        primarySplitTerminalID = try container.decodeIfPresent(UUID.self, forKey: .primarySplitTerminalID)
+        secondarySplitTerminalID = try container.decodeIfPresent(UUID.self, forKey: .secondarySplitTerminalID)
     }
 
     public static func snapshot(
@@ -106,7 +121,10 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
             visibleSections: orderedSections.isEmpty ? SidebarSection.activeCases : orderedSections,
             sidebarWidth: appState.sidebarWidth,
             sectionHeightRatios: encodedRatios,
-            collapsedWorkspaceIDs: orderedCollapsed
+            collapsedWorkspaceIDs: orderedCollapsed,
+            stageLayoutMode: appState.stageLayoutMode,
+            primarySplitTerminalID: appState.primarySplitTerminalID,
+            secondarySplitTerminalID: appState.secondarySplitTerminalID
         )
     }
 
@@ -132,6 +150,9 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
             && isSidebarVisible == other.isSidebarVisible
             && visibleSections == other.visibleSections
             && collapsedWorkspaceIDs == other.collapsedWorkspaceIDs
+            && stageLayoutMode == other.stageLayoutMode
+            && primarySplitTerminalID == other.primarySplitTerminalID
+            && secondarySplitTerminalID == other.secondarySplitTerminalID
             && abs(sidebarWidth - other.sidebarWidth) < 0.5
             && Self.ratiosEqual(sectionHeightRatios, other.sectionHeightRatios)
     }
@@ -152,7 +173,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         let restoredSections = migratedSections.isEmpty ? Set(SidebarSection.activeCases) : migratedSections
         let firstFocused = SidebarSection.activeCases.first { restoredSections.contains($0) } ?? .workspaces
 
-        let appState = AppWorkspaceState(
+        var appState = AppWorkspaceState(
             workspaces: restoredWorkspaces,
             activeWorkspaceID: activeWorkspaceID,
             isSidebarVisible: isSidebarVisible,
@@ -161,6 +182,16 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
             sidebarWidth: sidebarWidth,
             collapsedWorkspaceIDs: Set(collapsedWorkspaceIDs)
         )
+        let restoredTerminalTabIDs = Set(appState.allTerminalWorks().map(\.tabID))
+        if !restoredTerminalTabIDs.isEmpty {
+            appState.stageLayoutMode = stageLayoutMode
+            if let primary = primarySplitTerminalID, restoredTerminalTabIDs.contains(primary) {
+                appState.primarySplitTerminalID = primary
+            }
+            if let secondary = secondarySplitTerminalID, restoredTerminalTabIDs.contains(secondary) {
+                appState.secondarySplitTerminalID = secondary
+            }
+        }
 
         var wsRatio: Double = 0
         var hasWs = false
@@ -415,11 +446,57 @@ public struct SavedTabGroup: Codable, Identifiable, Equatable, Sendable {
     }
 }
 
+public struct SavedTerminalSession: Codable, Equatable, Sendable {
+    public var sessionID: UUID
+    public var title: String
+    public var manualTitle: String?
+    public var workingDirectoryPath: String
+    public var isolationMode: TerminalIsolationMode
+    public var agentKind: RadarAgentKind?
+    public var resumeSessionID: String?
+    public var lastSummary: String?
+    public var lastActiveAt: Date?
+
+    public init(
+        sessionID: UUID = UUID(),
+        title: String,
+        manualTitle: String? = nil,
+        workingDirectoryPath: String,
+        isolationMode: TerminalIsolationMode = .local,
+        agentKind: RadarAgentKind? = nil,
+        resumeSessionID: String? = nil,
+        lastSummary: String? = nil,
+        lastActiveAt: Date? = nil
+    ) {
+        self.sessionID = sessionID
+        self.title = title
+        self.manualTitle = manualTitle
+        self.workingDirectoryPath = workingDirectoryPath
+        self.isolationMode = isolationMode
+        self.agentKind = agentKind
+        self.resumeSessionID = resumeSessionID
+        self.lastSummary = lastSummary
+        self.lastActiveAt = lastActiveAt
+    }
+
+    public static func == (lhs: SavedTerminalSession, rhs: SavedTerminalSession) -> Bool {
+        lhs.sessionID == rhs.sessionID
+            && lhs.title == rhs.title
+            && lhs.manualTitle == rhs.manualTitle
+            && lhs.workingDirectoryPath == rhs.workingDirectoryPath
+            && lhs.isolationMode == rhs.isolationMode
+            && lhs.agentKind == rhs.agentKind
+            && lhs.resumeSessionID == rhs.resumeSessionID
+            && lhs.lastSummary == rhs.lastSummary
+    }
+}
+
 public struct SavedTabItem: Codable, Identifiable, Equatable, Sendable {
     public enum Kind: Codable, Equatable, Sendable {
         case file(path: String)
         case projectTree
         case diff(path: String, staged: Bool)
+        case terminal(SavedTerminalSession)
     }
 
     public let id: UUID
@@ -458,8 +535,29 @@ public struct SavedTabItem: Codable, Identifiable, Equatable, Sendable {
             self.title = tab.title
             self.kind = .diff(path: path, staged: staged)
             self.isPinned = tab.isPinned
-        case .terminal:
-            return nil
+        case .terminal(let session):
+            let savedDirPath = session.pendingRestore?.savedWorkingDirectoryPath
+                ?? session.workingDirectory.standardizedFileURL.path
+            let savedAgent = session.pendingRestore?.agentKind ?? session.detectedAgentKind
+            let savedResumeID = session.pendingRestore?.resumeSessionID ?? session.detectedResumeSessionID
+            let savedSummary = session.pendingRestore?.lastSummary
+                ?? session.detectedSessionSummary
+                ?? session.agentState.currentTask
+            let saved = SavedTerminalSession(
+                sessionID: session.id,
+                title: session.title,
+                manualTitle: session.manualTitle,
+                workingDirectoryPath: savedDirPath,
+                isolationMode: session.isolationMode,
+                agentKind: savedAgent,
+                resumeSessionID: savedResumeID,
+                lastSummary: savedSummary,
+                lastActiveAt: session.lastInteractedAt ?? session.agentState.updatedAt
+            )
+            self.id = tab.id
+            self.title = tab.title
+            self.kind = .terminal(saved)
+            self.isPinned = tab.isPinned
         }
     }
 
@@ -489,6 +587,69 @@ public struct SavedTabItem: Codable, Identifiable, Equatable, Sendable {
                 title: title,
                 fileURL: url,
                 kind: .diff(staged: staged),
+                isPinned: isPinned
+            )
+        case .terminal(let saved):
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            let savedDirExists = !saved.workingDirectoryPath.isEmpty
+                && fm.fileExists(atPath: saved.workingDirectoryPath, isDirectory: &isDir)
+                && isDir.boolValue
+
+            let effectiveIsolation: TerminalIsolationMode
+            let effectiveDir: URL
+            let missingDir: Bool
+
+            if case .worktree(let meta) = saved.isolationMode {
+                var wtIsDir: ObjCBool = false
+                let wtExists = fm.fileExists(atPath: meta.worktreePath.path, isDirectory: &wtIsDir) && wtIsDir.boolValue
+                if wtExists {
+                    effectiveIsolation = .worktree(meta)
+                    effectiveDir = savedDirExists
+                        ? URL(fileURLWithPath: saved.workingDirectoryPath).standardizedFileURL
+                        : meta.worktreePath.standardizedFileURL
+                    missingDir = false
+                } else {
+                    effectiveIsolation = .local
+                    effectiveDir = workspaceRoot.standardizedFileURL
+                    missingDir = true
+                }
+            } else if savedDirExists {
+                effectiveIsolation = .local
+                effectiveDir = URL(fileURLWithPath: saved.workingDirectoryPath).standardizedFileURL
+                missingDir = false
+            } else {
+                effectiveIsolation = .local
+                effectiveDir = workspaceRoot.standardizedFileURL
+                missingDir = true
+            }
+
+            let validatedResumeID = saved.resumeSessionID.flatMap {
+                SessionRadarResumeCommandBuilder.isValidSessionID($0) ? $0 : nil
+            }
+            let restoreDescriptor = TerminalRestoreDescriptor(
+                agentKind: saved.agentKind,
+                resumeSessionID: validatedResumeID,
+                lastSummary: saved.lastSummary,
+                savedWorkingDirectoryPath: saved.workingDirectoryPath,
+                missingSavedDirectory: missingDir
+            )
+            let session = TerminalSession(
+                id: saved.sessionID,
+                title: saved.title,
+                manualTitle: saved.manualTitle,
+                workingDirectory: effectiveDir,
+                isolationMode: effectiveIsolation,
+                detectedAgentKind: saved.agentKind,
+                detectedResumeSessionID: validatedResumeID,
+                detectedSessionSummary: saved.lastSummary,
+                pendingRestore: restoreDescriptor,
+                lastInteractedAt: saved.lastActiveAt
+            )
+            return MainTabItem(
+                id: id,
+                title: title,
+                kind: .terminal(session),
                 isPinned: isPinned
             )
         }

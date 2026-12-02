@@ -163,6 +163,44 @@ public enum TerminalLeafCloseOutcome: Sendable, Equatable {
     case notFound
 }
 
+public struct TerminalRestoreDescriptor: Sendable, Equatable, Codable {
+    public var agentKind: RadarAgentKind?
+    public var resumeSessionID: String?
+    public var lastSummary: String?
+    public var savedWorkingDirectoryPath: String
+    public var missingSavedDirectory: Bool
+
+    public init(
+        agentKind: RadarAgentKind? = nil,
+        resumeSessionID: String? = nil,
+        lastSummary: String? = nil,
+        savedWorkingDirectoryPath: String,
+        missingSavedDirectory: Bool = false
+    ) {
+        self.agentKind = agentKind
+        self.resumeSessionID = resumeSessionID
+        self.lastSummary = lastSummary
+        self.savedWorkingDirectoryPath = savedWorkingDirectoryPath
+        self.missingSavedDirectory = missingSavedDirectory
+    }
+
+    public var resumeCommand: String? {
+        guard let agentKind else { return nil }
+        return SessionRadarResumeCommandBuilder.buildCommand(agentKind: agentKind, sessionID: resumeSessionID)
+    }
+
+    public var agentLaunchFallbackCommand: String? {
+        guard let agentKind, agentKind.supportsResume else { return nil }
+        switch agentKind {
+        case .agy: return "agy"
+        case .codex: return "codex"
+        case .claude: return "claude"
+        case .opencode: return "opencode"
+        case .genericCLI: return nil
+        }
+    }
+}
+
 public struct TerminalSession: Identifiable, Sendable, Equatable {
     public let id: UUID
     public var title: String
@@ -176,6 +214,11 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
     public var lastExitCode: Int?
     public var agentState: AgentSessionState
     public var isolationMode: TerminalIsolationMode
+    public var detectedAgentKind: RadarAgentKind?
+    public var detectedResumeSessionID: String?
+    public var detectedSessionSummary: String?
+    public var pendingRestore: TerminalRestoreDescriptor?
+    public var lastInteractedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -189,7 +232,12 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         lastCommandDurationNanos: UInt64? = nil,
         lastExitCode: Int? = nil,
         agentState: AgentSessionState = AgentSessionState(),
-        isolationMode: TerminalIsolationMode = .local
+        isolationMode: TerminalIsolationMode = .local,
+        detectedAgentKind: RadarAgentKind? = nil,
+        detectedResumeSessionID: String? = nil,
+        detectedSessionSummary: String? = nil,
+        pendingRestore: TerminalRestoreDescriptor? = nil,
+        lastInteractedAt: Date? = nil
     ) {
         self.id = id
         self.title = title
@@ -204,6 +252,11 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         self.lastExitCode = lastExitCode
         self.agentState = agentState
         self.isolationMode = isolationMode
+        self.detectedAgentKind = detectedAgentKind
+        self.detectedResumeSessionID = detectedResumeSessionID
+        self.detectedSessionSummary = detectedSessionSummary
+        self.pendingRestore = pendingRestore
+        self.lastInteractedAt = lastInteractedAt
     }
 
     public mutating func applyAgentEvent(_ event: ControlAgentEvent) {

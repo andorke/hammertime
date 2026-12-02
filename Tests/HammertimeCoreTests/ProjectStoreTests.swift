@@ -4,8 +4,8 @@ import Testing
 
 @Suite("ProjectStore")
 struct ProjectStoreTests {
-    @Test("Save and load multi-workspace project strips terminals and preserves non-terminal tabs, splits, active IDs, and ratios")
-    func saveAndLoadMultiWorkspaceStripsTerminals() throws {
+    @Test("Save and load multi-workspace project preserves terminals, worktrees, resume metadata, Split layout, and non-terminal tabs")
+    func saveAndLoadMultiWorkspacePreservesTerminalsAndSplitLayout() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("HammertimeProjectStoreTests-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -14,32 +14,49 @@ struct ProjectStoreTests {
 
         let repoA = tempRoot.appendingPathComponent("repo-a", isDirectory: true)
         let repoB = tempRoot.appendingPathComponent("repo-b", isDirectory: true)
+        let wtDir = tempRoot.appendingPathComponent("wt-feature", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wtDir, withIntermediateDirectories: true)
         let missingFile = repoA.appendingPathComponent("MissingButGraceful.swift")
 
         var wsA = WorkspaceContext(rootURL: repoA, name: "Repo A")
         let treeTabA = wsA.openProjectTree()
         let fileTabA = wsA.openFile(missingFile)
-        let termSessionA = TerminalSession(title: "zsh 1", workingDirectory: repoA)
+        let termSessionA = TerminalSession(
+            title: "agy",
+            manualTitle: "исправления",
+            workingDirectory: repoA,
+            detectedAgentKind: .agy,
+            detectedResumeSessionID: "9c8edeaf-1c23-42c7-a466-4403f8eda349",
+            detectedSessionSummary: "Фикс сплита"
+        )
         let termTabA = wsA.openTerminal(termSessionA)
-        // Active tab in primary group of wsA is currently the terminal tab!
         #expect(wsA.activeGroup?.activeTabID == termTabA.id)
 
-        // Split wsA right with a diff tab and a terminal tab
+        // Split wsA right with a diff tab and a worktree terminal tab
         let diffTabA = MainTabItem(fileURL: repoA.appendingPathComponent("Change.swift"), kind: .diff(staged: true))
         let splitGroupA = wsA.splitGroup(axis: .vertical, newTab: diffTabA, ratio: 0.4)
-        let termSessionA2 = TerminalSession(title: "claude", workingDirectory: repoA, initialCommand: "claude")
-        wsA.openTerminal(termSessionA2, inGroup: splitGroupA)
+        let wtMeta = WorktreeSessionMetadata(worktreePath: wtDir, branch: "wt/feature", baseBranch: "main", mainRepositoryURL: repoA)
+        let termSessionA2 = TerminalSession(
+            title: "codex",
+            manualTitle: "фичи",
+            workingDirectory: wtDir,
+            isolationMode: .worktree(wtMeta),
+            detectedAgentKind: .codex,
+            detectedResumeSessionID: "01a1f40f-1917-78c3-8c89-8eb2dc632a7c"
+        )
+        let termTabA2 = wsA.openTerminal(termSessionA2, inGroup: splitGroupA)
         wsA.selectTab(id: diffTabA.id, inGroup: splitGroupA)
 
-        // Workspace B has only a terminal tab in one split side and a file tab in the other
         var wsB = WorkspaceContext(rootURL: repoB, name: "Repo B")
         let termOnlyGroupB = wsB.activeGroupID
         let termSessionB = TerminalSession(title: "zsh", workingDirectory: repoB)
-        wsB.openTerminal(termSessionB, inGroup: termOnlyGroupB)
+        let termTabB = wsB.openTerminal(termSessionB, inGroup: termOnlyGroupB)
         let fileTabB = MainTabItem(fileURL: repoB.appendingPathComponent("README.md"), kind: .file())
         let splitGroupB = wsB.splitGroup(axis: .horizontal, newTab: fileTabB, ratio: 0.65)
 
-        let state = AppWorkspaceState(
+        var state = AppWorkspaceState(
             workspaces: [wsA, wsB],
             activeWorkspaceID: wsB.id,
             isSidebarVisible: false,
@@ -48,6 +65,10 @@ struct ProjectStoreTests {
             sidebarWidth: 312,
             collapsedWorkspaceIDs: [wsA.id]
         )
+        state.stageLayoutMode = .split
+        state.primarySplitTerminalID = termTabA.id
+        state.secondarySplitTerminalID = termTabA2.id
+
         let ratios: [SidebarSection: Double] = [
             .workspaces: 0.2,
             .terminals: 0.3,
@@ -76,15 +97,29 @@ struct ProjectStoreTests {
         #expect(restoredState.visibleSections == [.workspaces, .git])
         #expect(restoredState.collapsedWorkspaceIDs == [wsA.id])
         #expect(restoredState.sidebarWidth == 312)
-        // Legacy `.terminals` (0.3) folds into `.workspaces` (0.2) -> 0.5 / 0.5 with `.git`
+        #expect(restoredState.stageLayoutMode == .split)
+        #expect(restoredState.primarySplitTerminalID == termTabA.id)
+        #expect(restoredState.secondarySplitTerminalID == termTabA2.id)
         #expect(abs((restored.sectionHeightRatios[.workspaces] ?? 0) - 0.5) < 0.001)
         #expect(abs((restored.sectionHeightRatios[.git] ?? 0) - 0.5) < 0.001)
         #expect(restored.sectionHeightRatios[.terminals] == nil)
 
-        // Verify zero terminal tabs exist anywhere
-        #expect(restoredState.allTerminalWorks().isEmpty)
+        // All 3 terminal tabs restored with pendingRestore descriptors!
+        let restoredTerminals = restoredState.allTerminalWorks()
+        #expect(restoredTerminals.count == 3)
 
-        // Verify wsA split structure & fallback activeTabID
+        let restoredTermA = try #require(restoredTerminals.first { $0.tabID == termTabA.id })
+        #expect(restoredTermA.session.manualTitle == "исправления")
+        #expect(restoredTermA.session.pendingRestore?.agentKind == .agy)
+        #expect(restoredTermA.session.pendingRestore?.resumeSessionID == "9c8edeaf-1c23-42c7-a466-4403f8eda349")
+        #expect(restoredTermA.session.pendingRestore?.resumeCommand == "agy --conversation 9c8edeaf-1c23-42c7-a466-4403f8eda349")
+        #expect(restoredTermA.session.pendingRestore?.missingSavedDirectory == false)
+
+        let restoredTermA2 = try #require(restoredTerminals.first { $0.tabID == termTabA2.id })
+        #expect(restoredTermA2.session.manualTitle == "фичи")
+        #expect(restoredTermA2.session.isolationMode == .worktree(wtMeta))
+        #expect(restoredTermA2.session.pendingRestore?.resumeCommand == "codex resume 01a1f40f-1917-78c3-8c89-8eb2dc632a7c")
+
         let restoredWsA = restoredState.workspaces[0]
         #expect(restoredWsA.id == wsA.id)
         #expect(restoredWsA.activeGroupID == splitGroupA)
@@ -98,95 +133,25 @@ struct ProjectStoreTests {
             Issue.record("Expected leaf groups in restored wsA")
             return
         }
-        #expect(g1.tabs.map(\.id) == [treeTabA.id, fileTabA.id])
-        // Active tab in g1 was terminal, so it must fall back to the first remaining tab
-        #expect(g1.activeTabID == treeTabA.id)
-        #expect(g1.tabs[1].fileURL == missingFile.standardizedFileURL)
-
-        #expect(g2.id == splitGroupA)
-        #expect(g2.tabs.map(\.id) == [diffTabA.id])
-        #expect(g2.tabs[0].kind == .diff(staged: true))
+        #expect(g1.tabs.map(\.id) == [treeTabA.id, fileTabA.id, termTabA.id])
+        #expect(g1.activeTabID == termTabA.id)
+        #expect(g2.tabs.map(\.id) == [diffTabA.id, termTabA2.id])
         #expect(g2.activeTabID == diffTabA.id)
 
-        // Verify wsB split structure: terminal-only branch is collapsed so only the file-tab group remains
+        // wsB retains both groups because both have tabs (termTabB + fileTabB)
         let restoredWsB = restoredState.workspaces[1]
         #expect(restoredWsB.activeGroupID == splitGroupB)
-        guard case .tabs(let bg) = restoredWsB.mainPaneRoot else {
-            Issue.record("Expected collapsed single tab group in restored wsB, got \(restoredWsB.mainPaneRoot)")
-            return
-        }
-        #expect(bg.id == splitGroupB)
-        #expect(bg.tabs.map(\.id) == [fileTabB.id])
-        #expect(bg.activeTabID == fileTabB.id)
+        #expect(restoredWsB.mainPaneRoot.allTabGroups.flatMap(\.tabs).map(\.id) == [termTabB.id, fileTabB.id])
     }
 
-    @Test("HammertimeProject collapses terminal-only split branch when saving and restoring layout")
-    func collapsesTerminalOnlySplitBranch() throws {
+    @Test("HammertimeProject collapses empty split branches and falls back safely when saved worktree or cwd is missing")
+    func collapsesEmptyBranchesAndHandlesMissingTerminalDirectories() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("HammertimeProjectStoreCollapse-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let repoA = tempRoot.appendingPathComponent("repo-a", isDirectory: true)
-        let repoB = tempRoot.appendingPathComponent("repo-b", isDirectory: true)
-
-        // Workspace A: file tab on left, terminal-only split on right; activeGroupID is the terminal-only group
-        var wsA = WorkspaceContext(rootURL: repoA, name: "Repo A")
-        let leftGroupA = wsA.activeGroupID
-        let fileTabA = wsA.openFile(repoA.appendingPathComponent("App.swift"))
-        let termTabA = MainTabItem(
-            title: "zsh",
-            kind: .terminal(TerminalSession(title: "zsh", workingDirectory: repoA))
-        )
-        let rightTermGroupA = wsA.splitGroup(axis: .vertical, newTab: termTabA, ratio: 0.5)
-        #expect(wsA.activeGroupID == rightTermGroupA)
-
-        // Workspace B: terminal-only tabs in BOTH sides of a split -> should collapse to a single empty root group
-        var wsB = WorkspaceContext(rootURL: repoB, name: "Repo B")
-        wsB.openTerminal(TerminalSession(title: "zsh 1", workingDirectory: repoB))
-        let termTabB2 = MainTabItem(
-            title: "zsh 2",
-            kind: .terminal(TerminalSession(title: "zsh 2", workingDirectory: repoB))
-        )
-        wsB.splitGroup(axis: .horizontal, newTab: termTabB2, ratio: 0.5)
-
-        let state = AppWorkspaceState(workspaces: [wsA, wsB], activeWorkspaceID: wsA.id)
-        let project = HammertimeProject.snapshot(
-            name: "Collapse Test",
-            appState: state,
-            sectionHeightRatios: [:]
-        )
-
-        // Saved snapshot itself must already be collapsed
-        guard case .tabs(let savedGroupA) = project.workspaces[0].mainPaneRoot else {
-            Issue.record("Expected collapsed saved root for wsA, got \(project.workspaces[0].mainPaneRoot)")
-            return
-        }
-        #expect(savedGroupA.id == leftGroupA)
-        #expect(savedGroupA.tabs.map(\.id) == [fileTabA.id])
-        #expect(project.workspaces[0].activeGroupID == leftGroupA)
-
-        guard case .tabs(let savedGroupB) = project.workspaces[1].mainPaneRoot else {
-            Issue.record("Expected single empty saved root group for wsB, got \(project.workspaces[1].mainPaneRoot)")
-            return
-        }
-        #expect(savedGroupB.tabs.isEmpty)
-        #expect(savedGroupB.activeTabID == nil)
-
-        // Restoring also produces collapsed layout
-        let restored = project.restoreAppState().appState
-        guard case .tabs(let restoredGroupA) = restored.workspaces[0].mainPaneRoot else {
-            Issue.record("Expected collapsed restored root for wsA")
-            return
-        }
-        #expect(restoredGroupA.id == leftGroupA)
-        #expect(restoredGroupA.tabs.map(\.id) == [fileTabA.id])
-        #expect(restored.workspaces[0].activeGroupID == leftGroupA)
-
-        guard case .tabs(let restoredGroupB) = restored.workspaces[1].mainPaneRoot else {
-            Issue.record("Expected single empty restored root group for wsB")
-            return
-        }
-        #expect(restoredGroupB.tabs.isEmpty)
+        try FileManager.default.createDirectory(at: repoA, withIntermediateDirectories: true)
 
         // Legacy saved layout containing a split with an empty branch collapses on restore
         let legacyEmptyGroup = SavedTabGroup(id: UUID(), tabs: [], activeTabID: nil)
@@ -209,6 +174,49 @@ struct ProjectStoreTests {
         }
         #expect(restoredLegacyGroup.id == legacyFileGroup.id)
         #expect(restoredLegacy.activeGroupID == legacyFileGroup.id)
+
+        // Saved terminal pointing to a deleted worktree + unsafe session ID falls back cleanly
+        let deletedWT = tempRoot.appendingPathComponent("deleted-wt", isDirectory: true)
+        let deletedMeta = WorktreeSessionMetadata(worktreePath: deletedWT, branch: "wt/gone", baseBranch: "main", mainRepositoryURL: repoA)
+        let savedTerminal = SavedTerminalSession(
+            title: "claude",
+            manualTitle: "deleted-wt-session",
+            workingDirectoryPath: deletedWT.path,
+            isolationMode: .worktree(deletedMeta),
+            agentKind: .claude,
+            resumeSessionID: "bad; rm -rf /"
+        )
+        let tabItem = SavedTabItem(title: "claude", kind: .terminal(savedTerminal))
+        let restoredTab = tabItem.toMainTabItem(workspaceRoot: repoA)
+        guard case .terminal(let session) = restoredTab.kind else {
+            Issue.record("Expected restored terminal tab")
+            return
+        }
+        #expect(session.isolationMode == .local)
+        #expect(session.workingDirectory == repoA.standardizedFileURL)
+        #expect(session.pendingRestore?.missingSavedDirectory == true)
+        #expect(session.pendingRestore?.resumeSessionID == nil)
+        #expect(session.pendingRestore?.resumeCommand == nil)
+    }
+
+    @Test("HammertimeConfig and Writer round-trip session_restore_mode with prompt default")
+    func sessionRestoreModeConfigRoundTrip() throws {
+        let defaultCfg = HammertimeConfigLoader.parse("")
+        #expect(defaultCfg.sessionRestoreMode == .prompt)
+
+        let parsedAuto = HammertimeConfigLoader.parse("session_restore_mode = \"auto\"\n")
+        #expect(parsedAuto.sessionRestoreMode == .auto)
+
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ht-restore-cfg-\(UUID().uuidString).toml")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        var settings = HammertimeConfigWriter.EditableSettings(config: defaultCfg)
+        settings.sessionRestoreMode = .auto
+        try HammertimeConfigWriter.updateGlobalSettings(settings, at: tmpURL)
+
+        let reloaded = HammertimeConfigLoader.load(globalURL: tmpURL, globalPluginsDirectory: nil, projectRoot: nil)
+        #expect(reloaded.sessionRestoreMode == .auto)
     }
 
     @Test("listProjects sorts by updatedAt descending, loadLastProject tracks session, and deleteProject removes project")

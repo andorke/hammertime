@@ -61,12 +61,15 @@ public struct AgentSessionStoreLocations: Sendable {
 }
 
 public enum AgentSessionStoreScanner {
-    /// Scans read-only local stores for `agy`, `codex`, and `claude` within `maxAge` (default 24h).
+    /// Default lookback window for recent local agent sessions (7 days).
+    public static let defaultMaxAge: TimeInterval = 7 * 24 * 60 * 60
+
+    /// Scans read-only local stores for `agy`, `codex`, and `claude` within `maxAge` (default 7 days).
     public static func scanRecentSessions(
         locations: AgentSessionStoreLocations = .default,
         workspaceRoots: [URL] = [],
         now: Date = Date(),
-        maxAge: TimeInterval = 24 * 60 * 60,
+        maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
         perStoreLimit: Int = 40
     ) -> [StoredAgentSessionRecord] {
         var records: [StoredAgentSessionRecord] = []
@@ -92,34 +95,77 @@ public enum AgentSessionStoreScanner {
         return records
     }
 
-    // MARK: - Antigravity (SQLite Read-Only)
+    // MARK: - Antigravity (SQLite Read-Only with WAL Immutable Fallback)
 
     public static func scanAgyDatabase(
         at dbURL: URL,
         now: Date = Date(),
-        maxAge: TimeInterval = 24 * 60 * 60,
+        maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
         limit: Int = 40
     ) -> [StoredAgentSessionRecord] {
         guard FileManager.default.fileExists(atPath: dbURL.path) else { return [] }
+
+        // 1. Standard read-only open (reads live WAL frames when -shm is present).
+        if let rows = openAndQueryAgyDatabase(
+            target: dbURL.path,
+            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+            now: now,
+            maxAge: maxAge,
+            limit: limit
+        ) {
+            return rows
+        }
+
+        // 2. Fallback for WAL-mode DBs whose -shm was removed after agy exited
+        // (standard read-only prepare fails with SQLITE_CANTOPEN = 14).
+        let uri = "file:\(sqlitePercentEncodedFilePath(dbURL.path))?mode=ro&immutable=1"
+        return openAndQueryAgyDatabase(
+            target: uri,
+            flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+            now: now,
+            maxAge: maxAge,
+            limit: limit
+        ) ?? []
+    }
+
+    private static func openAndQueryAgyDatabase(
+        target: String,
+        flags: Int32,
+        now: Date,
+        maxAge: TimeInterval,
+        limit: Int
+    ) -> [StoredAgentSessionRecord]? {
         var db: OpaquePointer?
-        let openResult = sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+        let openResult = sqlite3_open_v2(target, &db, flags, nil)
         guard openResult == SQLITE_OK, let db else {
             if let db { sqlite3_close(db) }
-            return []
+            return nil
         }
         defer { sqlite3_close(db) }
         sqlite3_busy_timeout(db, 150)
 
+        guard let columns = readTableColumns(db: db, table: "conversation_summaries") else {
+            return nil
+        }
+
+        let hasNestingDepth = columns.contains("nesting_depth")
+        let hasLastUserInputTime = columns.contains("last_user_input_time")
+        let userInputExpr = hasLastUserInputTime ? "last_user_input_time" : "''"
+        let nestingFilter = hasNestingDepth ? " AND nesting_depth = 0" : ""
+        let orderExpr = hasLastUserInputTime
+            ? "CASE WHEN last_user_input_time > last_modified_time THEN last_user_input_time ELSE last_modified_time END"
+            : "last_modified_time"
+
         let query = """
-            SELECT conversation_id, title, preview, workspace_uris, status, not_fully_idle, last_modified_time
+            SELECT conversation_id, title, preview, workspace_uris, status, not_fully_idle, last_modified_time, \(userInputExpr)
             FROM conversation_summaries
-            WHERE workspace_uris != '' AND killed = 0
-            ORDER BY last_modified_time DESC
+            WHERE workspace_uris != '' AND killed = 0\(nestingFilter)
+            ORDER BY \(orderExpr) DESC
             LIMIT ?;
             """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            return []
+            return nil
         }
         defer { sqlite3_finalize(stmt) }
         sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
@@ -134,12 +180,26 @@ public enum AgentSessionStoreScanner {
             let statusRaw = readSQLiteText(stmt, column: 4)
             let notFullyIdle = sqlite3_column_int(stmt, 5) != 0
             let modifiedRaw = readSQLiteText(stmt, column: 6)
+            let userInputRaw = readSQLiteText(stmt, column: 7)
 
             guard let cwd = parseFirstWorkspaceURI(from: urisRaw) else { continue }
-            let modifiedAt = parseSQLiteTimestamp(modifiedRaw) ?? now
-            if now.timeIntervalSince(modifiedAt) > maxAge { continue }
+            let modifiedDate = validActivityDate(from: modifiedRaw)
+            let userInputDate = validActivityDate(from: userInputRaw)
+            let activityAt: Date
+            switch (modifiedDate, userInputDate) {
+            case (let m?, let u?):
+                activityAt = max(m, u)
+            case (let m?, nil):
+                activityAt = m
+            case (nil, let u?):
+                activityAt = u
+            case (nil, nil):
+                activityAt = now
+            }
 
-            let status = mapAgyStatus(raw: statusRaw, notFullyIdle: notFullyIdle, age: now.timeIntervalSince(modifiedAt))
+            if now.timeIntervalSince(activityAt) > maxAge { continue }
+
+            let status = mapAgyStatus(raw: statusRaw, notFullyIdle: notFullyIdle, age: now.timeIntervalSince(activityAt))
             let displayTitle = title.isEmpty ? "agy · \(cwd.lastPathComponent)" : title
             records.append(
                 StoredAgentSessionRecord(
@@ -150,12 +210,41 @@ public enum AgentSessionStoreScanner {
                     preview: preview.isEmpty ? nil : String(preview.prefix(240)),
                     branchName: nil,
                     status: status,
-                    lastModifiedAt: modifiedAt,
+                    lastModifiedAt: activityAt,
                     storeName: "agy DB"
                 )
             )
         }
         return records
+    }
+
+    private static func readTableColumns(db: OpaquePointer, table: String) -> Set<String>? {
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        var cols: Set<String> = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let name = readSQLiteText(stmt, column: 1)
+            if !name.isEmpty {
+                cols.insert(name)
+            }
+        }
+        return cols
+    }
+
+    private static func sqlitePercentEncodedFilePath(_ path: String) -> String {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "?#"))
+        return path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+    }
+
+    private static func validActivityDate(from raw: String) -> Date? {
+        guard let parsed = parseSQLiteTimestamp(raw) else { return nil }
+        // Ignore Go zero-time ("0001-01-01 ...") or pre-2000 sentinel timestamps.
+        guard parsed.timeIntervalSince1970 >= 946_684_800 else { return nil }
+        return parsed
     }
 
     private static func readSQLiteText(_ stmt: OpaquePointer, column: Int32) -> String {
@@ -210,37 +299,24 @@ public enum AgentSessionStoreScanner {
     public static func scanCodexSessions(
         in sessionsDirectory: URL,
         now: Date = Date(),
-        maxAge: TimeInterval = 24 * 60 * 60,
+        maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
         limit: Int = 40
     ) -> [StoredAgentSessionRecord] {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sessionsDirectory.path) else { return [] }
 
-        // Check date folders for today, yesterday, and 2 days ago (plus direct .jsonl for test fixtures).
+        // Recursively inspect all .jsonl files by mtime so sessions created in earlier
+        // YYYY/MM/DD folders and resumed recently are never missed.
         var candidateFiles: [(url: URL, mtime: Date)] = []
-        let calendar = Calendar(identifier: .gregorian)
-        var searchDirs: [URL] = [sessionsDirectory]
-        for dayOffset in 0...2 {
-            if let day = calendar.date(byAdding: .day, value: -dayOffset, to: now) {
-                let comps = calendar.dateComponents([.year, .month, .day], from: day)
-                if let y = comps.year, let m = comps.month, let d = comps.day {
-                    let dir = sessionsDirectory
-                        .appendingPathComponent(String(format: "%04d", y))
-                        .appendingPathComponent(String(format: "%02d", m))
-                        .appendingPathComponent(String(format: "%02d", d))
-                    searchDirs.append(dir)
-                }
-            }
-        }
-
-        for dir in searchDirs {
-            guard let items = try? fm.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for url in items where url.pathExtension.lowercased() == "jsonl" {
-                guard let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+        if let enumerator = fm.enumerator(
+            at: sessionsDirectory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) {
+            for case let url as URL in enumerator {
+                guard url.pathExtension.lowercased() == "jsonl" else { continue }
+                guard let values = try? url.resourceValues(forKeys: Set(keys)),
                       values.isRegularFile == true,
                       let mtime = values.contentModificationDate else { continue }
                 if now.timeIntervalSince(mtime) <= maxAge {
@@ -338,7 +414,7 @@ public enum AgentSessionStoreScanner {
         in projectsDirectory: URL,
         workspaceRoots: [URL] = [],
         now: Date = Date(),
-        maxAge: TimeInterval = 24 * 60 * 60,
+        maxAge: TimeInterval = AgentSessionStoreScanner.defaultMaxAge,
         limit: Int = 40
     ) -> [StoredAgentSessionRecord] {
         let fm = FileManager.default

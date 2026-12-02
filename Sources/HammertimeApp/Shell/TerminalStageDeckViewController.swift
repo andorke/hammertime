@@ -121,8 +121,9 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
             return
         }
 
-        // Resolve target terminal items for Split (up to 2) or Swarm (up to 4)
-        let items = resolveDeckItems(appState: appState, mode: nextMode)
+        // Resolve target terminal slots via shared Core single source of truth
+        let visibleSlots = appState.visibleStageTerminalSlots()
+        let items = visibleSlots.map(\.work)
         let targetIDs = Set(items.map(\.tabID))
 
         // First ensure MainAreaViewController keeps/creates live TerminalTabContentView instances without tearing down PTYs
@@ -137,7 +138,7 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
             fileContentProvider: fileContentProvider
         )
 
-        if items.isEmpty {
+        if visibleSlots.isEmpty {
             releaseBorrowedTerminals()
             terminalIsland.isHidden = true
             deckContainer.isHidden = true
@@ -154,7 +155,7 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
         let signature = items.map(\.tabID)
         if modeChanged || signature != renderedSlotSignature {
             rebuildDeckLayout(
-                items: items,
+                slots: visibleSlots,
                 mode: nextMode,
                 appState: appState,
                 configs: configs,
@@ -162,38 +163,12 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
                 terminalEnvProvider: terminalEnvProvider
             )
         } else {
-            updateSlotHeaders(items: items, appState: appState, gitStatuses: gitStatuses)
-        }
-    }
-
-    private func resolveDeckItems(appState: AppWorkspaceState, mode: MainStageLayoutMode) -> [TerminalWorkItem] {
-        let all = appState.allTerminalWorks()
-        guard !all.isEmpty else { return [] }
-
-        switch mode {
-        case .terminal:
-            return []
-        case .split:
-            let activeTabID = appState.activeWorkspace?.activeTab?.id
-            let primary = all.first(where: { $0.tabID == activeTabID })
-                ?? all.first(where: { $0.workspaceID == appState.activeWorkspaceID })
-                ?? all[0]
-            var result = [primary]
-            if let secID = appState.secondarySplitTerminalID,
-               secID != primary.tabID,
-               let secondary = all.first(where: { $0.tabID == secID }) {
-                result.append(secondary)
-            } else if let other = all.first(where: { $0.tabID != primary.tabID }) {
-                result.append(other)
-            }
-            return result
-        case .swarm:
-            return appState.swarmTerminalCandidates(limit: 4)
+            updateSlotHeaders(slots: visibleSlots, gitStatuses: gitStatuses)
         }
     }
 
     private func rebuildDeckLayout(
-        items: [TerminalWorkItem],
+        slots resolvedSlots: [StageVisibleTerminalSlot],
         mode: MainStageLayoutMode,
         appState: AppWorkspaceState,
         configs: [UUID: HammertimeConfig],
@@ -203,12 +178,12 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
         clearDeckSubviews()
         borrowedTerminalIDs.removeAll()
         activeSlotViews.removeAll()
-        renderedSlotSignature = items.map(\.tabID)
+        renderedSlotSignature = resolvedSlots.map(\.work.tabID)
 
-        let activeTabID = appState.activeWorkspace?.activeTab?.id
         var slots: [DeckTerminalSlotView] = []
 
-        for item in items {
+        for resolved in resolvedSlots {
+            let item = resolved.work
             guard let workspace = appState.workspaces.first(where: { $0.id == item.workspaceID }) else { continue }
             let config = configs[workspace.id] ?? HammertimeConfig()
             let env = terminalEnvProvider?(workspace, item.session) ?? [:]
@@ -218,6 +193,8 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
                 config: config,
                 environment: env
             )
+            termView.isHidden = false
+            termView.setSurfaceActive(true)
             borrowedTerminalIDs.insert(item.tabID)
 
             let slot = DeckTerminalSlotView(
@@ -245,12 +222,12 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
             slot.updateHeader(
                 presentation: presentation,
                 workspaceName: item.workspaceName,
-                isFocused: item.tabID == activeTabID,
+                slotBadge: resolved.badge,
+                isFocused: resolved.isFocused,
                 isolationMode: iso.mode,
                 isolationLabel: iso.label,
                 canPromoteToWorktree: iso.canPromote
             )
-            termView.setSurfaceActive(true)
             slots.append(slot)
         }
 
@@ -300,14 +277,13 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
     }
 
     private func updateSlotHeaders(
-        items: [TerminalWorkItem],
-        appState: AppWorkspaceState,
+        slots resolvedSlots: [StageVisibleTerminalSlot],
         gitStatuses: [UUID: GitRepositoryStatus]
     ) {
-        let activeTabID = appState.activeWorkspace?.activeTab?.id
-        let itemMap = Dictionary(uniqueKeysWithValues: items.map { ($0.tabID, $0) })
+        let slotMap = Dictionary(uniqueKeysWithValues: resolvedSlots.map { ($0.work.tabID, $0) })
         for slot in activeSlotViews {
-            guard let item = itemMap[slot.tabID] else { continue }
+            guard let resolved = slotMap[slot.tabID] else { continue }
+            let item = resolved.work
             let branch = gitStatuses[item.workspaceID]?.branch.head
             let presentation = TerminalSmartTitleResolver.resolve(
                 session: item.session,
@@ -316,10 +292,12 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
             )
             let iso: (mode: HTIsolationChipView.IsolationMode?, label: String?, canPromote: Bool) =
                 isolationPresentationProvider?(item) ?? (nil, nil, false)
+            slot.ensureTerminalVisible()
             slot.updateHeader(
                 presentation: presentation,
                 workspaceName: item.workspaceName,
-                isFocused: item.tabID == activeTabID,
+                slotBadge: resolved.badge,
+                isFocused: resolved.isFocused,
                 isolationMode: iso.mode,
                 isolationLabel: iso.label,
                 canPromoteToWorktree: iso.canPromote
@@ -372,6 +350,7 @@ private final class DeckTerminalSlotView: HTIslandView {
     private weak var terminalView: TerminalTabContentView?
 
     private let headerView = NSView()
+    private let slotBadgeLabel = NSTextField(labelWithString: "")
     private let statusDot = HTStatusDotView(status: .idle)
     private let titleLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
@@ -398,6 +377,15 @@ private final class DeckTerminalSlotView: HTIslandView {
         headerView.translatesAutoresizingMaskIntoConstraints = false
         headerView.wantsLayer = true
 
+        slotBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        slotBadgeLabel.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        slotBadgeLabel.wantsLayer = true
+        slotBadgeLabel.layer?.cornerRadius = 4
+        slotBadgeLabel.layer?.cornerCurve = .continuous
+        slotBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        slotBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        slotBadgeLabel.isHidden = true
+
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = HTTypography.bodyMedium
         titleLabel.lineBreakMode = .byTruncatingTail
@@ -422,6 +410,7 @@ private final class DeckTerminalSlotView: HTIslandView {
         expandButton.target = self
         expandButton.action = #selector(expandTapped)
 
+        headerView.addSubview(slotBadgeLabel)
         headerView.addSubview(statusDot)
         headerView.addSubview(titleLabel)
         headerView.addSubview(statusLabel)
@@ -439,8 +428,10 @@ private final class DeckTerminalSlotView: HTIslandView {
 
         // Reparent the live Ghostty TerminalTabContentView without destroying its PTY
         terminalView.removeFromSuperview()
+        terminalView.isHidden = false
         terminalView.translatesAutoresizingMaskIntoConstraints = false
         terminalHost.addSubview(terminalView)
+        terminalView.setSurfaceActive(true)
 
         NSLayoutConstraint.activate([
             headerView.topAnchor.constraint(equalTo: topAnchor),
@@ -448,7 +439,10 @@ private final class DeckTerminalSlotView: HTIslandView {
             headerView.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerView.heightAnchor.constraint(equalToConstant: 28),
 
-            statusDot.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 10),
+            slotBadgeLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 8),
+            slotBadgeLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+
+            statusDot.leadingAnchor.constraint(equalTo: slotBadgeLabel.trailingAnchor, constant: 6),
             statusDot.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             titleLabel.leadingAnchor.constraint(equalTo: statusDot.trailingAnchor, constant: 6),
@@ -488,9 +482,18 @@ private final class DeckTerminalSlotView: HTIslandView {
         ])
     }
 
+    func ensureTerminalVisible() {
+        guard let terminalView else { return }
+        if terminalView.isHidden {
+            terminalView.isHidden = false
+        }
+        terminalView.setSurfaceActive(true)
+    }
+
     func updateHeader(
         presentation: TerminalDisplayPresentation,
         workspaceName: String,
+        slotBadge: StageTerminalSlotBadge,
         isFocused: Bool,
         isolationMode: HTIsolationChipView.IsolationMode?,
         isolationLabel: String?,
@@ -498,6 +501,13 @@ private final class DeckTerminalSlotView: HTIslandView {
     ) {
         isFocusedSlot = isFocused
         currentSeverity = presentation.severity
+        if let shortLabel = slotBadge.shortLabel {
+            slotBadgeLabel.stringValue = " \(shortLabel) "
+            slotBadgeLabel.isHidden = false
+        } else {
+            slotBadgeLabel.stringValue = ""
+            slotBadgeLabel.isHidden = true
+        }
         switch presentation.severity {
         case .error: statusDot.status = .error
         case .attention: statusDot.status = .attention
@@ -561,6 +571,11 @@ private final class DeckTerminalSlotView: HTIslandView {
         case .done, .idle: statusLabel.textColor = HTColors.textSecondary
         }
         workspaceLabel.textColor = HTColors.textTertiary
+        slotBadgeLabel.textColor = isFocusedSlot ? HTColors.accent : HTColors.textSecondary
+        slotBadgeLabel.layer?.backgroundColor = (isFocusedSlot
+            ? HTColors.accent.withAlphaComponent(0.18)
+            : HTColors.pillFill
+        ).resolvedCGColor(in: slotBadgeLabel)
         statusDot.refreshTheme()
         isolationChip.refreshTheme()
     }

@@ -144,8 +144,8 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
 
         let allWorks = appState.allTerminalWorks()
         let worksByWS = Dictionary(grouping: allWorks, by: \.workspaceID)
-        let activeTabID = appState.activeWorkspace?.activeTab?.id
-        let secondaryID = (appState.stageLayoutMode == .split) ? appState.secondarySplitTerminalID : nil
+        let visibleSlots = appState.visibleStageTerminalSlots()
+        let visibleSlotByTabID = Dictionary(uniqueKeysWithValues: visibleSlots.map { ($0.work.tabID, $0) })
 
         for (index, workspace) in workspaces.enumerated() {
             let wsID = workspace.id
@@ -162,11 +162,12 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
                 )
                 let iso: (mode: HTIsolationChipView.IsolationMode?, label: String?, canPromote: Bool, canMerge: Bool) =
                     isolationPresentationProvider?(work) ?? (nil, nil, false, false)
+                let slot = visibleSlotByTabID[work.tabID]
                 return WorkspacePodTerminalRowModel(
                     work: work,
                     presentation: presentation,
-                    isActivePrimary: wsID == appState.activeWorkspaceID && work.tabID == activeTabID,
-                    isActiveSecondarySplit: secondaryID == work.tabID,
+                    slotBadge: slot?.badge,
+                    isFocusedOnStage: slot?.isFocused ?? false,
                     showAgentStatus: showAgentStatus,
                     isolationChipMode: iso.mode,
                     isolationChipLabel: iso.label,

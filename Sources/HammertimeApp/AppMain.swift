@@ -677,6 +677,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         globalConfig.tabLimit = clampedTabLimit
         globalConfig.formatOnSave = editable.formatOnSave
         globalConfig.enableAgentControl = editable.enableAgentControl
+        globalConfig.sessionRestoreMode = editable.sessionRestoreMode
 
         for controller in windowControllers {
             controller.applyBroadcastSettingsUpdate(editable)
@@ -1830,7 +1831,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var radarSnapshot = SessionRadarSnapshot()
     private var radarTimer: Timer?
     private var radarScanTask: Task<Void, Never>?
-    private var isRadarScanning = false
+    private var radarScanGeneration: UInt64 = 0
+    private var inFlightRadarGeneration: UInt64?
 
     private lazy var leftItem: NSSplitViewItem = {
         let item = NSSplitViewItem(viewController: leftController)
@@ -1924,6 +1926,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         startWatchersAndRefreshWorkspaces()
         hasFinishedInit = true
         syncUI()
+        if activeConfig.sessionRestoreMode == .auto {
+            restoreAllPendingTerminals()
+        }
         startSessionRadarPolling()
     }
 
@@ -2624,8 +2629,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func refreshSessionRadar(force: Bool) {
         guard force || NSApp.isActive || sessionRadarHUDController.isVisible else { return }
-        guard !isRadarScanning else { return }
-        isRadarScanning = true
+        if !force, inFlightRadarGeneration != nil { return }
+
+        radarScanGeneration &+= 1
+        let generation = radarScanGeneration
+        inFlightRadarGeneration = generation
 
         let workspaceTargets: [RadarWorkspaceTarget] = appState.workspaces.map { ws in
             let worktreeRoots = appState.worktreeSessions(forRepository: ws.rootURL)
@@ -2640,7 +2648,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
         let activeWorkspaceID = appState.activeWorkspaceID
         let activeTabID = appState.activeWorkspace?.activeTab?.id
-        let internalTerminals: [RadarInternalTerminalSnapshot] = appState.allTerminalWorks().map { work in
+        var internalTerminals: [RadarInternalTerminalSnapshot] = []
+        var resumeCandidates: [InternalTerminalResumeCandidate] = []
+        var liveCwdByTabID: [UUID: URL] = [:]
+
+        for work in appState.allTerminalWorks() {
             let branch = work.session.isolationMode.worktreeMetadata?.branch ?? gitStatuses[work.workspaceID]?.branch.head
             let presentation = TerminalSmartTitleResolver.resolve(
                 session: work.session,
@@ -2648,33 +2660,60 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 workspaceName: work.workspaceName
             )
             let isFocused = (work.workspaceID == activeWorkspaceID && activeTabID == work.tabID)
-            let cwd = mainAreaController.workingDirectory(forTab: work.tabID, leafID: work.session.id)
-                ?? work.session.workingDirectory
-            return RadarInternalTerminalSnapshot(
-                workspaceID: work.workspaceID,
-                workspaceName: work.workspaceName,
-                tabID: work.tabID,
-                title: presentation.primaryTitle,
-                statusText: presentation.tickerText ?? "В фоне",
-                severity: presentation.severity,
-                workingDirectory: cwd,
-                branchName: branch,
-                isFocused: isFocused,
-                agentKind: Self.inferInternalAgentKind(for: work.session),
-                lastActivityAt: work.session.agentState.updatedAt ?? Date()
+            let liveCwd = mainAreaController.workingDirectory(forTab: work.tabID, leafID: work.session.id)
+            let cwd = liveCwd ?? work.session.workingDirectory
+            if let liveCwd, work.session.pendingRestore == nil {
+                liveCwdByTabID[work.tabID] = liveCwd
+            }
+            let inferredAgent = Self.inferInternalAgentKind(for: work.session)
+            internalTerminals.append(
+                RadarInternalTerminalSnapshot(
+                    workspaceID: work.workspaceID,
+                    workspaceName: work.workspaceName,
+                    tabID: work.tabID,
+                    title: presentation.primaryTitle,
+                    statusText: presentation.tickerText ?? "В фоне",
+                    severity: presentation.severity,
+                    workingDirectory: cwd,
+                    branchName: branch,
+                    isFocused: isFocused,
+                    agentKind: inferredAgent,
+                    lastActivityAt: work.session.agentState.updatedAt ?? work.session.lastInteractedAt ?? Date()
+                )
             )
+            if work.session.pendingRestore == nil {
+                resumeCandidates.append(
+                    InternalTerminalResumeCandidate(
+                        tabID: work.tabID,
+                        workingDirectory: cwd,
+                        initialCommand: work.session.initialCommand,
+                        inferredAgentKind: inferredAgent.supportsResume ? inferredAgent : work.session.detectedAgentKind,
+                        existingResumeSessionID: work.session.detectedResumeSessionID
+                    )
+                )
+            }
         }
 
         radarScanTask?.cancel()
         radarScanTask = Task.detached(priority: .utility) { [weak self] in
-            let nextSnapshot = SessionRadarEngine.scan(
+            let output = SessionRadarEngine.scanDetailed(
                 workspaces: workspaceTargets,
-                internalTerminals: internalTerminals
+                internalTerminals: internalTerminals,
+                resumeCandidates: resumeCandidates
             )
-            guard !Task.isCancelled else { return }
+            let wasCancelled = Task.isCancelled
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.isRadarScanning = false
+                if self.inFlightRadarGeneration == generation {
+                    self.inFlightRadarGeneration = nil
+                }
+                guard !wasCancelled, self.radarScanGeneration == generation else { return }
+
+                let metadataChanged = self.applyResolvedTerminalMetadata(
+                    output.resolvedTerminalMetadata,
+                    liveCwds: liveCwdByTabID
+                )
+                let nextSnapshot = output.snapshot
                 let itemsChanged = self.radarSnapshot.items != nextSnapshot.items
                 self.radarSnapshot = nextSnapshot
                 if self.sessionRadarHUDController.isVisible {
@@ -2682,9 +2721,48 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 }
                 if itemsChanged {
                     self.syncUI()
+                } else if metadataChanged {
+                    self.scheduleProjectSave()
                 }
             }
         }
+    }
+
+    private func applyResolvedTerminalMetadata(
+        _ resolvedByTabID: [UUID: ResolvedInternalTerminalMetadata],
+        liveCwds: [UUID: URL]
+    ) -> Bool {
+        var didChange = false
+        for wsIndex in appState.workspaces.indices {
+            let tabIDs = appState.workspaces[wsIndex].terminalTabs().map(\.id)
+            for tabID in tabIDs {
+                let resolved = resolvedByTabID[tabID]
+                let liveCwd = liveCwds[tabID]
+                guard resolved != nil || liveCwd != nil else { continue }
+                appState.workspaces[wsIndex].updateTerminalSession(tabID: tabID) { session in
+                    guard session.pendingRestore == nil else { return }
+                    if let liveCwd, session.workingDirectory != liveCwd.standardizedFileURL {
+                        session.workingDirectory = liveCwd.standardizedFileURL
+                        didChange = true
+                    }
+                    if let resolved {
+                        if let kind = resolved.agentKind, session.detectedAgentKind != kind {
+                            session.detectedAgentKind = kind
+                            didChange = true
+                        }
+                        if let sid = resolved.resumeSessionID, session.detectedResumeSessionID != sid {
+                            session.detectedResumeSessionID = sid
+                            didChange = true
+                        }
+                        if let summary = resolved.summary, !summary.isEmpty, session.detectedSessionSummary != summary {
+                            session.detectedSessionSummary = summary
+                            didChange = true
+                        }
+                    }
+                }
+            }
+        }
+        return didChange
     }
 
     private func handleRadarContinue(_ item: RadarSessionItem, openInSplit: Bool) {
@@ -2813,6 +2891,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private static func inferInternalAgentKind(for session: TerminalSession) -> RadarAgentKind {
+        if let pendingAgent = session.pendingRestore?.agentKind, pendingAgent.supportsResume {
+            return pendingAgent
+        }
+        if let detected = session.detectedAgentKind, detected.supportsResume {
+            return detected
+        }
         let combined = [
             session.foregroundProcess ?? "",
             session.initialCommand ?? "",
@@ -2937,10 +3021,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             closeTerminalLeaf(tabID: pair.tabID, leafID: pair.leafID, requireConfirmation: true)
             return
         }
-        guard let activeGroup = workspace.activeGroup,
-              let activeTab = activeGroup.activeTab
-        else { return }
-        closeTab(groupID: activeGroup.id, tabID: activeTab.id)
+        guard let activeGroup = workspace.activeGroup else { return }
+        if let activeTab = activeGroup.activeTab {
+            closeTab(groupID: activeGroup.id, tabID: activeTab.id)
+        } else if workspace.mainPaneRoot.allTabGroups.count > 1 {
+            closeGroup(id: activeGroup.id)
+        }
     }
 
     func commitFromShortcut() {
@@ -3224,6 +3310,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         startWatcherIfNeeded(for: context.id, rootURL: context.rootURL)
         refreshGitState(for: context.id)
         onAgentControlConfigChanged?()
+        if hasFinishedInit {
+            refreshSessionRadar(force: true)
+        }
         return appState.workspaces.first(where: { $0.id == context.id }) ?? context
     }
 
@@ -3252,6 +3341,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         applyTheme(activeConfig.theme)
         onAgentControlConfigChanged?()
         syncUI()
+        refreshSessionRadar(force: true)
     }
 
     private func selectWorkspace(id workspaceID: UUID) {
@@ -3288,6 +3378,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         globalConfig.tabLimit = clampedTabLimit
         globalConfig.formatOnSave = editable.formatOnSave
         globalConfig.enableAgentControl = editable.enableAgentControl
+        globalConfig.sessionRestoreMode = editable.sessionRestoreMode
 
         for index in appState.workspaces.indices {
             let wsID = appState.workspaces[index].id
@@ -3299,6 +3390,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             wsConfig.tabLimit = clampedTabLimit
             wsConfig.formatOnSave = editable.formatOnSave
             wsConfig.enableAgentControl = editable.enableAgentControl
+            wsConfig.sessionRestoreMode = editable.sessionRestoreMode
             configs[wsID] = wsConfig
             appState.workspaces[index].tabLimit = clampedTabLimit
             mainAreaController.applyConfig(wsConfig, to: appState.workspaces[index])
@@ -3433,6 +3525,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         pendingSaveWorkItem?.cancel()
         pendingSaveWorkItem = nil
 
+        // Flush freshest live Ghostty working directories before writing snapshot to disk.
+        for wsIndex in appState.workspaces.indices {
+            for tab in appState.workspaces[wsIndex].terminalTabs() {
+                guard case .terminal(let session) = tab.kind, session.pendingRestore == nil else { continue }
+                if let liveCwd = mainAreaController.workingDirectory(forTab: tab.id, leafID: session.id)?.standardizedFileURL,
+                   liveCwd != session.workingDirectory {
+                    appState.workspaces[wsIndex].updateTerminalSession(tabID: tab.id) { current in
+                        current.workingDirectory = liveCwd
+                    }
+                }
+            }
+        }
+
         let snapshot = HammertimeProject.snapshot(
             id: currentProject.id,
             name: currentProject.name,
@@ -3499,6 +3604,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         onAgentControlConfigChanged?()
         onProjectIdentityChanged?()
         syncUI()
+        if activeConfig.sessionRestoreMode == .auto {
+            restoreAllPendingTerminals()
+        }
+        refreshSessionRadar(force: true)
     }
 
     private func newProjectPrompt() {
@@ -3693,7 +3802,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         shellToolbar.onSelectStageMode = { [weak self] mode in
             guard let self else { return }
             self.appState.stageLayoutMode = mode
+            if mode == .split {
+                let slots = self.appState.visibleStageTerminalSlots()
+                self.appState.primarySplitTerminalID = slots.first?.work.tabID
+                self.appState.secondarySplitTerminalID = slots.count > 1 ? slots[1].work.tabID : nil
+            }
             self.syncUI()
+        }
+        shellToolbar.onRestoreAllPendingTerminals = { [weak self] in
+            self?.restoreAllPendingTerminals()
         }
         shellToolbar.onJumpAttention = { [weak self] in
             self?.jumpToNextAttentionTerminal()
@@ -3807,6 +3924,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         rightStageController.onOpenFileInMainEditor = { [weak self] url in
             self?.openFileInMainWindow(url)
         }
+        rightStageController.onOpenDiffInMainWindow = { [weak self] url, staged in
+            guard let self, let wsID = self.appState.activeWorkspaceID else { return }
+            self.openDiffInMainTab(fileURL: url, staged: staged, workspaceID: wsID)
+        }
+        rightStageController.onOpenProjectTreeInMainWindow = { [weak self] in
+            guard let self else { return }
+            self.appState.stageLayoutMode = .terminal
+            self.appState.updateActiveWorkspace { context in
+                _ = context.openProjectTree()
+            }
+            self.syncUI()
+        }
         rightStageController.onSendTextToAgent = { [weak self] text in
             self?.sendStageContextToActiveAgent(text)
         }
@@ -3851,8 +3980,36 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         rightStageController.onRequestOpenFileInStage = { [weak self] fileURL in
             self?.openFileInRightStage(fileURL: fileURL)
         }
+        rightStageController.onRequestOpenProjectTreeInStage = { [weak self] in
+            self?.openProjectTreeInRightStage()
+        }
         rightStageController.onReceiveStageDrop = { [weak self] item in
             self?.handleStageDrop(item)
+        }
+        rightStageController.onOpenInTerminal = { [weak self] directoryURL in
+            self?.addTerminalSession(workingDirectory: directoryURL)
+        }
+        rightStageController.onWillMutateFileTreePaths = { [weak self] urls in
+            self?.recordUserFileMutations(urls)
+        }
+        rightStageController.onDidRenameFileTreeItem = { [weak self] oldURL, newURL in
+            self?.handleFileTreeRenamedItem(from: oldURL, to: newURL)
+        }
+        rightStageController.onDidDeleteFileTreeItems = { [weak self] urls in
+            self?.handleFileTreeDeletedItems(at: urls)
+        }
+        rightStageController.openTerminalTargetsProvider = { [weak self] in
+            self?.appState.activeWorkspace?.terminalTabs().map { (tabID: $0.id, title: $0.title) } ?? []
+        }
+        rightStageController.onSendFileTreeURLsToTerminal = { [weak self] urls, targetTerminalTabID in
+            self?.sendFileURLsToTerminal(urls, fromTabID: nil, targetTerminalTabID: targetTerminalTabID)
+        }
+        rightStageController.fileTreePluginActionsProvider = { [weak self] targetURL in
+            guard let self else { return [] }
+            return self.activeConfig.actions.filter { $0.matches(context: .fileTree, fileURL: targetURL) }
+        }
+        rightStageController.onRunFileTreePluginAction = { [weak self] action, targetURL in
+            self?.runFileTreePluginAction(action, targetURL: targetURL)
         }
 
         gitLogController.onGitMutationCompleted = { [weak self] rootURL in
@@ -4142,18 +4299,26 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             self.syncUI()
         }
+        mainAreaController.onCloseGroup = { [weak self] groupID in
+            self?.closeGroup(id: groupID)
+        }
         mainAreaController.onOpenTabInStage = { [weak self] _, tabID in
             guard let self,
-                  let tab = self.appState.activeWorkspace?.mainPaneRoot.tab(withID: tabID),
-                  let fileURL = tab.fileURL else {
+                  let tab = self.appState.activeWorkspace?.mainPaneRoot.tab(withID: tabID) else {
                 return
             }
             switch tab.kind {
             case .diff(let staged):
-                self.openDiffInRightStage(fileURL: fileURL, staged: staged)
+                if let fileURL = tab.fileURL {
+                    self.openDiffInRightStage(fileURL: fileURL, staged: staged)
+                }
             case .file:
-                self.openFileInRightStage(fileURL: fileURL)
-            case .terminal, .projectTree:
+                if let fileURL = tab.fileURL {
+                    self.openFileInRightStage(fileURL: fileURL)
+                }
+            case .projectTree:
+                self.openProjectTreeInRightStage()
+            case .terminal:
                 break
             }
         }
@@ -4358,6 +4523,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
             self.syncUI()
         }
+        mainAreaController.onResumePendingTerminal = { [weak self] tabID in
+            self?.activatePendingTerminal(tabID: tabID, resumeAgent: true)
+        }
+        mainAreaController.onOpenPendingShellOnly = { [weak self] tabID in
+            self?.activatePendingTerminal(tabID: tabID, resumeAgent: false)
+        }
 
         quickOpenController.onSelectFile = { [weak self] url in
             guard let self else { return }
@@ -4427,6 +4598,45 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         pendingSaveTabIDs.remove(tabID)
         appState.updateActiveWorkspace { context in
             _ = context.closeTab(id: tabID, inGroup: groupID)
+        }
+        syncUI()
+    }
+
+    private func closeGroup(id groupID: UUID) {
+        guard let workspace = appState.activeWorkspace,
+              workspace.mainPaneRoot.allTabGroups.count > 1,
+              let group = workspace.mainPaneRoot.group(for: groupID) else {
+            return
+        }
+        for tab in group.tabs {
+            switch tab.kind {
+            case .terminal(let session):
+                guard confirmCloseTerminal(session: session, closingPaneOnly: false) else {
+                    return
+                }
+            case .file:
+                if tab.isDirty, let fileURL = tab.fileURL {
+                    guard confirmCloseDirtyFileTab(
+                        workspaceID: workspace.id,
+                        tabID: tab.id,
+                        fileURL: fileURL,
+                        title: tab.title
+                    ) else {
+                        return
+                    }
+                }
+            case .diff, .projectTree:
+                break
+            }
+        }
+        for tab in group.tabs {
+            diffCache.removeValue(forKey: tab.id)
+            diffLoadGenerations.removeValue(forKey: tab.id)
+            gitGutterGenerations.removeValue(forKey: tab.id)
+            pendingSaveTabIDs.remove(tab.id)
+        }
+        appState.updateActiveWorkspace { context in
+            _ = context.closeGroup(id: groupID)
         }
         syncUI()
     }
@@ -5027,6 +5237,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         syncUI()
         if let workspace = appState.workspaces.first(where: { $0.id == wsID }) {
             mainAreaController.refreshProjectTrees(in: workspace)
+            rightStageController.refreshProjectTree()
             refreshOpenDiffTabs(in: workspace)
         }
         refreshGitState(for: wsID)
@@ -5047,6 +5258,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         syncUI()
         if let workspace = appState.workspaces.first(where: { $0.id == wsID }) {
             mainAreaController.refreshProjectTrees(in: workspace)
+            rightStageController.refreshProjectTree()
             refreshOpenDiffTabs(in: workspace)
         }
         refreshGitState(for: wsID)
@@ -5115,6 +5327,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func focusTerminalWork(workspaceID: UUID, tabID: UUID) {
+        if appState.stageLayoutMode == .split {
+            let existingSlots = appState.visibleStageTerminalSlots()
+            if existingSlots.contains(where: { $0.work.tabID == tabID }) {
+                appState.primarySplitTerminalID = existingSlots.first?.work.tabID
+                appState.secondarySplitTerminalID = existingSlots.count > 1 ? existingSlots[1].work.tabID : nil
+            } else {
+                let previousPrimary = existingSlots.first?.work.tabID
+                appState.primarySplitTerminalID = tabID
+                if let previousPrimary, previousPrimary != tabID {
+                    appState.secondarySplitTerminalID = previousPrimary
+                } else if let second = existingSlots.dropFirst().first?.work.tabID, second != tabID {
+                    appState.secondarySplitTerminalID = second
+                }
+            }
+        }
         appState.focusTerminal(tabID: tabID, in: workspaceID)
         applyTheme(activeConfig.theme)
         clearTerminalBell(tabID: tabID, syncAfter: false)
@@ -5122,6 +5349,72 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let workspace = appState.activeWorkspace {
             mainAreaController.focusActiveTerminal(in: workspace)
         }
+    }
+
+    private func pendingRestoreTerminalCount() -> Int {
+        appState.allTerminalWorks().filter { $0.session.pendingRestore != nil }.count
+    }
+
+    private func activatePendingTerminal(tabID: UUID, resumeAgent: Bool) {
+        var focusedWorkspaceID: UUID?
+        var focusedLeafID: UUID?
+        let now = Date()
+
+        for wsIndex in appState.workspaces.indices {
+            guard appState.workspaces[wsIndex].mainPaneRoot.tab(withID: tabID) != nil else { continue }
+            focusedWorkspaceID = appState.workspaces[wsIndex].id
+            appState.workspaces[wsIndex].updateTerminalSession(tabID: tabID) { session in
+                guard let descriptor = session.pendingRestore else { return }
+                let command = resumeAgent
+                    ? (descriptor.resumeCommand ?? descriptor.agentLaunchFallbackCommand)
+                    : nil
+                session.pendingRestore = nil
+                session.initialCommand = command
+                session.lastInteractedAt = now
+                if !resumeAgent {
+                    session.detectedAgentKind = nil
+                    session.detectedResumeSessionID = nil
+                }
+                focusedLeafID = session.id
+            }
+            break
+        }
+
+        guard let focusedWorkspaceID else { return }
+        if appState.stageLayoutMode == .terminal {
+            appState.focusTerminal(tabID: tabID, in: focusedWorkspaceID)
+        }
+        syncUI()
+        if let focusedLeafID {
+            mainAreaController.requestTerminalFocus(tabID: tabID, leafID: focusedLeafID)
+        }
+        scheduleProjectSave()
+    }
+
+    func restoreAllPendingTerminals() {
+        var restoredAny = false
+        let now = Date()
+
+        for wsIndex in appState.workspaces.indices {
+            let tabIDs = appState.workspaces[wsIndex].terminalTabs().map(\.id)
+            for tabID in tabIDs {
+                appState.workspaces[wsIndex].updateTerminalSession(tabID: tabID) { session in
+                    guard let descriptor = session.pendingRestore else { return }
+                    let command = descriptor.resumeCommand ?? descriptor.agentLaunchFallbackCommand
+                    session.pendingRestore = nil
+                    session.initialCommand = command
+                    session.lastInteractedAt = now
+                    restoredAny = true
+                }
+            }
+        }
+
+        guard restoredAny else { return }
+        syncUI()
+        if let workspace = appState.activeWorkspace {
+            mainAreaController.focusActiveTerminal(in: workspace)
+        }
+        scheduleProjectSave()
     }
 
     @discardableResult
@@ -5185,6 +5478,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func confirmCloseTerminal(session: TerminalSession, closingPaneOnly: Bool) -> Bool {
+        if session.pendingRestore != nil {
+            return true
+        }
         let copy = TerminalCloseConfirmation.make(session: session, closingPaneOnly: closingPaneOnly)
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -5345,6 +5641,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             attentionCount: attentionCount
         )
 
+        let pendingRestoreCount = pendingRestoreTerminalCount()
         shellToolbar.update(
             projectName: currentProject.name,
             activeWorkspaceName: activeWorkspace?.name,
@@ -5355,15 +5652,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             showsStageButton: true,
             radarLiveCount: radarSnapshot.liveWorkingCount,
             radarAttentionCount: radarSnapshot.attentionCount,
-            radarExternalCount: radarSnapshot.liveExternalCount
+            radarExternalCount: radarSnapshot.liveExternalCount,
+            pendingRestoreCount: pendingRestoreCount
         )
+        let activeGitStatus = activeWorkspace.flatMap { gitStatuses[$0.id] }
         rightStageController.updateContext(
             workspaceID: activeWorkspace?.id,
             workspaceRootURL: activeWorkspace?.rootURL,
             config: activeConfig
         )
+        rightStageController.updateProjectTreeState(
+            rootURL: activeWorkspace?.rootURL,
+            gitStatus: activeGitStatus,
+            agentTouchedURLs: activeWorkspace?.agentTracker.agentTouchedURLs ?? [],
+            workspaceName: activeWorkspace?.name
+        )
 
-        let activeGitStatus = activeWorkspace.flatMap { gitStatuses[$0.id] }
         let activeBranches = activeWorkspace.flatMap { gitBranches[$0.id] } ?? []
         let activeStashes = activeWorkspace.flatMap { gitStashes[$0.id] } ?? []
         let isGitRemoteBusy = activeWorkspace.map { busyGitRemoteWorkspaces.contains($0.id) } ?? false
@@ -5695,17 +5999,33 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func openTerminalInSplitMode(workspaceID: UUID, tabID: UUID) {
         let all = appState.allTerminalWorks()
-        let activeTabID = appState.activeWorkspace?.activeTab?.id
-        if let activeTabID, activeTabID != tabID {
+        let activeTerminalID: UUID? = {
+            guard let ws = appState.activeWorkspace else { return nil }
+            if let activeTab = ws.activeTab, case .terminal = activeTab.kind {
+                return activeTab.id
+            }
+            return ws.preferredTerminalTabID()
+        }()
+
+        if let activeTerminalID, activeTerminalID != tabID, all.contains(where: { $0.tabID == activeTerminalID }) {
+            appState.primarySplitTerminalID = activeTerminalID
             appState.secondarySplitTerminalID = tabID
-        } else if let other = all.first(where: { $0.tabID != tabID }) {
-            appState.focusTerminal(tabID: tabID, in: workspaceID)
+        } else if let other = all.first(where: { $0.tabID != tabID && $0.workspaceID == workspaceID })
+            ?? all.first(where: { $0.tabID != tabID }) {
+            appState.primarySplitTerminalID = tabID
             appState.secondarySplitTerminalID = other.tabID
         } else {
-            appState.focusTerminal(tabID: tabID, in: workspaceID)
+            appState.primarySplitTerminalID = tabID
+            appState.secondarySplitTerminalID = nil
         }
+
         appState.stageLayoutMode = .split
+        appState.focusTerminal(tabID: tabID, in: workspaceID)
+        clearTerminalBell(tabID: tabID, syncAfter: false)
         syncUI()
+        if let workspace = appState.activeWorkspace {
+            mainAreaController.focusActiveTerminal(in: workspace)
+        }
     }
 
     func toggleGitLogDock() {
@@ -5823,21 +6143,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
 
-        if let activeTab = workspace.activeTab, let fileURL = activeTab.fileURL {
+        if let activeTab = workspace.activeTab {
             switch activeTab.kind {
             case .diff(let staged):
-                openDiffInRightStage(fileURL: fileURL, staged: staged)
-                return
-            case .file:
-                if let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL),
-                   let entry = gitStatuses[wsID]?.entries.first(where: { $0.path == relPath }) {
-                    let staged = entry.isStaged && !entry.isUnstaged && !entry.isUntracked
+                if let fileURL = activeTab.fileURL {
                     openDiffInRightStage(fileURL: fileURL, staged: staged)
-                } else {
-                    openFileInRightStage(fileURL: fileURL)
+                    return
                 }
+            case .file:
+                if let fileURL = activeTab.fileURL {
+                    if let relPath = relativePath(for: fileURL, rootURL: workspace.rootURL),
+                       let entry = gitStatuses[wsID]?.entries.first(where: { $0.path == relPath }) {
+                        let staged = entry.isStaged && !entry.isUnstaged && !entry.isUntracked
+                        openDiffInRightStage(fileURL: fileURL, staged: staged)
+                    } else {
+                        openFileInRightStage(fileURL: fileURL)
+                    }
+                    return
+                }
+            case .projectTree:
+                openProjectTreeInRightStage()
                 return
-            case .terminal, .projectTree:
+            case .terminal:
                 break
             }
         }
@@ -5930,6 +6257,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         syncUI()
     }
 
+    func openProjectTreeInRightStage() {
+        guard let workspace = appState.activeWorkspace else { return }
+        let wsID = workspace.id
+        rightStageController.showProjectTree(
+            workspaceID: wsID,
+            rootURL: workspace.rootURL,
+            gitStatus: gitStatuses[wsID],
+            agentTouchedURLs: workspace.agentTracker.agentTouchedURLs,
+            workspaceName: workspace.name
+        )
+        mainHostController.setRightStageVisible(true)
+        rightStageController.setWideState(mainHostController.isRightStageWideMode)
+        syncUI()
+    }
+
     func handleStageDrop(_ item: StageDropItem) {
         switch item {
         case .gitDiff(let fileURL, let staged):
@@ -5960,9 +6302,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 }
                 syncUI()
             case .projectTree:
-                mainHostController.setRightStageVisible(true)
-                rightStageController.setWideState(mainHostController.isRightStageWideMode)
-                syncUI()
+                openProjectTreeInRightStage()
             }
 
         case .stageTarget(let target):

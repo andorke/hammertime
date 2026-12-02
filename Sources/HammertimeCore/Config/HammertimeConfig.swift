@@ -118,6 +118,22 @@ public struct FormatterPreset: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum SessionRestoreMode: String, Sendable, Equatable, Codable, CaseIterable {
+    case prompt
+    case auto
+
+    public init?(parsing raw: String) {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "prompt", "manual", "click":
+            self = .prompt
+        case "auto", "automatic", "always":
+            self = .auto
+        default:
+            return nil
+        }
+    }
+}
+
 public struct HammertimeConfig: Sendable, Equatable {
     public static let defaultAgents: [AgentPreset] = [
         AgentPreset(id: "claude-code", name: "Claude Code", command: "claude"),
@@ -138,6 +154,7 @@ public struct HammertimeConfig: Sendable, Equatable {
     public var agents: [AgentPreset]
     public var enableAgentControl: Bool
     public var allowCtrlShortcutsInTerminal: Bool
+    public var sessionRestoreMode: SessionRestoreMode
     public var keybindings: [KeybindingAction: KeybindingShortcut]
     public var formatOnSave: Bool
     public var formatters: [FormatterPreset]
@@ -158,6 +175,7 @@ public struct HammertimeConfig: Sendable, Equatable {
         agents: [AgentPreset] = HammertimeConfig.defaultAgents,
         enableAgentControl: Bool = false,
         allowCtrlShortcutsInTerminal: Bool = false,
+        sessionRestoreMode: SessionRestoreMode = .prompt,
         keybindings: [KeybindingAction: KeybindingShortcut] = [:],
         formatOnSave: Bool = true,
         formatters: [FormatterPreset] = [],
@@ -177,6 +195,7 @@ public struct HammertimeConfig: Sendable, Equatable {
         self.agents = agents
         self.enableAgentControl = enableAgentControl
         self.allowCtrlShortcutsInTerminal = allowCtrlShortcutsInTerminal
+        self.sessionRestoreMode = sessionRestoreMode
         self.keybindings = keybindings
         self.formatOnSave = formatOnSave
         self.formatters = formatters
@@ -776,6 +795,10 @@ public enum HammertimeConfigLoader {
         case "formatonsave":
             if let flag = parseBool(rawValue) {
                 config.formatOnSave = flag
+            }
+        case "sessionrestoremode":
+            if let str = parseString(rawValue), let mode = SessionRestoreMode(parsing: str) {
+                config.sessionRestoreMode = mode
             }
         default:
             break

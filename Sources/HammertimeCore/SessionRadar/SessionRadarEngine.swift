@@ -1,5 +1,52 @@
 import Foundation
 
+public struct InternalTerminalResumeCandidate: Sendable, Equatable {
+    public let tabID: UUID
+    public let workingDirectory: URL
+    public let initialCommand: String?
+    public let inferredAgentKind: RadarAgentKind?
+    public let existingResumeSessionID: String?
+
+    public init(
+        tabID: UUID,
+        workingDirectory: URL,
+        initialCommand: String? = nil,
+        inferredAgentKind: RadarAgentKind? = nil,
+        existingResumeSessionID: String? = nil
+    ) {
+        self.tabID = tabID
+        self.workingDirectory = workingDirectory.standardizedFileURL
+        self.initialCommand = initialCommand
+        self.inferredAgentKind = inferredAgentKind
+        self.existingResumeSessionID = existingResumeSessionID
+    }
+}
+
+public struct ResolvedInternalTerminalMetadata: Sendable, Equatable {
+    public let agentKind: RadarAgentKind?
+    public let resumeSessionID: String?
+    public let summary: String?
+
+    public init(agentKind: RadarAgentKind?, resumeSessionID: String?, summary: String?) {
+        self.agentKind = agentKind
+        self.resumeSessionID = resumeSessionID
+        self.summary = summary
+    }
+}
+
+public struct SessionRadarScanOutput: Sendable, Equatable {
+    public let snapshot: SessionRadarSnapshot
+    public let resolvedTerminalMetadata: [UUID: ResolvedInternalTerminalMetadata]
+
+    public init(
+        snapshot: SessionRadarSnapshot,
+        resolvedTerminalMetadata: [UUID: ResolvedInternalTerminalMetadata]
+    ) {
+        self.snapshot = snapshot
+        self.resolvedTerminalMetadata = resolvedTerminalMetadata
+    }
+}
+
 public enum SessionRadarEngine {
     /// Performs a full live scan off the main actor: inspects OS processes + local agent stores
     /// and merges them with Hammertime's own non-focused terminals against open workspaces.
@@ -10,20 +57,166 @@ public enum SessionRadarEngine {
         excludedAncestorPID: Int32 = getpid(),
         now: Date = Date()
     ) -> SessionRadarSnapshot {
+        scanDetailed(
+            workspaces: workspaces,
+            internalTerminals: internalTerminals,
+            resumeCandidates: [],
+            storeLocations: storeLocations,
+            excludedAncestorPID: excludedAncestorPID,
+            now: now
+        ).snapshot
+    }
+
+    /// Extended scan that also resolves unique `(agentKind, resumeSessionID, summary)` for Hammertime's own terminals.
+    public static func scanDetailed(
+        workspaces: [RadarWorkspaceTarget],
+        internalTerminals: [RadarInternalTerminalSnapshot],
+        resumeCandidates: [InternalTerminalResumeCandidate],
+        storeLocations: AgentSessionStoreLocations = .default,
+        excludedAncestorPID: Int32 = getpid(),
+        now: Date = Date()
+    ) -> SessionRadarScanOutput {
         let liveProcesses = MacOSProcessScanner.scanLiveCLIProcesses(excludedAncestorPID: excludedAncestorPID)
+        let ownProcesses = resumeCandidates.isEmpty
+            ? []
+            : MacOSProcessScanner.scanOwnDescendantCLIProcesses(ancestorPID: excludedAncestorPID)
         let workspaceRoots = workspaces.flatMap { [$0.rootURL] + $0.additionalRootURLs }
         let storedSessions = AgentSessionStoreScanner.scanRecentSessions(
             locations: storeLocations,
             workspaceRoots: workspaceRoots,
             now: now
         )
-        return aggregate(
+        let snapshot = aggregate(
             workspaces: workspaces,
             internalTerminals: internalTerminals,
             liveProcesses: liveProcesses,
             storedSessions: storedSessions,
             now: now
         )
+        let resolved = matchInternalTerminalSessions(
+            candidates: resumeCandidates,
+            ownProcesses: ownProcesses,
+            storedSessions: storedSessions
+        )
+        return SessionRadarScanOutput(snapshot: snapshot, resolvedTerminalMetadata: resolved)
+    }
+
+    /// Deterministically assigns unique `(agentKind, resumeSessionID, summary)` to Hammertime's own terminal tabs.
+    /// Cascade: explicit initialCommand / existing ID → live child CLI process in same cwd → unique newest store record in same cwd.
+    public static func matchInternalTerminalSessions(
+        candidates: [InternalTerminalResumeCandidate],
+        ownProcesses: [LiveCLIProcessRecord],
+        storedSessions: [StoredAgentSessionRecord]
+    ) -> [UUID: ResolvedInternalTerminalMetadata] {
+        guard !candidates.isEmpty else { return [:] }
+
+        let normalize: (URL) -> String = { url in
+            let resolved = FileTreeOperations.resolvedPathForContainment(url)
+            return (resolved.count > 1 && resolved.hasSuffix("/")) ? String(resolved.dropLast()) : resolved
+        }
+
+        let sortedStores = storedSessions.sorted { $0.lastModifiedAt > $1.lastModifiedAt }
+        var storeByKey: [String: StoredAgentSessionRecord] = [:]
+        for record in sortedStores {
+            storeByKey["\(record.agentKind.rawValue)::\(record.sessionID)"] = record
+        }
+
+        var claimedPIDs: Set<Int32> = []
+        var claimedSessionKeys: Set<String> = []
+        var result: [UUID: ResolvedInternalTerminalMetadata] = [:]
+
+        // Pass 1: explicit initialCommand or already-known session IDs take first claim (prevents stealing)
+        var pendingCandidates: [(candidate: InternalTerminalResumeCandidate, cwdPath: String, agentKind: RadarAgentKind?)] = []
+        for candidate in candidates {
+            let cwdPath = normalize(candidate.workingDirectory)
+            let cmdClassification = candidate.initialCommand.flatMap { parseCommandClassification($0) }
+            let explicitKind = cmdClassification?.agentKind ?? candidate.inferredAgentKind
+            let explicitID = cmdClassification?.sessionID ?? candidate.existingResumeSessionID
+
+            if let kind = explicitKind, kind.supportsResume,
+               let sid = explicitID, SessionRadarResumeCommandBuilder.isValidSessionID(sid) {
+                let key = "\(kind.rawValue)::\(sid)"
+                claimedSessionKeys.insert(key)
+                let store = storeByKey[key]
+                result[candidate.tabID] = ResolvedInternalTerminalMetadata(
+                    agentKind: kind,
+                    resumeSessionID: sid,
+                    summary: store?.title ?? store?.preview
+                )
+            } else {
+                pendingCandidates.append((candidate, cwdPath, explicitKind))
+            }
+        }
+
+        // Pass 2: match own descendant processes by cwd
+        var unmatchedAfterProc: [(candidate: InternalTerminalResumeCandidate, cwdPath: String, agentKind: RadarAgentKind?)] = []
+        for entry in pendingCandidates {
+            if let proc = ownProcesses.first(where: { proc in
+                guard !claimedPIDs.contains(proc.pid), proc.agentKind.supportsResume else { return false }
+                let procCwd = normalize(proc.workingDirectory)
+                guard procCwd == entry.cwdPath else { return false }
+                if let expectedKind = entry.agentKind, expectedKind.supportsResume, expectedKind != proc.agentKind {
+                    return false
+                }
+                return true
+            }) {
+                claimedPIDs.insert(proc.pid)
+                if let sid = proc.extractedSessionID, SessionRadarResumeCommandBuilder.isValidSessionID(sid) {
+                    let key = "\(proc.agentKind.rawValue)::\(sid)"
+                    claimedSessionKeys.insert(key)
+                    let store = storeByKey[key]
+                    result[entry.candidate.tabID] = ResolvedInternalTerminalMetadata(
+                        agentKind: proc.agentKind,
+                        resumeSessionID: sid,
+                        summary: store?.title ?? store?.preview
+                    )
+                } else {
+                    unmatchedAfterProc.append((entry.candidate, entry.cwdPath, proc.agentKind))
+                }
+            } else {
+                unmatchedAfterProc.append(entry)
+            }
+        }
+
+        // Pass 3: pair remaining agent terminals uniquely with newest unclaimed store record in the exact cwd
+        for entry in unmatchedAfterProc {
+            guard let kind = entry.agentKind, kind.supportsResume else { continue }
+            if let store = sortedStores.first(where: { record in
+                record.agentKind == kind
+                    && normalize(record.workingDirectory) == entry.cwdPath
+                    && !claimedSessionKeys.contains("\(record.agentKind.rawValue)::\(record.sessionID)")
+            }) {
+                claimedSessionKeys.insert("\(store.agentKind.rawValue)::\(store.sessionID)")
+                result[entry.candidate.tabID] = ResolvedInternalTerminalMetadata(
+                    agentKind: kind,
+                    resumeSessionID: store.sessionID,
+                    summary: store.title.isEmpty ? store.preview : store.title
+                )
+            } else {
+                result[entry.candidate.tabID] = ResolvedInternalTerminalMetadata(
+                    agentKind: kind,
+                    resumeSessionID: nil,
+                    summary: nil
+                )
+            }
+        }
+
+        return result
+    }
+
+    private static func parseCommandClassification(_ command: String) -> MacOSProcessScanner.ProcessClassification? {
+        let tokens = command
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .map { token in
+                var s = String(token)
+                if (s.hasPrefix("'") && s.hasSuffix("'")) || (s.hasPrefix("\"") && s.hasSuffix("\"")), s.count >= 2 {
+                    s = String(s.dropFirst().dropLast())
+                }
+                return s
+            }
+        guard let first = tokens.first, !first.isEmpty else { return nil }
+        return MacOSProcessScanner.classifyProcess(executablePath: first, arguments: tokens, hasTTY: true)
     }
 
     /// Pure deterministic aggregator (unit-testable without touching live OS processes or disk).
@@ -33,9 +226,10 @@ public enum SessionRadarEngine {
         liveProcesses: [LiveCLIProcessRecord],
         storedSessions: [StoredAgentSessionRecord],
         now: Date = Date(),
-        maxRecentPerWorkspace: Int = 6
+        maxRecentPerWorkspace: Int = 6,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> SessionRadarSnapshot {
-        let matcher = WorkspacePathMatcher(workspaces: workspaces)
+        let matcher = WorkspacePathMatcher(workspaces: workspaces, homeDirectory: homeDirectory)
 
         // Index stored sessions by (agentKind, sessionID) and by (agentKind, resolvedCwd)
         var storeByKey: [String: StoredAgentSessionRecord] = [:]
@@ -130,6 +324,9 @@ public enum SessionRadarEngine {
                 now: now
             )
 
+            let baseActivityAt = matchedStore?.lastModifiedAt ?? proc.startedAt ?? now
+            let activityAt = proc.isRunningActively ? max(baseActivityAt, now) : baseActivityAt
+
             items.append(
                 RadarSessionItem(
                     id: "proc::\(proc.pid)",
@@ -150,7 +347,7 @@ public enum SessionRadarEngine {
                     branchName: matchedStore?.branchName,
                     sessionID: sessionID,
                     commandSummary: proc.commandLineSummary,
-                    lastActivityAt: matchedStore?.lastModifiedAt ?? proc.startedAt ?? now
+                    lastActivityAt: activityAt
                 )
             )
         }
@@ -223,13 +420,16 @@ public enum SessionRadarEngine {
         }
 
         items.sort { lhs, rhs in
-            if lhs.status != rhs.status {
-                return lhs.status < rhs.status
+            if lhs.lastActivityAt != rhs.lastActivityAt {
+                return lhs.lastActivityAt > rhs.lastActivityAt
             }
             if lhs.origin.isLiveExternalProcess != rhs.origin.isLiveExternalProcess {
                 return lhs.origin.isLiveExternalProcess
             }
-            return lhs.lastActivityAt > rhs.lastActivityAt
+            if lhs.status != rhs.status {
+                return lhs.status < rhs.status
+            }
+            return lhs.id < rhs.id
         }
 
         return SessionRadarSnapshot(scannedAt: now, items: items)
@@ -263,7 +463,9 @@ public enum SessionRadarEngine {
         let mins = clamped / 60
         if mins < 60 { return "\(mins) мин назад" }
         let hours = mins / 60
-        return "\(hours) ч назад"
+        if hours < 24 { return "\(hours) ч назад" }
+        let days = hours / 24
+        return "\(days) д назад"
     }
 
     static func formatRussianDurationShort(_ seconds: TimeInterval) -> String {
@@ -279,23 +481,28 @@ private struct WorkspacePathMatcher {
     private struct Entry {
         let workspace: RadarWorkspaceTarget
         let resolvedPrefix: String
+        let exactMatchOnly: Bool
     }
 
     private let entries: [Entry]
-    private var resolveCache: [String: String] = [:]
 
-    init(workspaces: [RadarWorkspaceTarget]) {
+    init(workspaces: [RadarWorkspaceTarget], homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        let normalizedHome = Self.normalize(homeDirectory)
         var built: [Entry] = []
         for ws in workspaces {
             let allRoots = [ws.rootURL] + ws.additionalRootURLs
             for root in allRoots {
                 let resolved = Self.normalize(root)
-                built.append(Entry(workspace: ws, resolvedPrefix: resolved))
+                let isBroadRoot = (resolved == normalizedHome || resolved == "/")
+                built.append(Entry(workspace: ws, resolvedPrefix: resolved, exactMatchOnly: isBroadRoot))
             }
             // Also match Hammertime-managed worktrees under ~/.hammertime/wt/<repo-slug>/
-            let slug = WorktreeSlugGenerator.slug(from: ws.rootURL.lastPathComponent, fallback: "repo")
-            let managedBase = GitWorktreeService.defaultManagedRootURL.appendingPathComponent(slug)
-            built.append(Entry(workspace: ws, resolvedPrefix: Self.normalize(managedBase)))
+            let resolvedPrimary = Self.normalize(ws.rootURL)
+            if resolvedPrimary != normalizedHome && resolvedPrimary != "/" {
+                let slug = WorktreeSlugGenerator.slug(from: ws.rootURL.lastPathComponent, fallback: "repo")
+                let managedBase = GitWorktreeService.defaultManagedRootURL.appendingPathComponent(slug)
+                built.append(Entry(workspace: ws, resolvedPrefix: Self.normalize(managedBase), exactMatchOnly: false))
+            }
         }
         // Longest prefix wins so nested worktrees/subprojects match the most specific workspace
         self.entries = built.sorted { $0.resolvedPrefix.count > $1.resolvedPrefix.count }
@@ -310,6 +517,7 @@ private struct WorkspacePathMatcher {
             if resolvedPath == entry.resolvedPrefix {
                 return entry.workspace
             }
+            guard !entry.exactMatchOnly else { continue }
             let prefixWithSlash = entry.resolvedPrefix.hasSuffix("/")
                 ? entry.resolvedPrefix
                 : entry.resolvedPrefix + "/"

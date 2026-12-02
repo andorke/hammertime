@@ -12,6 +12,15 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
     var onClose: (() -> Void)?
 
     private let modeLabel = NSTextField(labelWithString: "")
+    private let closeButton = HTHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 11,
+        pointSize: 11,
+        weight: .medium,
+        cornerRadius: 6,
+        toolTip: "Закрыть (Esc)"
+    )
     private let searchField = NSTextField()
     private let emptyLabel = NSTextField(labelWithString: "No matching files")
     private let scrollView = NSScrollView()
@@ -47,6 +56,9 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
 
         super.init(window: panel)
         panel.delegate = self
+        panel.onDismiss = { [weak self] in
+            self?.closePanel()
+        }
         setupUI(in: panel)
     }
 
@@ -118,6 +130,7 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
 
     func refreshTheme() {
         modeLabel.textColor = HTColors.textSecondary
+        closeButton.applyAppearance()
         searchField.textColor = HTColors.textPrimary
         emptyLabel.textColor = HTColors.textSecondary
         refreshHTThemeHierarchy(in: window?.contentView)
@@ -197,6 +210,9 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         modeLabel.textColor = HTColors.textSecondary
         modeLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        closeButton.target = self
+        closeButton.action = #selector(closeButtonTapped)
+
         searchField.font = .systemFont(ofSize: 15)
         searchField.textColor = HTColors.textPrimary
         searchField.focusRingType = .none
@@ -231,6 +247,7 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
 
         container.addSubview(modeLabel)
+        container.addSubview(closeButton)
         container.addSubview(searchField)
         container.addSubview(separator)
         container.addSubview(scrollView)
@@ -239,7 +256,12 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         NSLayoutConstraint.activate([
             modeLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: HTDesignTokens.Spacing.sm),
             modeLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            modeLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            modeLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -8),
+
+            closeButton.centerYAnchor.constraint(equalTo: modeLabel.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
 
             searchField.topAnchor.constraint(equalTo: modeLabel.bottomAnchor, constant: 6),
             searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
@@ -349,12 +371,31 @@ final class QuickOpenPanelController: NSWindowController, NSWindowDelegate, NSTe
         }
         return url.standardizedFileURL.path
     }
+
+    @objc private func closeButtonTapped() {
+        closePanel()
+    }
 }
 
 @MainActor
 private final class QuickOpenPanel: NSPanel {
+    var onDismiss: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onDismiss?()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 || (flags == .command && event.charactersIgnoringModifiers?.lowercased() == "w") {
+            onDismiss?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 @MainActor

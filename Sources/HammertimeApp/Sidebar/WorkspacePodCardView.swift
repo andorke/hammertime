@@ -49,7 +49,7 @@ final class WorkspacePodCardView: HTIslandView {
     private let bodyStack = NSStackView()
     private let terminalsStack = NSStackView()
     private let radarSectionStack = NSStackView()
-    private let radarHeaderLabel = NSTextField(labelWithString: "СНАРУЖИ И НЕДАВНИЕ")
+    private let radarHeaderButton = PodRadarHeaderButton()
     private let radarRowsStack = NSStackView()
     private let radarOverflowButton = NSButton(title: "", target: nil, action: nil)
     private let emptyContainer = NSStackView()
@@ -60,8 +60,14 @@ final class WorkspacePodCardView: HTIslandView {
     private var radarRowViews: [WorkspacePodRadarRowView] = []
     private var renderedRadarIDs: [RadarSessionItem] = []
     private var currentModel: WorkspacePodCardModel?
+    private var isRadarCollapsed = false
+    private static let collapsedRadarDefaultsKey = "Hammertime.collapsedRadarWorkspacePaths"
     private var isHeaderHovered = false
     private var headerTrackingArea: NSTrackingArea?
+    private var branchTrailingNormalConstraint: NSLayoutConstraint?
+    private var nameTrailingNormalConstraint: NSLayoutConstraint?
+    private var branchTrailingHoverConstraint: NSLayoutConstraint?
+    private var nameTrailingHoverConstraint: NSLayoutConstraint?
 
     init() {
         super.init(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
@@ -143,8 +149,9 @@ final class WorkspacePodCardView: HTIslandView {
         radarSectionStack.translatesAutoresizingMaskIntoConstraints = false
         radarSectionStack.isHidden = true
 
-        radarHeaderLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
-        radarHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        radarHeaderButton.onToggle = { [weak self] in
+            self?.toggleRadarSectionCollapsed()
+        }
 
         radarRowsStack.orientation = .vertical
         radarRowsStack.alignment = .leading
@@ -158,7 +165,7 @@ final class WorkspacePodCardView: HTIslandView {
         radarOverflowButton.action = #selector(openRadarTapped)
         radarOverflowButton.isHidden = true
 
-        radarSectionStack.addArrangedSubview(radarHeaderLabel)
+        radarSectionStack.addArrangedSubview(radarHeaderButton)
         radarSectionStack.addArrangedSubview(radarRowsStack)
         radarSectionStack.addArrangedSubview(radarOverflowButton)
 
@@ -220,9 +227,6 @@ final class WorkspacePodCardView: HTIslandView {
             launchAgentButton.widthAnchor.constraint(equalToConstant: 20),
             launchAgentButton.heightAnchor.constraint(equalToConstant: 20),
 
-            branchLabel.trailingAnchor.constraint(lessThanOrEqualTo: chipsStack.leadingAnchor, constant: -6),
-            nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: chipsStack.leadingAnchor, constant: -6),
-
             bodyDivider.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             bodyContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
 
@@ -233,9 +237,21 @@ final class WorkspacePodCardView: HTIslandView {
 
             terminalsStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
             radarSectionStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+            radarHeaderButton.widthAnchor.constraint(equalTo: radarSectionStack.widthAnchor),
             radarRowsStack.widthAnchor.constraint(equalTo: radarSectionStack.widthAnchor),
             emptyContainer.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
         ])
+
+        let branchNormal = branchLabel.trailingAnchor.constraint(lessThanOrEqualTo: chipsStack.leadingAnchor, constant: -6)
+        let nameNormal = nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: chipsStack.leadingAnchor, constant: -6)
+        let branchHover = branchLabel.trailingAnchor.constraint(lessThanOrEqualTo: hoverActionsStack.leadingAnchor, constant: -6)
+        let nameHover = nameLabel.trailingAnchor.constraint(lessThanOrEqualTo: hoverActionsStack.leadingAnchor, constant: -6)
+        branchTrailingNormalConstraint = branchNormal
+        nameTrailingNormalConstraint = nameNormal
+        branchTrailingHoverConstraint = branchHover
+        nameTrailingHoverConstraint = nameHover
+        branchNormal.isActive = true
+        nameNormal.isActive = true
     }
 
     func update(_ model: WorkspacePodCardModel) {
@@ -286,7 +302,8 @@ final class WorkspacePodCardView: HTIslandView {
             }
             clearRadarRows()
         } else {
-            syncTerminalRows(model.terminalRows, hasRadarSessions: !model.radarSessions.isEmpty)
+            isRadarCollapsed = Self.isRadarCollapsed(forRootPath: model.rootPath)
+            syncTerminalRows(model.terminalRows)
             syncRadarRows(model.radarSessions)
         }
 
@@ -294,8 +311,8 @@ final class WorkspacePodCardView: HTIslandView {
         refreshTheme()
     }
 
-    private func syncTerminalRows(_ rows: [WorkspacePodTerminalRowModel], hasRadarSessions: Bool) {
-        emptyContainer.isHidden = !rows.isEmpty || hasRadarSessions
+    private func syncTerminalRows(_ rows: [WorkspacePodTerminalRowModel]) {
+        emptyContainer.isHidden = !rows.isEmpty
         terminalsStack.isHidden = rows.isEmpty
 
         let desiredIDs = Set(rows.map(\.work.tabID))
@@ -352,7 +369,18 @@ final class WorkspacePodCardView: HTIslandView {
         }
 
         radarSectionStack.isHidden = false
-        radarHeaderLabel.stringValue = "СНАРУЖИ И НЕДАВНИЕ (\(sessions.count))"
+        radarHeaderButton.configure(
+            title: "Возможные сессии (\(sessions.count))",
+            isCollapsed: isRadarCollapsed
+        )
+
+        if isRadarCollapsed {
+            radarRowsStack.isHidden = true
+            radarOverflowButton.isHidden = true
+            return
+        }
+
+        radarRowsStack.isHidden = false
 
         let overflow = sessions.count - visible.count
         if overflow > 0 {
@@ -382,6 +410,28 @@ final class WorkspacePodCardView: HTIslandView {
             row.widthAnchor.constraint(equalTo: radarRowsStack.widthAnchor).isActive = true
             radarRowViews.append(row)
         }
+    }
+
+    private func toggleRadarSectionCollapsed() {
+        guard let model = currentModel else { return }
+        isRadarCollapsed.toggle()
+        Self.setRadarCollapsed(isRadarCollapsed, forRootPath: model.rootPath)
+        syncRadarRows(model.radarSessions)
+    }
+
+    private static func isRadarCollapsed(forRootPath path: String) -> Bool {
+        let stored = UserDefaults.standard.stringArray(forKey: collapsedRadarDefaultsKey) ?? []
+        return stored.contains(path)
+    }
+
+    private static func setRadarCollapsed(_ collapsed: Bool, forRootPath path: String) {
+        var set = Set(UserDefaults.standard.stringArray(forKey: collapsedRadarDefaultsKey) ?? [])
+        if collapsed {
+            set.insert(path)
+        } else {
+            set.remove(path)
+        }
+        UserDefaults.standard.set(Array(set).sorted(), forKey: collapsedRadarDefaultsKey)
     }
 
     @objc private func openRadarTapped() {
@@ -463,6 +513,10 @@ final class WorkspacePodCardView: HTIslandView {
     private func updateHeaderHoverVisibility() {
         hoverActionsStack.isHidden = !isHeaderHovered
         chipsStack.isHidden = isHeaderHovered
+        branchTrailingNormalConstraint?.isActive = !isHeaderHovered
+        nameTrailingNormalConstraint?.isActive = !isHeaderHovered
+        branchTrailingHoverConstraint?.isActive = isHeaderHovered
+        nameTrailingHoverConstraint?.isActive = isHeaderHovered
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -580,7 +634,7 @@ final class WorkspacePodCardView: HTIslandView {
         branchLabel.textColor = HTColors.textSecondary
         branchLabel.layer?.backgroundColor = HTColors.islandSurface.withAlphaComponent(0.8).resolvedCGColor(in: branchLabel)
         emptyLabel.textColor = HTColors.textTertiary
-        radarHeaderLabel.textColor = HTColors.textTertiary
+        radarHeaderButton.refreshTheme()
         if let model = currentModel {
             folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
             rebuildStatusChips(summary: model.summary, isCollapsed: model.isCollapsed)
@@ -747,4 +801,98 @@ private final class PodPassthroughLabel: NSTextField {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+@MainActor
+private final class PodRadarHeaderButton: NSView, HTThemeRefreshable {
+    var onToggle: (() -> Void)?
+
+    private let chevronView = PodPassthroughImageView()
+    private let titleLabel = PodPassthroughLabel(labelText: "")
+    private var isCollapsedState = false
+    private var isHovered = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = HTDesignTokens.Radius.xs
+
+        chevronView.translatesAutoresizingMaskIntoConstraints = false
+        chevronView.imageScaling = .scaleProportionallyDown
+
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingTail
+
+        addSubview(chevronView)
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 20),
+
+            chevronView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 3),
+            chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            chevronView.widthAnchor.constraint(equalToConstant: 10),
+            chevronView.heightAnchor.constraint(equalToConstant: 10),
+
+            titleLabel.leadingAnchor.constraint(equalTo: chevronView.trailingAnchor, constant: 4),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+
+        refreshTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(title: String, isCollapsed: Bool) {
+        isCollapsedState = isCollapsed
+        titleLabel.stringValue = title
+        let symbol = isCollapsed ? "chevron.right" : "chevron.down"
+        let cfg = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
+        chevronView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(cfg)
+        toolTip = isCollapsed ? "Развернуть возможные сессии" : "Свернуть возможные сессии"
+        refreshTheme()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshTheme()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshTheme()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onToggle?()
+    }
+
+    func refreshTheme() {
+        layer?.backgroundColor = (isHovered ? HTColors.rowHover : .clear).resolvedCGColor(in: self)
+        titleLabel.textColor = isHovered ? HTColors.textSecondary : HTColors.textTertiary
+        chevronView.contentTintColor = isHovered ? HTColors.textSecondary : HTColors.textTertiary
+    }
 }

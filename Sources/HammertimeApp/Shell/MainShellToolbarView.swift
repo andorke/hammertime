@@ -4,6 +4,7 @@ import HammertimeCore
 @MainActor
 final class MainShellToolbarView: NSView, HTThemeRefreshable {
     var onSelectStageMode: ((MainStageLayoutMode) -> Void)?
+    var onRestoreAllPendingTerminals: (() -> Void)?
     var onJumpAttention: (() -> Void)?
     var onOpenSessionRadar: (() -> Void)?
     var onToggleGitLog: (() -> Void)?
@@ -37,6 +38,16 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
     )
 
     private let rightStack = NSStackView()
+    private let restoreAllButton = HTActionButton(
+        title: "Восстановить все",
+        role: .accent,
+        symbolName: "play.fill",
+        iconSize: 10.5,
+        cornerRadius: 7,
+        horizontalPadding: 9,
+        verticalPadding: 3,
+        toolTip: "Восстановить все сохранённые терминалы и агентские сессии"
+    )
     private let attentionBeacon = HTActionButton(
         title: "1 Input · ⌘J",
         role: .attention,
@@ -134,6 +145,10 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         rightStack.spacing = 6
         rightStack.translatesAutoresizingMaskIntoConstraints = false
 
+        restoreAllButton.target = self
+        restoreAllButton.action = #selector(restoreAllTapped)
+        restoreAllButton.isHidden = true
+
         attentionBeacon.target = self
         attentionBeacon.action = #selector(attentionTapped)
         attentionBeacon.isHidden = true
@@ -163,6 +178,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         paletteButton.target = self
         paletteButton.action = #selector(paletteTapped)
 
+        rightStack.addArrangedSubview(restoreAllButton)
         rightStack.addArrangedSubview(attentionBeacon)
         rightStack.addArrangedSubview(radarButton)
         rightStack.addArrangedSubview(stageDropHost)
@@ -208,7 +224,8 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         showsStageButton: Bool = false,
         radarLiveCount: Int = 0,
         radarAttentionCount: Int = 0,
-        radarExternalCount: Int = 0
+        radarExternalCount: Int = 0,
+        pendingRestoreCount: Int = 0
     ) {
         let titleText: String
         if let activeWorkspaceName, !activeWorkspaceName.isEmpty, activeWorkspaceName != projectName {
@@ -224,6 +241,17 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         if currentMode != stageMode {
             currentMode = stageMode
             modeSwitcher.select(id: stageMode.rawValue, notify: false)
+        }
+
+        if pendingRestoreCount > 0 {
+            let nextRestoreTitle = "Восстановить все (\(pendingRestoreCount))"
+            if restoreAllButton.title != nextRestoreTitle {
+                restoreAllButton.title = nextRestoreTitle
+            }
+            restoreAllButton.isHidden = false
+            restoreAllButton.refreshTheme()
+        } else {
+            restoreAllButton.isHidden = true
         }
 
         if attentionCount > 0 {
@@ -268,6 +296,10 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         onJumpAttention?()
     }
 
+    @objc private func restoreAllTapped() {
+        onRestoreAllPendingTerminals?()
+    }
+
     @objc private func radarTapped() {
         onOpenSessionRadar?()
     }
@@ -306,6 +338,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         layer?.backgroundColor = HTColors.canvasFrame.resolvedCGColor(in: self)
         brandIcon.refreshTheme()
         modeSwitcher.refreshTheme()
+        restoreAllButton.refreshTheme()
         attentionBeacon.refreshTheme()
         radarButton.refreshTheme()
         projectButton.applyAppearance()

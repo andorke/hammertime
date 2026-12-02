@@ -7,6 +7,15 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
 
     private let titleLabel = NSTextField(labelWithString: "Find in Files (Cmd+Shift+F)")
     private let countLabel = NSTextField(labelWithString: "")
+    private let closeButton = HTHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 11,
+        pointSize: 11,
+        weight: .medium,
+        cornerRadius: 6,
+        toolTip: "Закрыть (Esc)"
+    )
     private let searchField = NSTextField()
     private let emptyLabel = NSTextField(labelWithString: "Type to search in project files")
     private let scrollView = NSScrollView()
@@ -40,6 +49,9 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
 
         super.init(window: panel)
         panel.delegate = self
+        panel.onDismiss = { [weak self] in
+            self?.closePanel()
+        }
         setupUI(in: panel)
     }
 
@@ -82,6 +94,7 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
     func refreshTheme() {
         titleLabel.textColor = HTColors.textSecondary
         countLabel.textColor = HTColors.textSecondary
+        closeButton.applyAppearance()
         searchField.textColor = HTColors.textPrimary
         emptyLabel.textColor = HTColors.textSecondary
         refreshHTThemeHierarchy(in: window?.contentView)
@@ -164,6 +177,9 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
         countLabel.alignment = .right
         countLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        closeButton.target = self
+        closeButton.action = #selector(closeButtonTapped)
+
         searchField.font = .systemFont(ofSize: 15)
         searchField.textColor = HTColors.textPrimary
         searchField.focusRingType = .none
@@ -199,6 +215,7 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
 
         container.addSubview(titleLabel)
         container.addSubview(countLabel)
+        container.addSubview(closeButton)
         container.addSubview(searchField)
         container.addSubview(separator)
         container.addSubview(scrollView)
@@ -208,9 +225,14 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
             titleLabel.topAnchor.constraint(equalTo: container.topAnchor, constant: HTDesignTokens.Spacing.sm),
             titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
 
+            closeButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+            closeButton.widthAnchor.constraint(equalToConstant: 22),
+            closeButton.heightAnchor.constraint(equalToConstant: 22),
+
             countLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             countLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: HTDesignTokens.Spacing.sm),
-            countLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            countLabel.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
 
             searchField.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
             searchField.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
@@ -317,12 +339,30 @@ final class FindInFilesPanelController: NSWindowController, NSWindowDelegate, NS
         closePanel()
         onSelectMatch?(match)
     }
+    @objc private func closeButtonTapped() {
+        closePanel()
+    }
 }
 
 @MainActor
 private final class FindInFilesPanel: NSPanel {
+    var onDismiss: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        onDismiss?()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if event.keyCode == 53 || (flags == .command && event.charactersIgnoringModifiers?.lowercased() == "w") {
+            onDismiss?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 @MainActor

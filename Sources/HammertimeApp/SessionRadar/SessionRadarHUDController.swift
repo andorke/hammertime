@@ -26,6 +26,15 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
         cornerRadius: 6,
         toolTip: "Пересканировать активные CLI-процессы и недавние сессии"
     )
+    private let closeButton = HTHoverButton(
+        symbolName: "xmark",
+        lucideName: "x",
+        iconSize: 11,
+        pointSize: 11,
+        weight: .medium,
+        cornerRadius: 6,
+        toolTip: "Закрыть (Esc)"
+    )
     private let searchIconView = NSImageView()
     private let searchField = NSTextField()
     private let filterPill = HTSegmentedPillView()
@@ -121,6 +130,7 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
         emptyLabel.textColor = HTColors.textSecondary
         footerHintLabel.textColor = HTColors.textTertiary
         refreshButton.applyAppearance()
+        closeButton.applyAppearance()
         filterPill.refreshTheme()
         previewView.refreshTheme()
         refreshHTThemeHierarchy(in: window?.contentView)
@@ -209,6 +219,9 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
         refreshButton.target = self
         refreshButton.action = #selector(refreshTapped)
 
+        closeButton.target = self
+        closeButton.action = #selector(closeTapped)
+
         searchIconView.image = HammertimeIcons.lucide("search", size: 14, fallbackSymbol: "magnifyingglass")
         searchIconView.imageScaling = .scaleProportionallyDown
         searchIconView.translatesAutoresizingMaskIntoConstraints = false
@@ -271,6 +284,7 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
         container.addSubview(titleLabel)
         container.addSubview(summaryBadgeLabel)
         container.addSubview(refreshButton)
+        container.addSubview(closeButton)
         container.addSubview(searchIconView)
         container.addSubview(searchField)
         container.addSubview(filterPill)
@@ -290,8 +304,13 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
             summaryBadgeLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 10),
             summaryBadgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: refreshButton.leadingAnchor, constant: -10),
 
+            closeButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            closeButton.widthAnchor.constraint(equalToConstant: 24),
+            closeButton.heightAnchor.constraint(equalToConstant: 24),
+
             refreshButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            refreshButton.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            refreshButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -6),
             refreshButton.heightAnchor.constraint(equalToConstant: 24),
 
             searchIconView.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 12),
@@ -525,6 +544,10 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
     @objc private func refreshTapped() {
         onRefreshRequested?()
     }
+
+    @objc private func closeTapped() {
+        closePanel()
+    }
 }
 
 // MARK: - Panel
@@ -545,9 +568,16 @@ private final class SessionRadarHUDPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func cancelOperation(_ sender: Any?) {
+        _ = onCommandKey?(.escape)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if event.keyCode == 53 {
+            return onCommandKey?(.escape) ?? false
+        }
+        if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "w" {
             return onCommandKey?(.escape) ?? false
         }
         if event.keyCode == 36 || event.keyCode == 76 {

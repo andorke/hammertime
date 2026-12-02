@@ -344,6 +344,16 @@ public indirect enum MainPaneNode: Sendable, Equatable {
         return true
     }
 
+    /// Removes an entire split pane group (including empty panes) when more than one group exists.
+    @discardableResult
+    public mutating func closeGroup(id groupID: UUID) -> Bool {
+        guard allTabGroups.count > 1 else { return false }
+        let result = removingGroup(id: groupID)
+        guard result.didClose else { return false }
+        self = result.node ?? .tabs(MainTabGroup())
+        return true
+    }
+
     @discardableResult
     public mutating func splitGroup(
         id groupID: UUID,
@@ -436,6 +446,36 @@ public indirect enum MainPaneNode: Sendable, Equatable {
                 }
             }
             let secondResult = second.removingTab(id: tabID, in: groupID)
+            if secondResult.didClose {
+                switch (first, secondResult.node) {
+                case (let currentFirst, .none):
+                    return (true, currentFirst)
+                case (let currentFirst, .some(let updatedSecond)):
+                    return (true, .split(axis: axis, ratio: ratio, first: currentFirst, second: updatedSecond))
+                }
+            }
+            return (false, self)
+        }
+    }
+
+    private func removingGroup(id groupID: UUID) -> (didClose: Bool, node: MainPaneNode?) {
+        switch self {
+        case .tabs(let group):
+            if group.id == groupID {
+                return (true, nil)
+            }
+            return (false, self)
+        case .split(let axis, let ratio, let first, let second):
+            let firstResult = first.removingGroup(id: groupID)
+            if firstResult.didClose {
+                switch (firstResult.node, second) {
+                case (.none, let remaining):
+                    return (true, remaining)
+                case (.some(let updatedFirst), let currentSecond):
+                    return (true, .split(axis: axis, ratio: ratio, first: updatedFirst, second: currentSecond))
+                }
+            }
+            let secondResult = second.removingGroup(id: groupID)
             if secondResult.didClose {
                 switch (first, secondResult.node) {
                 case (let currentFirst, .none):
@@ -631,6 +671,22 @@ public struct WorkspaceContext: Identifiable, Sendable {
                 activeGroupID = mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
             }
             if lastFocusedTerminalTabID == tabID {
+                lastFocusedTerminalTabID = nil
+            }
+        }
+        return closed
+    }
+
+    /// Closes an entire split pane group (empty or populated) when more than one split group exists.
+    @discardableResult
+    public mutating func closeGroup(id groupID: UUID) -> Bool {
+        let removedTabIDs = Set(mainPaneRoot.group(for: groupID)?.tabs.map(\.id) ?? [])
+        let closed = mainPaneRoot.closeGroup(id: groupID)
+        if closed {
+            if mainPaneRoot.group(for: activeGroupID) == nil {
+                activeGroupID = mainPaneRoot.allTabGroups.first?.id ?? activeGroupID
+            }
+            if let lastID = lastFocusedTerminalTabID, removedTabIDs.contains(lastID) {
                 lastFocusedTerminalTabID = nil
             }
         }
@@ -1109,6 +1165,36 @@ public struct TerminalWorkItem: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum StageTerminalSlotBadge: Sendable, Equatable {
+    case single
+    case splitLeft
+    case splitRight
+    case swarm(Int)
+    case pane(Int)
+
+    public var shortLabel: String? {
+        switch self {
+        case .single: return nil
+        case .splitLeft: return "Слева"
+        case .splitRight: return "Справа"
+        case .swarm(let index): return "#\(index)"
+        case .pane(let index): return "П\(index)"
+        }
+    }
+}
+
+public struct StageVisibleTerminalSlot: Sendable, Equatable {
+    public let work: TerminalWorkItem
+    public let badge: StageTerminalSlotBadge
+    public let isFocused: Bool
+
+    public init(work: TerminalWorkItem, badge: StageTerminalSlotBadge, isFocused: Bool) {
+        self.work = work
+        self.badge = badge
+        self.isFocused = isFocused
+    }
+}
+
 public struct AppWorkspaceState: Sendable {
     public var workspaces: [WorkspaceContext]
     public var activeWorkspaceID: UUID?
@@ -1118,6 +1204,7 @@ public struct AppWorkspaceState: Sendable {
     public var sidebarWidth: Double
     public var collapsedWorkspaceIDs: Set<UUID>
     public var stageLayoutMode: MainStageLayoutMode
+    public var primarySplitTerminalID: UUID?
     public var secondarySplitTerminalID: UUID?
 
     public init(
@@ -1129,6 +1216,7 @@ public struct AppWorkspaceState: Sendable {
         sidebarWidth: Double = 260,
         collapsedWorkspaceIDs: Set<UUID> = [],
         stageLayoutMode: MainStageLayoutMode = .terminal,
+        primarySplitTerminalID: UUID? = nil,
         secondarySplitTerminalID: UUID? = nil
     ) {
         self.workspaces = workspaces
@@ -1145,6 +1233,7 @@ public struct AppWorkspaceState: Sendable {
         let validIDs = Set(workspaces.map(\.id))
         self.collapsedWorkspaceIDs = collapsedWorkspaceIDs.intersection(validIDs)
         self.stageLayoutMode = stageLayoutMode
+        self.primarySplitTerminalID = primarySplitTerminalID
         self.secondarySplitTerminalID = secondarySplitTerminalID
     }
 
@@ -1272,6 +1361,100 @@ public struct AppWorkspaceState: Sendable {
             return lhs.offset < rhs.offset
         }
         return Array(ranked.prefix(max(1, limit)).map(\.element))
+    }
+
+    /// Single source of truth for which terminal slots are currently visible on stage
+    /// across `.terminal`, `.split`, and `.swarm` modes.
+    public func visibleStageTerminalSlots() -> [StageVisibleTerminalSlot] {
+        let activeWSID = activeWorkspaceID
+        let activeTabID = activeWorkspace?.activeTab?.id
+
+        switch stageLayoutMode {
+        case .terminal:
+            guard let workspace = activeWorkspace else { return [] }
+            let groups = workspace.mainPaneRoot.allTabGroups
+            let isMultiPane = groups.count > 1
+            var slots: [StageVisibleTerminalSlot] = []
+            for (index, group) in groups.enumerated() {
+                guard let tab = group.activeTab, case .terminal(let session) = tab.kind else {
+                    continue
+                }
+                let work = TerminalWorkItem(
+                    workspaceID: workspace.id,
+                    workspaceName: workspace.name,
+                    tabID: tab.id,
+                    groupID: group.id,
+                    session: session,
+                    lastCommandDurationNanos: session.lastCommandDurationNanos,
+                    lastExitCode: session.lastExitCode
+                )
+                let badge: StageTerminalSlotBadge = isMultiPane ? .pane(index + 1) : .single
+                let focused = (group.id == workspace.activeGroupID)
+                slots.append(StageVisibleTerminalSlot(work: work, badge: badge, isFocused: focused))
+            }
+            return slots
+
+        case .split:
+            let all = allTerminalWorks()
+            guard !all.isEmpty else { return [] }
+
+            let activePreferredID = activeWorkspace?.preferredTerminalTabID()
+            let primary: TerminalWorkItem
+            if let pinnedPrimary = primarySplitTerminalID,
+               let found = all.first(where: { $0.tabID == pinnedPrimary }) {
+                primary = found
+            } else if let activeTabID,
+                      let found = all.first(where: { $0.tabID == activeTabID && $0.workspaceID == activeWSID }) {
+                primary = found
+            } else if let activePreferredID,
+                      let found = all.first(where: { $0.tabID == activePreferredID && $0.workspaceID == activeWSID }) {
+                primary = found
+            } else if let wsFirst = all.first(where: { $0.workspaceID == activeWSID }) {
+                primary = wsFirst
+            } else {
+                primary = all[0]
+            }
+
+            var result: [StageVisibleTerminalSlot] = [
+                StageVisibleTerminalSlot(
+                    work: primary,
+                    badge: .splitLeft,
+                    isFocused: primary.tabID == activeTabID && primary.workspaceID == activeWSID
+                )
+            ]
+
+            let secondary: TerminalWorkItem?
+            if let secID = secondarySplitTerminalID,
+               secID != primary.tabID,
+               let found = all.first(where: { $0.tabID == secID }) {
+                secondary = found
+            } else if let sameWS = all.first(where: { $0.workspaceID == primary.workspaceID && $0.tabID != primary.tabID }) {
+                secondary = sameWS
+            } else {
+                secondary = all.first(where: { $0.tabID != primary.tabID })
+            }
+
+            if let secondary {
+                result.append(
+                    StageVisibleTerminalSlot(
+                        work: secondary,
+                        badge: .splitRight,
+                        isFocused: secondary.tabID == activeTabID && secondary.workspaceID == activeWSID
+                    )
+                )
+            }
+            return result
+
+        case .swarm:
+            let candidates = swarmTerminalCandidates(limit: 4)
+            return candidates.enumerated().map { index, work in
+                StageVisibleTerminalSlot(
+                    work: work,
+                    badge: .swarm(index + 1),
+                    isFocused: work.tabID == activeTabID && work.workspaceID == activeWSID
+                )
+            }
+        }
     }
 
     public mutating func selectWorkspace(id: UUID) {
