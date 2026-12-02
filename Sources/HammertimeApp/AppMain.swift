@@ -1184,6 +1184,10 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         activeWindowController?.jumpToNextAttentionTerminal()
     }
 
+    @objc private func openSessionRadar(_ sender: Any?) {
+        activeWindowController?.showSessionRadar()
+    }
+
     @objc private func showSettings(_ sender: Any?) {
         presentSettings(initialTab: nil)
     }
@@ -1598,6 +1602,13 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             keyEquivalent: "j"
         )
         actionMenuItems[.nextAttentionTerminal] = nextAttnItem
+        let sessionRadarItem = terminalMenu.addItem(
+            withTitle: "Live CLI Session Radar…",
+            action: #selector(openSessionRadar(_:)),
+            keyEquivalent: "a"
+        )
+        sessionRadarItem.keyEquivalentModifierMask = [.command, .shift]
+        actionMenuItems[.openSessionRadar] = sessionRadarItem
         terminalMenuItem.submenu = terminalMenu
         mainMenu.addItem(terminalMenuItem)
 
@@ -1815,6 +1826,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let quickOpenController = QuickOpenPanelController()
     private let findInFilesController = FindInFilesPanelController()
     private let commandPaletteController = CommandPalettePanelController()
+    private let sessionRadarHUDController = SessionRadarHUDController()
+    private var radarSnapshot = SessionRadarSnapshot()
+    private var radarTimer: Timer?
+    private var radarScanTask: Task<Void, Never>?
+    private var isRadarScanning = false
 
     private lazy var leftItem: NSSplitViewItem = {
         let item = NSSplitViewItem(viewController: leftController)
@@ -1908,6 +1924,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         startWatchersAndRefreshWorkspaces()
         hasFinishedInit = true
         syncUI()
+        startSessionRadarPolling()
     }
 
     @available(*, unavailable)
@@ -1999,6 +2016,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let activeWorkspace = appState.activeWorkspace {
             refreshOpenDiffTabs(in: activeWorkspace)
         }
+        refreshSessionRadar(force: false)
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -2113,6 +2131,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         pendingSaveWorkItem = nil
         quickOpenIndexTask?.cancel()
         quickOpenIndexTask = nil
+        radarTimer?.invalidate()
+        radarTimer = nil
+        radarScanTask?.cancel()
+        radarScanTask = nil
 
         for watcher in fileWatchers.values {
             watcher.stop()
@@ -2581,6 +2603,234 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             themes: availableThemePalettes,
             activeTheme: currentTheme
         )
+    }
+
+    // MARK: - Live CLI Session Radar
+
+    func showSessionRadar() {
+        sessionRadarHUDController.present(snapshot: radarSnapshot, relativeTo: window)
+        refreshSessionRadar(force: true)
+    }
+
+    private func startSessionRadarPolling() {
+        radarTimer?.invalidate()
+        radarTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSessionRadar(force: false)
+            }
+        }
+        refreshSessionRadar(force: true)
+    }
+
+    private func refreshSessionRadar(force: Bool) {
+        guard force || NSApp.isActive || sessionRadarHUDController.isVisible else { return }
+        guard !isRadarScanning else { return }
+        isRadarScanning = true
+
+        let workspaceTargets: [RadarWorkspaceTarget] = appState.workspaces.map { ws in
+            let worktreeRoots = appState.worktreeSessions(forRepository: ws.rootURL)
+                .compactMap { $0.session.isolationMode.worktreeMetadata?.worktreePath }
+            return RadarWorkspaceTarget(
+                id: ws.id,
+                name: ws.name,
+                rootURL: ws.rootURL,
+                additionalRootURLs: worktreeRoots
+            )
+        }
+
+        let activeWorkspaceID = appState.activeWorkspaceID
+        let activeTabID = appState.activeWorkspace?.activeTab?.id
+        let internalTerminals: [RadarInternalTerminalSnapshot] = appState.allTerminalWorks().map { work in
+            let branch = work.session.isolationMode.worktreeMetadata?.branch ?? gitStatuses[work.workspaceID]?.branch.head
+            let presentation = TerminalSmartTitleResolver.resolve(
+                session: work.session,
+                branchName: branch,
+                workspaceName: work.workspaceName
+            )
+            let isFocused = (work.workspaceID == activeWorkspaceID && activeTabID == work.tabID)
+            let cwd = mainAreaController.workingDirectory(forTab: work.tabID, leafID: work.session.id)
+                ?? work.session.workingDirectory
+            return RadarInternalTerminalSnapshot(
+                workspaceID: work.workspaceID,
+                workspaceName: work.workspaceName,
+                tabID: work.tabID,
+                title: presentation.primaryTitle,
+                statusText: presentation.tickerText ?? "В фоне",
+                severity: presentation.severity,
+                workingDirectory: cwd,
+                branchName: branch,
+                isFocused: isFocused,
+                agentKind: Self.inferInternalAgentKind(for: work.session),
+                lastActivityAt: work.session.agentState.updatedAt ?? Date()
+            )
+        }
+
+        radarScanTask?.cancel()
+        radarScanTask = Task.detached(priority: .utility) { [weak self] in
+            let nextSnapshot = SessionRadarEngine.scan(
+                workspaces: workspaceTargets,
+                internalTerminals: internalTerminals
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isRadarScanning = false
+                let itemsChanged = self.radarSnapshot.items != nextSnapshot.items
+                self.radarSnapshot = nextSnapshot
+                if self.sessionRadarHUDController.isVisible {
+                    self.sessionRadarHUDController.update(snapshot: nextSnapshot)
+                }
+                if itemsChanged {
+                    self.syncUI()
+                }
+            }
+        }
+    }
+
+    private func handleRadarContinue(_ item: RadarSessionItem, openInSplit: Bool) {
+        switch item.origin {
+        case .hammertimeBackground(let workspaceID, let tabID):
+            if openInSplit {
+                openTerminalInSplitMode(workspaceID: workspaceID, tabID: tabID)
+            } else {
+                focusTerminalWork(workspaceID: workspaceID, tabID: tabID)
+            }
+            window?.makeKeyAndOrderFront(nil)
+
+        case .recentHistory:
+            openResumedRadarSession(item: item, openInSplit: openInSplit)
+
+        case .externalProcess(let pid, _, let parentAppName, _):
+            guard let resumeCmd = item.resumeCommand else {
+                openResumedRadarSession(item: item, openInSplit: openInSplit)
+                return
+            }
+
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Продолжить сессию \(item.agentKind.displayName) в Hammertime?"
+            let sourceText = item.origin.fullSourceDescription
+            alert.informativeText = """
+            Сессия сейчас работает снаружи (\(sourceText)).
+            Папка: \(item.workingDirectory.path)
+            Команда: \(resumeCmd)
+
+            Чтобы два процесса не конфликтовали за одну историю, можно мягко остановить внешний процесс (SIGTERM) и сразу подхватить сессию здесь.
+            """
+            alert.addButton(withTitle: "Перехватить в Hammertime")
+            alert.addButton(withTitle: "Открыть параллельно")
+            let parentTitle = parentAppName.map { "Перейти в \($0)" } ?? "Перейти в терминал"
+            alert.addButton(withTitle: parentTitle)
+            alert.addButton(withTitle: "Отмена").keyEquivalent = "\u{1b}"
+            alert.hideAppIcon()
+
+            switch alert.runModal() {
+            case .alertFirstButtonReturn:
+                let kind = item.agentKind
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    let sent = MacOSProcessScanner.terminateExternalAgentProcess(pid: pid, expectedKind: kind)
+                    if sent {
+                        let deadline = Date().addingTimeInterval(1.2)
+                        while Date() < deadline && MacOSProcessScanner.isProcessAlive(pid: pid) {
+                            try? await Task.sleep(nanoseconds: 80_000_000)
+                        }
+                    }
+                    await MainActor.run { [weak self] in
+                        self?.openResumedRadarSession(item: item, openInSplit: openInSplit)
+                    }
+                }
+            case .alertSecondButtonReturn:
+                openResumedRadarSession(item: item, openInSplit: openInSplit)
+            case .alertThirdButtonReturn:
+                activateExternalParentApp(for: item)
+            default:
+                break
+            }
+        }
+    }
+
+    private func openResumedRadarSession(item: RadarSessionItem, openInSplit: Bool) {
+        if let wsID = item.matchedWorkspaceID,
+           appState.workspaces.contains(where: { $0.id == wsID }) {
+            appState.selectWorkspace(id: wsID)
+            appState.setWorkspaceCollapsed(wsID, collapsed: false)
+        } else {
+            _ = openOrSelectWorkspace(item.workingDirectory, openDefaultTreeIfEmpty: false)
+        }
+        guard let workspace = appState.activeWorkspace else { return }
+
+        let resumeCmd = item.resumeCommand
+        let title = resumeCmd != nil ? item.title : "zsh · \(item.workingDirectory.lastPathComponent)"
+        let session = TerminalSession(
+            title: title,
+            workingDirectory: item.workingDirectory,
+            foregroundProcess: resumeCmd != nil ? item.agentKind.shortTag : "zsh",
+            activity: resumeCmd != nil ? .running : .idle,
+            initialCommand: resumeCmd
+        )
+        var createdTabID: UUID?
+        appState.updateActiveWorkspace { context in
+            let tab = context.openTerminal(session)
+            createdTabID = tab.id
+        }
+        if openInSplit, let createdTabID {
+            openTerminalInSplitMode(workspaceID: workspace.id, tabID: createdTabID)
+        } else {
+            appState.stageLayoutMode = .terminal
+            syncUI()
+        }
+        if let createdTabID {
+            mainAreaController.requestTerminalFocus(tabID: createdTabID, leafID: session.id)
+        }
+        window?.makeKeyAndOrderFront(nil)
+
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            self?.refreshSessionRadar(force: true)
+        }
+    }
+
+    private func activateExternalParentApp(for item: RadarSessionItem) {
+        guard case .externalProcess(_, _, let parentAppName, let parentBundleID) = item.origin else { return }
+        let running = NSWorkspace.shared.runningApplications
+        if let bundleID = parentBundleID,
+           let match = running.first(where: { $0.bundleIdentifier == bundleID }) {
+            match.activate()
+            return
+        }
+        if let parentAppName, !parentAppName.isEmpty {
+            let lower = parentAppName.lowercased()
+            if let exact = running.first(where: { ($0.localizedName ?? "").lowercased() == lower }) {
+                exact.activate()
+                return
+            }
+            if let partial = running.first(where: { ($0.localizedName ?? "").lowercased().contains(lower) }) {
+                partial.activate()
+                return
+            }
+        }
+        NSSound.beep()
+    }
+
+    private static func inferInternalAgentKind(for session: TerminalSession) -> RadarAgentKind {
+        let combined = [
+            session.foregroundProcess ?? "",
+            session.initialCommand ?? "",
+            session.title,
+        ].joined(separator: " ").lowercased()
+        if combined.contains("antigravity") || combined.contains("agy") {
+            return .agy
+        }
+        if combined.contains("codex") {
+            return .codex
+        }
+        if combined.contains("claude") {
+            return .claude
+        }
+        if combined.contains("opencode") {
+            return .opencode
+        }
+        return .genericCLI
     }
 
     private func runPluginActionFromPalette(_ action: PluginAction) {
@@ -3105,6 +3355,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         quickOpenController.refreshTheme()
         findInFilesController.refreshTheme()
         commandPaletteController.refreshTheme()
+        sessionRadarHUDController.refreshTheme()
     }
 
     func openProjectConfigFile() {
@@ -3447,6 +3698,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         shellToolbar.onJumpAttention = { [weak self] in
             self?.jumpToNextAttentionTerminal()
         }
+        shellToolbar.onOpenSessionRadar = { [weak self] in
+            self?.showSessionRadar()
+        }
         shellToolbar.onToggleGitLog = { [weak self] in
             self?.toggleGitLogDock()
         }
@@ -3705,6 +3959,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         leftController.onCloseTerminalWork = { [weak self] workspaceID, tabID in
             self?.closeTerminalWork(workspaceID: workspaceID, tabID: tabID)
+        }
+        leftController.onContinueRadarSession = { [weak self] item in
+            self?.handleRadarContinue(item, openInSplit: false)
+        }
+        leftController.onOpenSessionRadar = { [weak self] in
+            self?.showSessionRadar()
+        }
+        sessionRadarHUDController.onContinueSession = { [weak self] item, openInSplit in
+            self?.handleRadarContinue(item, openInSplit: openInSplit)
+        }
+        sessionRadarHUDController.onFocusParentApp = { [weak self] item in
+            self?.activateExternalParentApp(for: item)
+        }
+        sessionRadarHUDController.onRefreshRequested = { [weak self] in
+            self?.refreshSessionRadar(force: true)
         }
         leftController.onOpenDiff = { [weak self] url, staged in
             guard let self, let wsID = self.appState.activeWorkspaceID else { return }
@@ -5083,7 +5352,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             attentionCount: attentionCount,
             isGitLogOpen: mainHostController.dockMode != .collapsed,
             isStageOpen: mainHostController.isRightStageOpen,
-            showsStageButton: true
+            showsStageButton: true,
+            radarLiveCount: radarSnapshot.liveWorkingCount,
+            radarAttentionCount: radarSnapshot.attentionCount,
+            radarExternalCount: radarSnapshot.liveExternalCount
         )
         rightStageController.updateContext(
             workspaceID: activeWorkspace?.id,
@@ -5107,7 +5379,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             stashes: activeStashes,
             isGitRemoteBusy: isGitRemoteBusy,
             showAgentStatus: agentControlEnabled,
-            agents: activeConfig.agents
+            agents: activeConfig.agents,
+            radarSnapshot: radarSnapshot
         )
 
         stageDeckController.update(

@@ -15,6 +15,8 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
     var onRenameTerminalWork: ((UUID, UUID, String?) -> Void)?
     var onPromoteTerminalToWorktree: ((UUID, UUID) -> Void)?
     var onMergeTerminalWorktree: ((UUID, UUID) -> Void)?
+    var onContinueRadarSession: ((RadarSessionItem) -> Void)?
+    var onOpenSessionRadar: (() -> Void)?
 
     /// Optional filter predicate injected by Change 3 (All / WT / Local).
     var terminalFilterPredicate: ((TerminalWorkItem) -> Bool)?
@@ -125,7 +127,8 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
         appState: AppWorkspaceState,
         gitStatuses: [UUID: GitRepositoryStatus],
         agents: [AgentPreset],
-        showAgentStatus: Bool
+        showAgentStatus: Bool,
+        radarSnapshot: SessionRadarSnapshot = SessionRadarSnapshot()
     ) {
         loadViewIfNeeded()
 
@@ -181,6 +184,7 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
                 isCollapsed: appState.collapsedWorkspaceIDs.contains(wsID),
                 summary: summary,
                 terminalRows: rowModels,
+                radarSessions: radarSnapshot.externalItems(forWorkspaceID: wsID),
                 agents: agents
             )
 
@@ -222,6 +226,12 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
                 }
                 card.onMergeTerminalWorktree = { [weak self] tabID in
                     self?.onMergeTerminalWorktree?(wsID, tabID)
+                }
+                card.onContinueRadarSession = { [weak self] item in
+                    self?.onContinueRadarSession?(item)
+                }
+                card.onOpenSessionRadar = { [weak self] in
+                    self?.onOpenSessionRadar?()
                 }
                 cardsByWorkspaceID[wsID] = card
             }

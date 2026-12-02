@@ -218,6 +218,7 @@ public enum KeybindingAction: String, Sendable, Equatable, Hashable, CaseIterabl
     case splitTerminalVertically = "split_terminal_vertically"
     case splitTerminalHorizontally = "split_terminal_horizontally"
     case nextAttentionTerminal = "next_attention_terminal"
+    case openSessionRadar = "open_session_radar"
     case sendSelectionToAgent = "send_selection_to_agent"
     case formatDocument = "format_document"
 
@@ -241,6 +242,7 @@ public enum KeybindingAction: String, Sendable, Equatable, Hashable, CaseIterabl
         case .splitTerminalVertically: return "Split Terminal Vertically"
         case .splitTerminalHorizontally: return "Split Terminal Horizontally"
         case .nextAttentionTerminal: return "Next Attention Terminal"
+        case .openSessionRadar: return "Live CLI Session Radar"
         case .sendSelectionToAgent: return "Send Selection to Agent"
         case .formatDocument: return "Format Document"
         }
@@ -257,7 +259,8 @@ public enum KeybindingAction: String, Sendable, Equatable, Hashable, CaseIterabl
             return "File & Navigation"
         case .findInFiles, .sendSelectionToAgent, .formatDocument:
             return "Editing & Search"
-        case .newTerminal, .splitTerminalVertically, .splitTerminalHorizontally, .nextAttentionTerminal:
+        case .newTerminal, .splitTerminalVertically, .splitTerminalHorizontally,
+             .nextAttentionTerminal, .openSessionRadar:
             return "Terminal & Agents"
         }
     }
@@ -300,6 +303,8 @@ public enum KeybindingAction: String, Sendable, Equatable, Hashable, CaseIterabl
             return KeybindingShortcut(key: "d", modifiers: [.command, .shift])
         case .nextAttentionTerminal:
             return KeybindingShortcut(key: "j", modifiers: [.command])
+        case .openSessionRadar:
+            return KeybindingShortcut(key: "a", modifiers: [.command, .shift])
         case .sendSelectionToAgent:
             return KeybindingShortcut(key: "l", modifiers: [.command, .shift])
         case .formatDocument:

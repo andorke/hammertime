@@ -10,6 +10,7 @@ struct WorkspacePodCardModel: Equatable {
     let isCollapsed: Bool
     let summary: WorkspacePodStatusSummary
     let terminalRows: [WorkspacePodTerminalRowModel]
+    let radarSessions: [RadarSessionItem]
     let agents: [AgentPreset]
 }
 
@@ -28,6 +29,8 @@ final class WorkspacePodCardView: HTIslandView {
     var onClearManualTitle: ((UUID) -> Void)?
     var onPromoteTerminalToWorktree: ((UUID) -> Void)?
     var onMergeTerminalWorktree: ((UUID) -> Void)?
+    var onContinueRadarSession: ((RadarSessionItem) -> Void)?
+    var onOpenSessionRadar: (() -> Void)?
 
     private let rootStack = NSStackView()
     private let headerContainer = NSView()
@@ -43,12 +46,19 @@ final class WorkspacePodCardView: HTIslandView {
 
     private let bodyDivider = HTHairlineView(orientation: .horizontal)
     private let bodyContainer = NSView()
+    private let bodyStack = NSStackView()
     private let terminalsStack = NSStackView()
+    private let radarSectionStack = NSStackView()
+    private let radarHeaderLabel = NSTextField(labelWithString: "СНАРУЖИ И НЕДАВНИЕ")
+    private let radarRowsStack = NSStackView()
+    private let radarOverflowButton = NSButton(title: "", target: nil, action: nil)
     private let emptyContainer = NSStackView()
     private let emptyLabel = NSTextField(labelWithString: "Нет терминалов")
     private let emptyAddButton = HTPillButton(title: "+ Терминал", fontSize: 11, weight: .medium, cornerRadius: 6, horizontalPadding: 8, verticalPadding: 2)
 
     private var rowViewsByTabID: [UUID: WorkspacePodTerminalRowView] = [:]
+    private var radarRowViews: [WorkspacePodRadarRowView] = []
+    private var renderedRadarIDs: [RadarSessionItem] = []
     private var currentModel: WorkspacePodCardModel?
     private var isHeaderHovered = false
     private var headerTrackingArea: NSTrackingArea?
@@ -117,10 +127,40 @@ final class WorkspacePodCardView: HTIslandView {
         bodyDivider.translatesAutoresizingMaskIntoConstraints = false
         bodyContainer.translatesAutoresizingMaskIntoConstraints = false
 
+        bodyStack.orientation = .vertical
+        bodyStack.alignment = .leading
+        bodyStack.spacing = 4
+        bodyStack.translatesAutoresizingMaskIntoConstraints = false
+
         terminalsStack.orientation = .vertical
         terminalsStack.alignment = .leading
         terminalsStack.spacing = 2
         terminalsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        radarSectionStack.orientation = .vertical
+        radarSectionStack.alignment = .leading
+        radarSectionStack.spacing = 3
+        radarSectionStack.translatesAutoresizingMaskIntoConstraints = false
+        radarSectionStack.isHidden = true
+
+        radarHeaderLabel.font = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+        radarHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        radarRowsStack.orientation = .vertical
+        radarRowsStack.alignment = .leading
+        radarRowsStack.spacing = 3
+        radarRowsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        radarOverflowButton.isBordered = false
+        radarOverflowButton.bezelStyle = .regularSquare
+        radarOverflowButton.font = HTTypography.micro
+        radarOverflowButton.target = self
+        radarOverflowButton.action = #selector(openRadarTapped)
+        radarOverflowButton.isHidden = true
+
+        radarSectionStack.addArrangedSubview(radarHeaderLabel)
+        radarSectionStack.addArrangedSubview(radarRowsStack)
+        radarSectionStack.addArrangedSubview(radarOverflowButton)
 
         emptyContainer.orientation = .horizontal
         emptyContainer.alignment = .centerY
@@ -134,8 +174,10 @@ final class WorkspacePodCardView: HTIslandView {
         emptyContainer.addView(emptyAddButton, in: .trailing)
         emptyContainer.isHidden = true
 
-        bodyContainer.addSubview(terminalsStack)
-        bodyContainer.addSubview(emptyContainer)
+        bodyStack.addArrangedSubview(terminalsStack)
+        bodyStack.addArrangedSubview(radarSectionStack)
+        bodyStack.addArrangedSubview(emptyContainer)
+        bodyContainer.addSubview(bodyStack)
 
         rootStack.addArrangedSubview(headerContainer)
         rootStack.addArrangedSubview(bodyDivider)
@@ -184,15 +226,15 @@ final class WorkspacePodCardView: HTIslandView {
             bodyDivider.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
             bodyContainer.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
 
-            terminalsStack.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 4),
-            terminalsStack.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 5),
-            terminalsStack.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -5),
-            terminalsStack.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor, constant: -5),
+            bodyStack.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 4),
+            bodyStack.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 5),
+            bodyStack.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -5),
+            bodyStack.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor, constant: -5),
 
-            emptyContainer.topAnchor.constraint(equalTo: bodyContainer.topAnchor, constant: 8),
-            emptyContainer.leadingAnchor.constraint(equalTo: bodyContainer.leadingAnchor, constant: 10),
-            emptyContainer.trailingAnchor.constraint(equalTo: bodyContainer.trailingAnchor, constant: -8),
-            emptyContainer.bottomAnchor.constraint(equalTo: bodyContainer.bottomAnchor, constant: -8),
+            terminalsStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+            radarSectionStack.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
+            radarRowsStack.widthAnchor.constraint(equalTo: radarSectionStack.widthAnchor),
+            emptyContainer.widthAnchor.constraint(equalTo: bodyStack.widthAnchor),
         ])
     }
 
@@ -242,16 +284,18 @@ final class WorkspacePodCardView: HTIslandView {
                 }
                 rowViewsByTabID.removeAll()
             }
+            clearRadarRows()
         } else {
-            syncTerminalRows(model.terminalRows)
+            syncTerminalRows(model.terminalRows, hasRadarSessions: !model.radarSessions.isEmpty)
+            syncRadarRows(model.radarSessions)
         }
 
         updateHeaderHoverVisibility()
         refreshTheme()
     }
 
-    private func syncTerminalRows(_ rows: [WorkspacePodTerminalRowModel]) {
-        emptyContainer.isHidden = !rows.isEmpty
+    private func syncTerminalRows(_ rows: [WorkspacePodTerminalRowModel], hasRadarSessions: Bool) {
+        emptyContainer.isHidden = !rows.isEmpty || hasRadarSessions
         terminalsStack.isHidden = rows.isEmpty
 
         let desiredIDs = Set(rows.map(\.work.tabID))
@@ -287,6 +331,61 @@ final class WorkspacePodCardView: HTIslandView {
             }
             rowView.update(rowModel)
         }
+    }
+
+    private func clearRadarRows() {
+        for view in radarRowViews {
+            radarRowsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        radarRowViews.removeAll()
+        renderedRadarIDs.removeAll()
+        radarSectionStack.isHidden = true
+    }
+
+    private func syncRadarRows(_ sessions: [RadarSessionItem]) {
+        let maxVisible = 3
+        let visible = Array(sessions.prefix(maxVisible))
+        guard !visible.isEmpty else {
+            clearRadarRows()
+            return
+        }
+
+        radarSectionStack.isHidden = false
+        radarHeaderLabel.stringValue = "СНАРУЖИ И НЕДАВНИЕ (\(sessions.count))"
+
+        let overflow = sessions.count - visible.count
+        if overflow > 0 {
+            radarOverflowButton.attributedTitle = NSAttributedString(
+                string: "Ещё \(overflow) в радаре (⌘⇧A)…",
+                attributes: [.font: HTTypography.micro, .foregroundColor: HTColors.accent]
+            )
+            radarOverflowButton.isHidden = false
+        } else {
+            radarOverflowButton.isHidden = true
+        }
+
+        guard renderedRadarIDs != visible else { return }
+        renderedRadarIDs = visible
+
+        for view in radarRowViews {
+            radarRowsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        radarRowViews.removeAll()
+
+        for item in visible {
+            let row = WorkspacePodRadarRowView(item: item) { [weak self] in
+                self?.onContinueRadarSession?(item)
+            }
+            radarRowsStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: radarRowsStack.widthAnchor).isActive = true
+            radarRowViews.append(row)
+        }
+    }
+
+    @objc private func openRadarTapped() {
+        onOpenSessionRadar?()
     }
 
     private func rebuildStatusChips(summary: WorkspacePodStatusSummary, isCollapsed: Bool) {
@@ -481,6 +580,7 @@ final class WorkspacePodCardView: HTIslandView {
         branchLabel.textColor = HTColors.textSecondary
         branchLabel.layer?.backgroundColor = HTColors.islandSurface.withAlphaComponent(0.8).resolvedCGColor(in: branchLabel)
         emptyLabel.textColor = HTColors.textTertiary
+        radarHeaderLabel.textColor = HTColors.textTertiary
         if let model = currentModel {
             folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
             rebuildStatusChips(summary: model.summary, isCollapsed: model.isCollapsed)
@@ -488,6 +588,143 @@ final class WorkspacePodCardView: HTIslandView {
         for row in rowViewsByTabID.values {
             row.refreshTheme()
         }
+        for row in radarRowViews {
+            row.refreshTheme()
+        }
+    }
+}
+
+@MainActor
+private final class WorkspacePodRadarRowView: NSView, HTThemeRefreshable {
+    private let item: RadarSessionItem
+    private let onAction: () -> Void
+    private let borderLayer = CAShapeLayer()
+    private let dotView = HTStatusDotView()
+    private let titleLabel = PodPassthroughLabel(labelText: "")
+    private let badgeLabel = PodPassthroughLabel(labelText: "")
+    private let detailLabel = PodPassthroughLabel(labelText: "")
+    private let actionButton: HTPillButton
+
+    init(item: RadarSessionItem, onAction: @escaping () -> Void) {
+        self.item = item
+        self.onAction = onAction
+        self.actionButton = HTPillButton(
+            title: item.primaryActionTitle,
+            fontSize: 10,
+            weight: .semibold,
+            cornerRadius: 5,
+            horizontalPadding: 6,
+            verticalPadding: 1,
+            toolTip: item.resumeCommand ?? item.workingDirectory.path
+        )
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = HTDesignTokens.Radius.s
+        layer?.cornerCurve = .continuous
+
+        borderLayer.fillColor = nil
+        borderLayer.lineWidth = 1
+        borderLayer.lineDashPattern = [3, 2]
+        layer?.addSublayer(borderLayer)
+
+        dotView.translatesAutoresizingMaskIntoConstraints = false
+        switch item.status {
+        case .needsInput: dotView.status = .attention
+        case .error: dotView.status = .error
+        case .working: dotView.status = .running
+        case .idle, .recent: dotView.status = .idle
+        }
+
+        titleLabel.stringValue = item.title
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        badgeLabel.stringValue = " \(item.origin.shortBadge) "
+        badgeLabel.font = NSFont.monospacedSystemFont(ofSize: 9.5, weight: .semibold)
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.cornerRadius = 4
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        detailLabel.stringValue = item.statusDetail
+        detailLabel.font = HTTypography.micro
+        detailLabel.lineBreakMode = .byTruncatingTail
+        detailLabel.translatesAutoresizingMaskIntoConstraints = false
+        detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        actionButton.target = self
+        actionButton.action = #selector(actionTapped)
+        actionButton.setContentHuggingPriority(.required, for: .horizontal)
+        actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        toolTip = "\(item.title)\n\(item.origin.fullSourceDescription)\n\(item.workingDirectory.path)"
+
+        addSubview(dotView)
+        addSubview(titleLabel)
+        addSubview(badgeLabel)
+        addSubview(detailLabel)
+        addSubview(actionButton)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 36),
+
+            dotView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7),
+            dotView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+
+            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            actionButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+
+            badgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -5),
+            badgeLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+
+            titleLabel.leadingAnchor.constraint(equalTo: dotView.trailingAnchor, constant: 6),
+            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeLabel.leadingAnchor, constant: -4),
+
+            detailLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
+            detailLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
+            detailLabel.trailingAnchor.constraint(lessThanOrEqualTo: actionButton.leadingAnchor, constant: -6),
+        ])
+
+        refreshTheme()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        borderLayer.frame = bounds
+        borderLayer.path = CGPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            cornerWidth: HTDesignTokens.Radius.s,
+            cornerHeight: HTDesignTokens.Radius.s,
+            transform: nil
+        )
+    }
+
+    @objc private func actionTapped() {
+        onAction()
+    }
+
+    func refreshTheme() {
+        layer?.backgroundColor = HTColors.mainBackground.withAlphaComponent(0.55).resolvedCGColor(in: self)
+        borderLayer.strokeColor = HTColors.islandBorder.resolvedCGColor(in: self)
+        titleLabel.textColor = HTColors.textPrimary
+        detailLabel.textColor = (item.status == .needsInput) ? HTColors.signalAttention : HTColors.textSecondary
+        badgeLabel.textColor = item.origin.isLiveExternalProcess ? HTColors.accent : HTColors.textTertiary
+        badgeLabel.layer?.backgroundColor = (item.origin.isLiveExternalProcess
+            ? HTColors.accent.withAlphaComponent(0.14)
+            : HTColors.islandElevated
+        ).resolvedCGColor(in: badgeLabel)
+        dotView.refreshTheme()
+        actionButton.refreshTheme()
     }
 }
 

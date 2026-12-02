@@ -24,6 +24,8 @@ final class LeftSidebarViewController: NSViewController {
     var onRenameTerminalWork: ((UUID, UUID, String?) -> Void)?
     var onPromoteTerminalToWorktree: ((UUID, UUID) -> Void)?
     var onMergeTerminalWorktree: ((UUID, UUID) -> Void)?
+    var onContinueRadarSession: ((RadarSessionItem) -> Void)?
+    var onOpenSessionRadar: (() -> Void)?
 
     let workspacePodsController = WorkspacePodsListViewController()
     private let sidebarIsland = HTIslandView(surfaceStep: .islandSurface, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
@@ -251,7 +253,8 @@ final class LeftSidebarViewController: NSViewController {
         stashes: [GitStashEntry] = [],
         isGitRemoteBusy: Bool = false,
         showAgentStatus: Bool = false,
-        agents: [AgentPreset] = HammertimeConfig.defaultAgents
+        agents: [AgentPreset] = HammertimeConfig.defaultAgents,
+        radarSnapshot: SessionRadarSnapshot = SessionRadarSnapshot()
     ) {
         loadViewIfNeeded()
 
@@ -277,7 +280,8 @@ final class LeftSidebarViewController: NSViewController {
             appState: appState,
             gitStatuses: gitStatuses,
             agents: agents,
-            showAgentStatus: showAgentStatus
+            showAgentStatus: showAgentStatus,
+            radarSnapshot: radarSnapshot
         )
 
         updateGitUI(
@@ -763,6 +767,12 @@ final class LeftSidebarViewController: NSViewController {
         workspacePodsController.onFocusTerminalWork = { [weak self] wsID, tabID in
             self?.onFocusSection?(.workspaces)
             self?.onFocusTerminalWork?(wsID, tabID)
+        }
+        workspacePodsController.onContinueRadarSession = { [weak self] item in
+            self?.onContinueRadarSession?(item)
+        }
+        workspacePodsController.onOpenSessionRadar = { [weak self] in
+            self?.onOpenSessionRadar?()
         }
         workspacePodsController.onSplitTerminalWork = { [weak self] wsID, tabID in
             self?.onSplitTerminalWork?(wsID, tabID)

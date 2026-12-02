@@ -110,6 +110,7 @@ final class KeymapsWindowController: NSWindowController, NSWindowDelegate, NSTex
                     ShortcutItem(action: "Split Terminal Vertically", keys: [key(.splitTerminalVertically)]),
                     ShortcutItem(action: "Split Terminal Horizontally", keys: [key(.splitTerminalHorizontally)]),
                     ShortcutItem(action: "Next Attention Terminal", keys: [key(.nextAttentionTerminal)], keywords: "needs input agent bell"),
+                    ShortcutItem(action: "Live CLI Session Radar", keys: [key(.openSessionRadar)], keywords: "radar external cli resume agy codex claude"),
                 ]
             ),
             ShortcutCategory(

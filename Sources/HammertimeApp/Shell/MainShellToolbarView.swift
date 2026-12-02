@@ -5,6 +5,7 @@ import HammertimeCore
 final class MainShellToolbarView: NSView, HTThemeRefreshable {
     var onSelectStageMode: ((MainStageLayoutMode) -> Void)?
     var onJumpAttention: (() -> Void)?
+    var onOpenSessionRadar: (() -> Void)?
     var onToggleGitLog: (() -> Void)?
     var onToggleStagePanel: (() -> Void)?
     var onDropIntoStage: ((StageDropItem) -> Void)?
@@ -45,6 +46,16 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         horizontalPadding: 9,
         verticalPadding: 3,
         toolTip: "Jump to next terminal needing input (⌘J)"
+    )
+    private let radarButton = HTActionButton(
+        title: "Radar",
+        role: .neutral,
+        symbolName: "dot.radiowaves.left.and.right",
+        iconSize: 11,
+        cornerRadius: 7,
+        horizontalPadding: 8,
+        verticalPadding: 3,
+        toolTip: "Live CLI Session Radar (⌘⇧A) — активные и недавние CLI-сессии"
     )
     private let stageDropHost = StageToolbarDropHostView()
     private let stageButton = HTHoverButton(
@@ -127,6 +138,9 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         attentionBeacon.action = #selector(attentionTapped)
         attentionBeacon.isHidden = true
 
+        radarButton.target = self
+        radarButton.action = #selector(radarTapped)
+
         stageButton.font = HTTypography.control
         stageButton.target = self
         stageButton.action = #selector(stageTapped)
@@ -150,6 +164,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         paletteButton.action = #selector(paletteTapped)
 
         rightStack.addArrangedSubview(attentionBeacon)
+        rightStack.addArrangedSubview(radarButton)
         rightStack.addArrangedSubview(stageDropHost)
         rightStack.addArrangedSubview(gitLogButton)
         rightStack.addArrangedSubview(paletteButton)
@@ -190,7 +205,10 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         attentionCount: Int,
         isGitLogOpen: Bool,
         isStageOpen: Bool = false,
-        showsStageButton: Bool = false
+        showsStageButton: Bool = false,
+        radarLiveCount: Int = 0,
+        radarAttentionCount: Int = 0,
+        radarExternalCount: Int = 0
     ) {
         let titleText: String
         if let activeWorkspaceName, !activeWorkspaceName.isEmpty, activeWorkspaceName != projectName {
@@ -216,6 +234,27 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
             attentionBeacon.isHidden = true
         }
 
+        let nextRadarTitle: String
+        let nextRadarRole: HTActionButton.Role
+        if radarAttentionCount > 0 {
+            nextRadarTitle = "\(radarAttentionCount) ждут · Radar"
+            nextRadarRole = .attention
+        } else if radarLiveCount > 0 {
+            nextRadarTitle = "\(radarLiveCount) актив."
+            nextRadarRole = .accent
+        } else if radarExternalCount > 0 {
+            nextRadarTitle = "Radar · \(radarExternalCount)"
+            nextRadarRole = .primary
+        } else {
+            nextRadarTitle = "Radar"
+            nextRadarRole = .neutral
+        }
+        if radarButton.title != nextRadarTitle || radarButton.role != nextRadarRole {
+            radarButton.title = nextRadarTitle
+            radarButton.role = nextRadarRole
+            radarButton.refreshTheme()
+        }
+
         stageDropHost.isHidden = !showsStageButton
         stageButton.isActiveState = isStageOpen
         gitLogButton.isActiveState = isGitLogOpen
@@ -227,6 +266,10 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
 
     @objc private func attentionTapped() {
         onJumpAttention?()
+    }
+
+    @objc private func radarTapped() {
+        onOpenSessionRadar?()
     }
 
     @objc private func stageTapped() {
@@ -264,6 +307,7 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
         brandIcon.refreshTheme()
         modeSwitcher.refreshTheme()
         attentionBeacon.refreshTheme()
+        radarButton.refreshTheme()
         projectButton.applyAppearance()
         stageButton.applyAppearance()
         gitLogButton.applyAppearance()
