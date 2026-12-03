@@ -74,6 +74,8 @@ final class EditorDocumentViewController: NSViewController {
     private var displayKind: FileDisplayKind = .text
     private var manualLanguageOverride: EditorLanguageInfo?
     private var hasLoadedInitialContent = false
+    private var baseFingerprint: EditorContentFingerprint?
+    private var wasDirty = false
 
     var isEditableTextDocument: Bool {
         displayKind == .text
@@ -255,7 +257,11 @@ final class EditorDocumentViewController: NSViewController {
         if !hasLoadedInitialContent {
             hasLoadedInitialContent = true
             loadDisplayContent(resetImageZoom: true, textProvider: fileContentProvider)
+            if isEditableTextDocument { baseFingerprint = EditorContentFingerprint(text: currentText()) }
+        } else if wasDirty && !tab.isDirty && !tab.hasExternalUpdate && isEditableTextDocument {
+            baseFingerprint = EditorContentFingerprint(text: currentText())
         }
+        wasDirty = tab.isDirty
 
         if isEditableTextDocument {
             let currentText = textView.text ?? ""
@@ -295,6 +301,7 @@ final class EditorDocumentViewController: NSViewController {
 
         if isEditableTextDocument {
             let currentText = textView.text ?? ""
+            baseFingerprint = EditorContentFingerprint(text: currentText)
             byteCount = fileURL.map { fileByteSize(for: $0, fallbackText: currentText) } ?? currentText.utf8.count
             let isLarge = byteCount > largeFileThresholdBytes
             applyLargeFileBehavior(byteCount: byteCount, hasExternalUpdate: false)
@@ -333,6 +340,37 @@ final class EditorDocumentViewController: NSViewController {
 
     func currentText() -> String {
         textView.text ?? ""
+    }
+
+    func captureUpdateBuffer(isDirty: Bool) -> EditorBufferCheckpoint? {
+        guard isEditableTextDocument, hasLoadedInitialContent, let fileURL else { return nil }
+        let selection = textView.selectedRange()
+        let origin = editorScrollView.contentView.bounds.origin
+        return EditorBufferCheckpoint(tabID: tabID, filePath: fileURL.path, dirtyText: isDirty ? currentText() : nil,
+            baseFingerprint: baseFingerprint, selectionLocation: selection.location, selectionLength: selection.length,
+            scrollX: origin.x, scrollY: origin.y)
+    }
+
+    /// Restores only editor memory. The file is never written by this operation.
+    @discardableResult
+    func restoreUpdateBuffer(_ snapshot: EditorBufferCheckpoint, diskText: String?) -> Bool {
+        guard snapshot.tabID == tabID, snapshot.filePath == fileURL?.path, snapshot.encoding == "utf-8" else { return false }
+        loadViewIfNeeded()
+        if let text = snapshot.dirtyText { setTextProgrammatically(text) }
+        textView.undoManager?.removeAllActions()
+        baseFingerprint = snapshot.baseFingerprint
+        wasDirty = snapshot.dirtyText != nil
+        hasExternalUpdate = snapshot.conflicts(with: diskText)
+        let length = (currentText() as NSString).length
+        let start = min(max(0, snapshot.selectionLocation), length)
+        textView.textSelection = NSRange(location: start, length: min(max(0, snapshot.selectionLength), length - start))
+        view.layoutSubtreeIfNeeded()
+        editorScrollView.contentView.scroll(to: NSPoint(x: max(0, snapshot.scrollX), y: max(0, snapshot.scrollY)))
+        editorScrollView.reflectScrolledClipView(editorScrollView.contentView)
+        setBannerVisible(hasExternalUpdate)
+        updateCursorPosition()
+        onMarkDirty?(wasDirty)
+        return hasExternalUpdate
     }
 
     func currentCursorPosition() -> (line: Int, column: Int) {

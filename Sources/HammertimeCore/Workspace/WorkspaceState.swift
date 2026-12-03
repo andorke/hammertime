@@ -104,7 +104,7 @@ public enum TerminalSplitAxis: String, Sendable, Equatable, Codable {
     case vertical
 }
 
-public indirect enum TerminalSplitNode: Sendable, Equatable {
+public indirect enum TerminalSplitNode: Sendable, Equatable, Codable {
     case leaf(sessionID: UUID)
     case split(axis: TerminalSplitAxis, ratio: Double, first: TerminalSplitNode, second: TerminalSplitNode)
 
@@ -219,6 +219,12 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
     public var detectedSessionSummary: String?
     public var pendingRestore: TerminalRestoreDescriptor?
     public var lastInteractedAt: Date?
+    public var focusedLeafID: UUID?
+    public var leafSnapshots: [UUID: TerminalLeafSnapshot]
+
+    public var persistentReferences: [UUID: PersistentTerminalReference] {
+        leafSnapshots.compactMapValues(\.persistentReference)
+    }
 
     public init(
         id: UUID = UUID(),
@@ -237,7 +243,9 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         detectedResumeSessionID: String? = nil,
         detectedSessionSummary: String? = nil,
         pendingRestore: TerminalRestoreDescriptor? = nil,
-        lastInteractedAt: Date? = nil
+        lastInteractedAt: Date? = nil,
+        focusedLeafID: UUID? = nil,
+        leafSnapshots: [UUID: TerminalLeafSnapshot] = [:]
     ) {
         self.id = id
         self.title = title
@@ -257,6 +265,8 @@ public struct TerminalSession: Identifiable, Sendable, Equatable {
         self.detectedSessionSummary = detectedSessionSummary
         self.pendingRestore = pendingRestore
         self.lastInteractedAt = lastInteractedAt
+        self.focusedLeafID = focusedLeafID
+        self.leafSnapshots = leafSnapshots
     }
 
     public mutating func applyAgentEvent(_ event: ControlAgentEvent) {

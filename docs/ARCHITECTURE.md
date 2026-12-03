@@ -21,25 +21,42 @@ Core principles:
 
 ## 2. Targets, Dependencies & Packaging
 
-`Package.swift` (`swift-tools-version: 6.0`, platform `.macOS(.v15)`) defines three production targets and one test target:
+`Package.swift` (`swift-tools-version: 6.0`, platform `.macOS(.v15)`) defines three production targets and two test targets:
 
 | Target | Product | Responsibility | Dependencies |
 | --- | --- | --- | --- |
 | `HammertimeCore` | Library `HammertimeCore` | Pure Swift/Foundation domain state, Git, search, config/plugins/themes, control socket protocol, hook parsers, file operations | Apple Foundation/Darwin only |
 | `HammertimeApp` | Executable `HammertimeApp` | AppKit UI, DesignSystem (`HT*`), windows/panes/HUD panels, embedded Ghostty terminal, `STTextView` editor, macOS notifications & LaunchServices | `HammertimeCore`, `GhosttyTerminal`, `STTextView`, `STTextView-Plugin-Neon` |
 | `HammertimeCLI` | Executable `hammer` | CLI bridge for agent lifecycle events, hook adapters (`claude`, `agy`, `codex`), hook installers, and workspace commands (`open`, `diff`, `notify`) | `HammertimeCore` |
-| `HammertimeCoreTests` | Test target | Unit and integration tests on Swift Testing (`import Testing`, 13 suites) | `HammertimeCore` |
+| `HammertimeCoreTests` | Test target | Unit and integration tests on Swift Testing (`import Testing`) | `HammertimeCore` |
+| `HammertimeAppTests` | Test target | Offscreen AppKit/Ghostty and editor checkpoint integration | `HammertimeApp` |
 
 All external dependencies are scoped strictly to `HammertimeApp`, keeping `HammertimeCore` and `HammertimeCLI` free of AppKit and third-party packages:
 - **`Vendor/libghostty-spm`** (vendored local SwiftPM wrapper exposing `GhosttyTerminal`, `GhosttyKit`, `ShellCraftKit`, `GhosttyTheme`): wraps the `GhosttyKit.xcframework` binary (`upstream.0538f7535be0`) and `MSDisplayLink` (`2.2.1`), exposing direct viewport text reads (`ghostty_surface_read_text`) for `Cmd+Click` link detection.
 - **`STTextView`** (`2.4.1`, with `STTextKitPlus 0.3.1` and `CoreTextSwift 0.2.0`): TextKit 2 code editor with gutter markers, current-line highlight, and `NSTextFinder`.
 - **`STTextView-Plugin-Neon`** (revision `5a30db4`, with `Neon ce8d252`, `SwiftTreeSitter 0.25.0`, `tree-sitter 0.25.10`, `Rearrange 1.8.1`): incremental Tree-sitter syntax highlighting.
 
+
 Packaging and CI:
-- `./Scripts/build-app.sh` builds both `HammertimeApp` and `hammer`, bundles them into `dist/Hammertime.app` (`dev.hammertime.app`) or isolated `dist/Hammertime-Dev.app` (`dev.hammertime.app.dev` with `--dev`), copies resource bundles (`Hammertime_HammertimeApp.bundle`, `GhosttyKit_GhosttyTerminal.bundle`) and `AppIcon.icns` (rasterized from `Packaging/AppIcon.svg` via `Scripts/make-icns.sh`), strips quarantine attributes, and ad-hoc signs the bundle.
+- `./Scripts/build-app.sh` builds both `HammertimeApp` and `hammer`, bundles them into `dist/Hammertime.app` (`dev.hammertime.app`) or isolated `dist/Hammertime-Dev.app` (`dev.hammertime.app.dev` with `--dev`), copies resource bundles (`Hammertime_HammertimeApp.bundle`, `GhosttyKit_GhosttyTerminal.bundle`) and `AppIcon.icns` (rasterized from `Packaging/AppIcon.svg` via `Scripts/make-icns.sh`), builds stock tmux/libevent/jemalloc from pinned local archives, and signs a staged candidate. `HAMMERTIME_SIGN_IDENTITY` selects a configured identity; ad-hoc signing is the local-build default. Developer ID signing proceeds from runtime binaries to the outer app. Bundle versions are written before signing. `hammer update` publishes a whole bundle atomically only after the old GUI exits. A running output bundle stays intact and the candidate gets a separate path.
 - `.github/workflows/ci.yml` runs `swift build` and `swift test` on `macos-15` with `permissions: contents: read`; `release.yml` packages tagged `v*` releases.
 
 ---
+
+### Persistent terminals and update lifecycle
+
+Each leaf has a namespace/runtime/leaf/generation reference. Stock tmux 3.8 owns its shell; Ghostty owns only an attachment client. Removing or reparenting a view does not terminate the shell. Closing a terminal or window ends its verified owner's sessions. Quit, GUI crash and update detach preserve terminal processes. Ownership uses UID/PID/start time and a one-use handoff token. Unknown process state blocks takeover. Missing sessions remain placeholders on update restoration, including `session_restore_mode = "auto"`.
+
+`AppUpdateCoordinator` freezes new UI operations after checking Git, formatters, plugins and terminal ownership. It atomically writes and rereads a private checkpoint containing all windows, split references, focus/panels and UTF-8 editor text/selection/scroll/fingerprints. Dirty text is restored in memory; an external disk change becomes a visible conflict. Undo history is excluded. A newer shared project remains authoritative; checkpoint restoration unions its saved open work without writing an older revision over it.
+
+Transactions progress through staging, verification, preparation, checkpoint, detach, old-process exit, replacement, launch, restoration and ready/commit. The helper is copied outside the replaceable `.app`. Local installation stages on the target volume, exchanges complete directories and retains the old bundle. For a live local update, the stable helper starts the exact app executable with checkpoint/store arguments and null standard streams. LaunchServices is not used to forward restoration arguments. Ready requires the expected build/transaction/full process identity and all live leaves, with actual client attachment for visible panes. Hidden leaves are owned and checked before lazy attachment. No timeout forces a GUI or backend to exit.
+
+An interrupted transaction is detected at startup before ordinary layout restoration. `hammer recover-update` refuses live/unknown owners, validates the immutable checkpoint, readable shared project format and compatible old bundle, and journals a recovery child before launch. Project format 1 also accepts legacy files without a version; a future version or malformed existing file blocks restoration instead of being treated as an absent project. Repeated recovery observes the recorded child rather than launching a second owner. Backend runtimes and shared project data are never rolled back. Failed restoration exits without terminating retained sessions.
+
+Routes and their bounded journals live beside persistent records (`0700` directories, `0600` files). Every hook/event is journaled before delivery; handoff pauses delivery until the new owner publishes its socket. Sequence numbers and recent IDs deduplicate retries. Delivery commits its cursor before side effects: interruption marks the route incomplete and triggers reconciliation rather than promising exactly-once UI effects. Limits are 8 KiB per event, 256 pending events and 512 KiB per journal. A preallocated marker records overflow/write failure; arbitrary `open`/`diff` commands are never queued.
+
+On Quit, the same capture code writes a pending checkpoint per bundle identifier and exits once the write is verified. Installation of a closed app stages and exchanges bundles without launching the GUI. A normal launch of a compatible build claims the saved terminal sessions after their previous owner exits, then restores editor buffers and windows. It consumes the pending checkpoint after readiness. A legacy direct-PTY installation needs one ordinary shutdown before persistent updates become available.
+
 
 ## 3. Workspace-Centric Layout Model
 
@@ -120,7 +137,7 @@ Packaging and CI:
 
 ### 6.1 Agent Hooks & Control Socket
 1. When `enable_agent_control` is enabled, `HammertimeAppDelegate` runs `ControlSocketServer` on a per-process Unix domain socket (`hammertime-<pid>.sock`) plus default symlink `hammertime.sock` (omitted in dev mode) in `0o700` directories, accepting only peers whose `getpeereid` UID matches `geteuid()`.
-2. Every spawned terminal receives `HAMMERTIME_SOCKET`, `HAMMERTIME_SESSION_ID`, and `HAMMERTIME_WORKSPACE_ID` in its environment.
+2. Every persistent leaf receives `HAMMERTIME_ROUTE_ID`, `HAMMERTIME_NAMESPACE_ID`, `HAMMERTIME_STORE_PATH`, `HAMMERTIME_SESSION_ID` (leaf ID) and workspace context. Its PATH and private Claude hook settings use the immutable runtime helper. Explicit `--socket` wins; a valid route resolves the current owner, then legacy socket resolution applies only when no route was supplied.
 3. Global hooks for **Claude Code** (`~/.claude/settings.json`), **Codex** (`$CODEX_HOME/hooks.json` or `~/.codex/hooks.json`), **Antigravity** (`~/.gemini/config/hooks.json`, under key `"hammertime"`), or custom plugin agents invoke `hammer hook <agent>` (or `hammer event`).
 4. `HammertimeCLI` maps the hook payload to `ControlAgentEvent` and sends it over `HAMMERTIME_SOCKET` (1.0s timeout; `hook` and `event` commands never fall back to the default socket symlink).
 5. `AppWorkspaceState` updates `AgentSessionState`, refreshes `Terminal Works`, triggers `AgentNotificationManager` on attention events for unfocused sessions, and exposes waiting sessions to `Cmd+J`.

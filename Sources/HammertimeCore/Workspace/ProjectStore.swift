@@ -48,6 +48,7 @@ public enum StoreFileLock {
 }
 
 public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
+    public var formatVersion = 1
     public static let defaultSectionHeightRatios: [String: Double] = [
         SidebarSection.workspaces.rawValue: 0.56,
         SidebarSection.git.rawValue: 0.44,
@@ -69,6 +70,7 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
     public var secondarySplitTerminalID: UUID?
 
     enum CodingKeys: String, CodingKey {
+        case formatVersion
         case id
         case name
         case updatedAt
@@ -119,6 +121,11 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        formatVersion = try container.decodeIfPresent(Int.self, forKey: .formatVersion) ?? 1
+        guard formatVersion == 1 else {
+            throw DecodingError.dataCorruptedError(forKey: .formatVersion, in: container,
+                debugDescription: "Неподдерживаемая версия проекта: \(formatVersion)")
+        }
         id = try container.decode(UUID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         updatedAt = try container.decode(Date.self, forKey: .updatedAt)
@@ -240,6 +247,19 @@ public struct HammertimeProject: Codable, Identifiable, Equatable, Sendable {
         if merged.activeWorkspaceID == nil {
             merged.activeWorkspaceID = source.activeWorkspaceID ?? merged.workspaces.first?.id
         }
+        return merged
+    }
+
+    /// Keep newer shared settings, but restore this window's layout and focus.
+    public static func restoringCheckpoint(_ checkpoint: HammertimeProject, over disk: HammertimeProject?) -> HammertimeProject {
+        guard let disk, disk.storeRevision > checkpoint.storeRevision else { return checkpoint }
+        let layout = mergingForMigration(into: checkpoint, from: disk)
+        var merged = disk
+        merged.workspaces = layout.workspaces
+        merged.activeWorkspaceID = layout.activeWorkspaceID
+        merged.stageLayoutMode = layout.stageLayoutMode
+        merged.primarySplitTerminalID = layout.primarySplitTerminalID
+        merged.secondarySplitTerminalID = layout.secondarySplitTerminalID
         return merged
     }
 
@@ -702,6 +722,9 @@ public struct SavedTerminalSession: Codable, Equatable, Sendable {
     public var resumeSessionID: String?
     public var lastSummary: String?
     public var lastActiveAt: Date?
+    public var splitRoot: TerminalSplitNode?
+    public var focusedLeafID: UUID?
+    public var leaves: [UUID: TerminalLeafSnapshot]?
 
     public init(
         sessionID: UUID = UUID(),
@@ -712,7 +735,10 @@ public struct SavedTerminalSession: Codable, Equatable, Sendable {
         agentKind: RadarAgentKind? = nil,
         resumeSessionID: String? = nil,
         lastSummary: String? = nil,
-        lastActiveAt: Date? = nil
+        lastActiveAt: Date? = nil,
+        splitRoot: TerminalSplitNode? = nil,
+        focusedLeafID: UUID? = nil,
+        leaves: [UUID: TerminalLeafSnapshot]? = nil
     ) {
         self.sessionID = sessionID
         self.title = title
@@ -723,6 +749,9 @@ public struct SavedTerminalSession: Codable, Equatable, Sendable {
         self.resumeSessionID = resumeSessionID
         self.lastSummary = lastSummary
         self.lastActiveAt = lastActiveAt
+        self.splitRoot = splitRoot
+        self.focusedLeafID = focusedLeafID
+        self.leaves = leaves
     }
 
     public static func == (lhs: SavedTerminalSession, rhs: SavedTerminalSession) -> Bool {
@@ -734,6 +763,9 @@ public struct SavedTerminalSession: Codable, Equatable, Sendable {
             && lhs.agentKind == rhs.agentKind
             && lhs.resumeSessionID == rhs.resumeSessionID
             && lhs.lastSummary == rhs.lastSummary
+            && lhs.splitRoot == rhs.splitRoot
+            && lhs.focusedLeafID == rhs.focusedLeafID
+            && lhs.leaves == rhs.leaves
     }
 }
 
@@ -798,7 +830,12 @@ public struct SavedTabItem: Codable, Identifiable, Equatable, Sendable {
                 agentKind: savedAgent,
                 resumeSessionID: savedResumeID,
                 lastSummary: savedSummary,
-                lastActiveAt: session.lastInteractedAt ?? session.agentState.updatedAt
+                lastActiveAt: session.lastInteractedAt ?? session.agentState.updatedAt,
+                splitRoot: session.splitRoot,
+                focusedLeafID: session.focusedLeafID,
+                leaves: session.leafSnapshots.isEmpty ? nil : session.leafSnapshots.filter {
+                    session.splitRoot.leafSessionIDs.contains($0.key)
+                }
             )
             self.id = tab.id
             self.title = tab.title
@@ -885,12 +922,17 @@ public struct SavedTabItem: Codable, Identifiable, Equatable, Sendable {
                 title: saved.title,
                 manualTitle: saved.manualTitle,
                 workingDirectory: effectiveDir,
+                splitRoot: saved.splitRoot,
                 isolationMode: effectiveIsolation,
                 detectedAgentKind: saved.agentKind,
                 detectedResumeSessionID: validatedResumeID,
                 detectedSessionSummary: saved.lastSummary,
                 pendingRestore: restoreDescriptor,
-                lastInteractedAt: saved.lastActiveAt
+                lastInteractedAt: saved.lastActiveAt,
+                focusedLeafID: saved.focusedLeafID.flatMap {
+                    (saved.splitRoot?.leafSessionIDs ?? [saved.sessionID]).contains($0) ? $0 : nil
+                } ?? saved.splitRoot?.leafSessionIDs.first ?? saved.sessionID,
+                leafSnapshots: saved.leaves ?? [:]
             )
             return MainTabItem(
                 id: id,
@@ -997,6 +1039,15 @@ public final class HammertimeProjectStore: Sendable {
 
     public func loadProjectRevision(id: UUID) -> Int? {
         loadProject(id: id)?.storeRevision
+    }
+
+    /// An existing unreadable/newer project must never be replaced by an older checkpoint.
+    public func loadProjectForUpdate(id: UUID) throws -> HammertimeProject? {
+        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+            let url = projectFileURL(for: id)
+            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return try Self.makeDecoder().decode(HammertimeProject.self, from: Data(contentsOf: url))
+        }
     }
 
     public func saveProject(_ project: HammertimeProject) throws {

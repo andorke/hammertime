@@ -1,6 +1,11 @@
 import Foundation
 
 public enum HammertimeCLICommand: Sendable, Equatable {
+    case update(bundlePath: String, targetPath: String, storePath: String?)
+    case updateHelper(transactionID: UUID, storePath: String)
+    case recoverUpdate(transactionID: UUID, storePath: String?)
+    case bundleInUse(path: String)
+    case terminalAttach(PersistentTerminalAttachRequest)
     case event(ControlAgentEvent)
     case hookClaude(sessionID: UUID?, socketPath: String?)
     case hookAgy(sessionID: UUID?, socketPath: String?)
@@ -13,6 +18,22 @@ public enum HammertimeCLICommand: Sendable, Equatable {
     case diff(path: String, sessionID: UUID?)
     case notify(sessionID: UUID?, title: String, body: String?)
     case help
+
+    public var explicitSocketPath: String? {
+        switch self {
+        case .hookClaude(_, let path), .hookAgy(_, let path), .hookCodex(_, let path): return path
+        default: return nil
+        }
+    }
+
+    public var sessionID: UUID? {
+        switch self {
+        case .event(let event): return event.sessionID
+        case .hookClaude(let id, _), .hookAgy(let id, _), .hookCodex(let id, _),
+             .open(_, _, _, let id), .openStage(_, _, let id), .diff(_, let id), .notify(let id, _, _): return id
+        default: return nil
+        }
+    }
 }
 
 public enum HammertimeCLIParseError: Error, LocalizedError, Sendable, Equatable {
@@ -44,10 +65,42 @@ public enum HammertimeCLIParser {
 
         let rest = Array(arguments.dropFirst())
         let envSessionID = environment["HAMMERTIME_SESSION_ID"].flatMap(UUID.init(uuidString:))
-        let rawEnvSocket = environment["HAMMERTIME_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let envSocketPath = (rawEnvSocket?.isEmpty == false) ? rawEnvSocket : nil
 
         switch subcommand {
+        case "bundle-in-use":
+            guard rest.count == 1, rest[0].hasPrefix("/") else { throw HammertimeCLIParseError.invalidArguments("bundle-in-use requires an absolute app path") }
+            return .bundleInUse(path: rest[0])
+        case "update", "update-helper", "recover-update":
+            let allowed = subcommand == "update" ? Set(["--bundle", "--target", "--store"]) : Set(["--transaction", "--store"])
+            guard rest.count.isMultiple(of: 2) else { throw HammertimeCLIParseError.invalidArguments("Каждому флагу обновления требуется значение.") }
+            var options: [String: String] = [:]
+            for index in stride(from: 0, to: rest.count, by: 2) {
+                guard allowed.contains(rest[index]), options[rest[index]] == nil, !rest[index + 1].isEmpty else {
+                    throw HammertimeCLIParseError.invalidArguments("Неизвестный или повторный флаг обновления.")
+                }
+                options[rest[index]] = rest[index + 1]
+            }
+            func absolute(_ path: String) -> String {
+                URL(fileURLWithPath: (path as NSString).expandingTildeInPath,
+                    relativeTo: URL(fileURLWithPath: currentDirectory, isDirectory: true)).standardizedFileURL.path
+            }
+            let store = options["--store"].map(absolute)
+            if subcommand == "update" {
+                guard let bundle = options["--bundle"], let target = options["--target"] else {
+                    throw HammertimeCLIParseError.invalidArguments("Usage: hammer update --bundle <path> --target <path> [--store <path>]")
+                }
+                return .update(bundlePath: absolute(bundle), targetPath: absolute(target), storePath: store)
+            }
+            guard let raw = options["--transaction"], let id = UUID(uuidString: raw) else {
+                throw HammertimeCLIParseError.invalidArguments("Укажите --transaction <uuid>.")
+            }
+            if subcommand == "update-helper" {
+                guard let store else { throw HammertimeCLIParseError.invalidArguments("Укажите --store <path>.") }
+                return .updateHelper(transactionID: id, storePath: store)
+            }
+            return .recoverUpdate(transactionID: id, storePath: store)
+        case "terminal-attach":
+            return .terminalAttach(try PersistentTerminalAttachRequest.parse(rest))
         case "-h", "--help", "help":
             return .help
 
@@ -109,7 +162,7 @@ public enum HammertimeCLIParser {
                 throw HammertimeCLIParseError.invalidArguments("Usage: hammer hook <claude|agy|codex> [--session <uuid>] [--socket <path>]")
             }
             var sessionID = envSessionID
-            var socketPath = envSocketPath
+            var socketPath: String?
             var index = 1
             while index < rest.count {
                 let flag = rest[index]
@@ -254,13 +307,16 @@ public enum HammertimeCLIParser {
         case .open, .openStage, .diff, .notify:
             explicitSocketPath = nil
             allowDefaultFallback = true
-        case .help, .installHooksClaude, .installHooksAgy, .installHooksCodex:
+        case .help, .installHooksClaude, .installHooksAgy, .installHooksCodex, .terminalAttach, .update, .updateHelper, .recoverUpdate, .bundleInUse:
             return nil
         }
 
         if let trimmedExplicit = explicitSocketPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !trimmedExplicit.isEmpty {
             return trimmedExplicit
+        }
+        if environment["HAMMERTIME_ROUTE_ID"] != nil {
+            return (try? PersistentControlContext.resolve(environment: environment, sessionID: command.sessionID))?.route.activeSocketPath
         }
         if let envPath = environment["HAMMERTIME_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envPath.isEmpty {

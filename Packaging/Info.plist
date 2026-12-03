@@ -51,6 +51,10 @@
     <string>0.4.6</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>HammertimeUpdateProtocol</key>
+    <integer>1</integer>
+    <key>HammertimeCheckpointVersion</key>
+    <integer>1</integer>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>

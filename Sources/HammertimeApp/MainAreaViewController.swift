@@ -4,6 +4,15 @@ import HammertimeCore
 
 @MainActor
 final class MainAreaViewController: NSViewController {
+    private let persistentTerminals: PersistentTerminalController
+
+    init(persistentTerminals: PersistentTerminalController = .shared) {
+        self.persistentTerminals = persistentTerminals
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     var onActivateGroup: ((UUID) -> Void)?
     var onSelectTab: ((UUID, UUID) -> Void)?
     var onCloseTab: ((UUID, UUID) -> Void)?
@@ -59,6 +68,9 @@ final class MainAreaViewController: NSViewController {
     var onTerminalCommandFinished: ((UUID, Int?, UInt64) -> Void)?
     var onTerminalProgressChanged: ((UUID, TerminalActivityState) -> Void)?
     var onTerminalLeafFocused: ((UUID, UUID) -> Void)?
+    var onTerminalLeafSnapshotChanged: ((UUID, UUID, TerminalLeafSnapshot) -> Void)?
+    var onTerminalLeafConnected: ((UUID, UUID) -> Void)?
+    var onTerminalSplitRootChanged: ((UUID, TerminalSplitNode) -> Void)?
     var onTerminalCloseLeaf: ((UUID, UUID, Bool) -> Void)?
     var onTerminalOpenFileLink: ((URL, Int?, Int?) -> Void)?
     var onPromoteTerminalToWorktree: ((UUID) -> Void)?
@@ -73,10 +85,35 @@ final class MainAreaViewController: NSViewController {
 
     private var groupControllers: [UUID: MainTabGroupViewController] = [:]
     private var editorControllers: [UUID: EditorDocumentViewController] = [:]
+    private var pendingEditorBuffers: [UUID: EditorBufferCheckpoint] = [:]
+    private var updatePlaceholderLeafIDs: Set<UUID> = []
+    var onRestoredEditorConflict: ((UUID, Bool) -> Void)?
+
+    func prepareRestoredEditors(_ buffers: [EditorBufferCheckpoint], placeholderLeafIDs: Set<UUID>) {
+        pendingEditorBuffers = Dictionary(uniqueKeysWithValues: buffers.map { ($0.tabID, $0) })
+        updatePlaceholderLeafIDs = placeholderLeafIDs
+    }
+
+    func captureUpdateEditors(dirtyTabIDs: Set<UUID>) throws -> [EditorBufferCheckpoint] {
+        var result = pendingEditorBuffers
+        for (id, editor) in editorControllers {
+            if let snapshot = editor.captureUpdateBuffer(isDirty: dirtyTabIDs.contains(id)) { result[id] = snapshot }
+        }
+        guard dirtyTabIDs.allSatisfy({ result[$0]?.dirtyText != nil }) else {
+            throw PersistentTerminalError.unavailable("Не удалось прочитать все несохранённые документы.")
+        }
+        return result.values.sorted { $0.tabID.uuidString < $1.tabID.uuidString }
+    }
     private var diffViews: [UUID: DiffContentView] = [:]
     private var projectTreeControllers: [UUID: ProjectTreeViewController] = [:]
     private var terminalViews: [UUID: TerminalTabContentView] = [:]
     private var borrowedTerminalIDs: Set<UUID> = []
+
+    var mountedTerminalReferences: [PersistentTerminalReference] { terminalViews.values.flatMap(\.requestedPersistentReferences) }
+    #if DEBUG
+    var attachmentDiagnostics: String { terminalViews.values.map(\.attachmentDiagnostics).joined(separator: "\n") }
+    #endif
+    var hasUnprotectedTerminal: Bool { terminalViews.values.contains(where: \.hasUnprotectedTerminal) }
 
     private var renderedWorkspaceID: UUID?
     private var renderedPaneStructure: PaneStructure?
@@ -176,6 +213,8 @@ final class MainAreaViewController: NSViewController {
             editor.removeFromParent()
         }
         editorControllers.removeAll()
+        pendingEditorBuffers.removeAll()
+        updatePlaceholderLeafIDs.removeAll()
 
         for (_, diffView) in diffViews {
             diffView.removeFromSuperview()
@@ -207,6 +246,7 @@ final class MainAreaViewController: NSViewController {
 
         let validGroupIDs = Set(appState.workspaces.flatMap { $0.mainPaneRoot.allTabGroups.map(\.id) })
         let validTabIDs = Set(appState.workspaces.flatMap { $0.mainPaneRoot.allTabGroups.flatMap { $0.tabs.map(\.id) } })
+        pendingEditorBuffers = pendingEditorBuffers.filter { validTabIDs.contains($0.key) }
 
         for (groupID, controller) in groupControllers where !validGroupIDs.contains(groupID) {
             controller.view.removeFromSuperview()
@@ -302,6 +342,10 @@ final class MainAreaViewController: NSViewController {
                         ) {
                             fileContentProvider(workspace, tab)
                         }
+                        if let buffer = pendingEditorBuffers.removeValue(forKey: tab.id) {
+                            let conflict = editorController.restoreUpdateBuffer(buffer, diskText: fileContentProvider(workspace, tab))
+                            onRestoredEditorConflict?(tab.id, conflict)
+                        }
                         contentViewsByTabID[tab.id] = editorController.view
                     } else if let existing = editorControllers[tab.id] {
                         contentViewsByTabID[tab.id] = existing.view
@@ -336,18 +380,21 @@ final class MainAreaViewController: NSViewController {
                 case .terminal(let session):
                     let isBorrowed = borrowedTerminalIDs.contains(tab.id)
                     let isVisibleTerminal = isBorrowed || isTabActiveInGroup
-                    let needsBackgroundSpawn = (session.pendingRestore == nil && session.initialCommand != nil)
+                    let needsBackgroundSpawn = session.pendingRestore == nil && session.initialCommand != nil
                     if isVisibleTerminal || terminalViews[tab.id] != nil || needsBackgroundSpawn {
                         let terminalView = ensureTerminalView(for: tab.id)
                         terminalView.setIsolationHeaderVisible(!isBorrowed)
-                        let shouldMountForInitialSpawn = !isBorrowed && needsBackgroundSpawn && !terminalView.hasLiveSurface
+                        let shouldMountForInitialSpawn = !isBorrowed && needsBackgroundSpawn && !terminalView.hasSurfacesForAllLeaves
                         if isVisibleTerminal || shouldMountForInitialSpawn {
                             let envVars = terminalEnvProvider?(workspace, session) ?? [:]
                             terminalView.update(
                                 session: session,
+                                workspaceID: workspace.id,
                                 repositoryRoot: workspace.rootURL,
                                 isActive: isVisibleTerminal,
                                 envVars: envVars,
+                                restoreMode: config.sessionRestoreMode,
+                                preservePlaceholders: updatePlaceholderLeafIDs,
                                 isGitRepository: gitStatus != nil
                             )
                         } else {
@@ -407,14 +454,25 @@ final class MainAreaViewController: NSViewController {
     }
 
     func reloadBuffer(for tabID: UUID, content: String?) {
+        pendingEditorBuffers.removeValue(forKey: tabID)
         editorControllers[tabID]?.reloadContent(content)
     }
 
     func replaceBufferTextPreservingCursor(for tabID: UUID, text: String, markDirty: Bool) {
+        if pendingEditorBuffers[tabID] != nil {
+            pendingEditorBuffers[tabID]?.dirtyText = markDirty ? text : nil
+            if !markDirty { pendingEditorBuffers[tabID]?.baseFingerprint = EditorContentFingerprint(text: text) }
+        }
         editorControllers[tabID]?.replaceTextPreservingCursor(text, markDirty: markDirty)
     }
 
+    func didSaveBuffer(for tabID: UUID, text: String) {
+        pendingEditorBuffers[tabID]?.dirtyText = nil
+        pendingEditorBuffers[tabID]?.baseFingerprint = EditorContentFingerprint(text: text)
+    }
+
     func currentText(for tabID: UUID) -> String? {
+        if let text = pendingEditorBuffers[tabID]?.dirtyText { return text }
         guard let editor = editorControllers[tabID], editor.isEditableTextDocument else { return nil }
         return editor.currentText()
     }
@@ -795,6 +853,7 @@ final class MainAreaViewController: NSViewController {
 
     func borrowTerminalView(
         for tabID: UUID,
+        workspaceID: UUID,
         session: TerminalSession,
         config: HammertimeConfig,
         environment: [String: String]
@@ -805,9 +864,12 @@ final class MainAreaViewController: NSViewController {
         terminalView.setIsolationHeaderVisible(false)
         terminalView.update(
             session: session,
+            workspaceID: workspaceID,
             repositoryRoot: session.workingDirectory,
             isActive: true,
             envVars: environment,
+            restoreMode: config.sessionRestoreMode,
+            preservePlaceholders: updatePlaceholderLeafIDs,
             isGitRepository: true
         )
         terminalView.setSurfaceActive(true)
@@ -818,7 +880,16 @@ final class MainAreaViewController: NSViewController {
         if let existing = terminalViews[tabID] {
             return existing
         }
-        let terminalView = TerminalTabContentView(tabID: tabID)
+        let terminalView = TerminalTabContentView(tabID: tabID, persistentTerminals: persistentTerminals)
+        terminalView.onLeafSnapshotChanged = { [weak self] tabID, leafID, snapshot in
+            self?.onTerminalLeafSnapshotChanged?(tabID, leafID, snapshot)
+        }
+        terminalView.onLeafConnected = { [weak self] tabID, leafID in
+            self?.onTerminalLeafConnected?(tabID, leafID)
+        }
+        terminalView.onSplitRootChanged = { [weak self] tabID, tree in
+            self?.onTerminalSplitRootChanged?(tabID, tree)
+        }
         terminalView.onTitleChanged = { [weak self] tID, title in
             self?.onTerminalTitleChanged?(tID, title)
         }
@@ -857,6 +928,10 @@ final class MainAreaViewController: NSViewController {
         }
         terminalViews[tabID] = terminalView
         return terminalView
+    }
+
+    func hasHostsForAllLeaves(tabID: UUID) -> Bool {
+        terminalViews[tabID]?.hasHostsForAllLeaves == true
     }
 }
 

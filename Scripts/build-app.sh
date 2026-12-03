@@ -10,6 +10,7 @@ INSTALL=1
 INSTALL_EXPLICIT=0
 OUT_DIR="$REPO_ROOT/dist"
 USE_XCODEBUILD="${HAMMERTIME_USE_XCODEBUILD:-auto}"
+INSTALL_DIR="${HAMMERTIME_INSTALL_DIR:-/Applications}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -47,8 +48,13 @@ while [[ $# -gt 0 ]]; do
             OUT_DIR="$2"
             shift 2
             ;;
+        --install-dir)
+            [[ $# -ge 2 ]] || { echo "error: --install-dir requires a directory" >&2; exit 1; }
+            INSTALL_DIR="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $(basename "$0") [--debug|--release] [--dev] [--install|--no-install] [--xcodebuild] [--out <dir>]"
+            echo "Usage: $(basename "$0") [--debug|--release] [--dev] [--install|--no-install] [--xcodebuild] [--out <dir>] [--install-dir <dir>]"
             exit 0
             ;;
         *)
@@ -119,17 +125,26 @@ else
     APP_NAME="Hammertime.app"
 fi
 
-APP_BUNDLE="$OUT_DIR/$APP_NAME"
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+FINAL_BUNDLE="$OUT_DIR/$APP_NAME"
+STAGING_DIR="$(mktemp -d "$OUT_DIR/.hammertime-build.XXXXXX")"
+APP_BUNDLE="$STAGING_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_DIR/HammertimeApp" "$MACOS_DIR/HammertimeApp"
 cp "$BIN_DIR/hammer" "$MACOS_DIR/hammer"
 cp "$REPO_ROOT/Packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
+BUILD_NUMBER="${HAMMERTIME_BUILD_NUMBER:-$(date -u +%Y%m%d%H%M%S)}"
+[[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || { echo "error: build number must be numeric" >&2; exit 1; }
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$CONTENTS_DIR/Info.plist"
+if [[ -n "${HAMMERTIME_VERSION:-}" ]]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $HAMMERTIME_VERSION" "$CONTENTS_DIR/Info.plist"
+fi
 if [[ "$DEV" -eq 1 ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier dev.hammertime.app.dev" "$CONTENTS_DIR/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Hammertime Dev" "$CONTENTS_DIR/Info.plist"
@@ -142,6 +157,14 @@ for bundle in "$BIN_DIR"/*.bundle; do
     cp -R "$bundle" "$RESOURCES_DIR/"
 done
 shopt -u nullglob
+
+RUNTIME_DIR="$REPO_ROOT/.build/terminal-runtime-stock/runtime"
+if [[ ! -x "$RUNTIME_DIR/bin/tmux" ]]; then
+    "$SCRIPT_DIR/build-terminal-runtime.sh" "$REPO_ROOT/.build/terminal-runtime-stock"
+fi
+[[ "$("$RUNTIME_DIR/bin/tmux" -V)" == "tmux 3.8" ]] || { echo "error: unexpected terminal runtime" >&2; exit 1; }
+codesign --verify --strict "$RUNTIME_DIR/bin/tmux"
+ditto "$RUNTIME_DIR" "$RESOURCES_DIR/TerminalRuntime"
 
 if [[ ! -d "$RESOURCES_DIR/Hammertime_HammertimeApp.bundle" ]]; then
     echo "error: expected resource bundle Hammertime_HammertimeApp.bundle not found in $RESOURCES_DIR" >&2
@@ -167,12 +190,33 @@ fi
 
 chmod -R u+w "$APP_BUNDLE"
 xattr -cr "$APP_BUNDLE"
-codesign --force --deep --sign - "$APP_BUNDLE"
+SIGN_IDENTITY="${HAMMERTIME_SIGN_IDENTITY:--}"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    codesign --force --sign - "$MACOS_DIR/HammertimeApp" "$MACOS_DIR/hammer"
+    codesign --force --sign - "$APP_BUNDLE"
+else
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$RESOURCES_DIR/TerminalRuntime/lib/libjemalloc.2.dylib"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$RESOURCES_DIR/TerminalRuntime/bin/tmux"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$MACOS_DIR/hammer" "$MACOS_DIR/HammertimeApp"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
+fi
+codesign --verify --deep --strict "$APP_BUNDLE"
+set +e
+"$MACOS_DIR/hammer" bundle-in-use "$FINAL_BUNDLE"
+IN_USE=$?
+set -e
+if [[ "$IN_USE" -eq 0 ]]; then
+    "$MACOS_DIR/hammer" update --bundle "$APP_BUNDLE" --target "$FINAL_BUNDLE" --store "$REPO_ROOT/.build/bundle-output-state"
+    APP_BUNDLE="$FINAL_BUNDLE"
+elif [[ "$IN_USE" -eq 1 ]]; then
+    echo "Output app is running; prepared candidate: $APP_BUNDLE"
+else
+    echo "error: cannot determine whether output app is running; candidate preserved: $APP_BUNDLE" >&2
+    exit 1
+fi
 echo "Built $APP_BUNDLE"
 
 if [[ "$INSTALL" -eq 1 ]]; then
-    rm -rf "/Applications/$APP_NAME"
-    ditto "$APP_BUNDLE" "/Applications/$APP_NAME"
-    touch "/Applications/$APP_NAME"
-    echo "Installed /Applications/$APP_NAME"
+    mkdir -p "$INSTALL_DIR"
+    "$APP_BUNDLE/Contents/MacOS/hammer" update --bundle "$APP_BUNDLE" --target "$INSTALL_DIR/$APP_NAME"
 fi

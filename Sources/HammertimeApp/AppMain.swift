@@ -19,7 +19,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
     static let isIsolatedDevStorage: Bool = {
         guard isDevMode else { return false }
-        if CommandLine.arguments.contains("--isolated-dev") {
+        if CommandLine.arguments.contains("--isolated-dev") || CommandLine.arguments.contains("--update-store") {
             return true
         }
         if let env = ProcessInfo.processInfo.environment["HAMMERTIME_DEV_ISOLATED"]?
@@ -32,6 +32,10 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }()
 
     static let storageBaseDirectory: URL = {
+        if let index = CommandLine.arguments.firstIndex(of: "--update-store"),
+           CommandLine.arguments.indices.contains(index + 1), CommandLine.arguments[index + 1].hasPrefix("/") {
+            return URL(fileURLWithPath: CommandLine.arguments[index + 1], isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
         let folder = isIsolatedDevStorage ? "Hammertime-Dev" : "Hammertime"
@@ -56,6 +60,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     private var pendingOpenURLs: [URL] = []
     private var hasFinishedLaunching = false
     private var isTerminating = false
+    private var terminationTask: Task<Void, Never>?
     private var hasSavedSessionForTermination = false
     private var pendingSessionSaveWorkItem: DispatchWorkItem?
     private var themeMenu: NSMenu?
@@ -64,6 +69,9 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
     private var globalConfig: HammertimeConfig = HammertimeConfigLoader.load()
     private var controlServer: ControlSocketServer?
+    private var updateServer: ControlSocketServer?
+    private lazy var updateCoordinator = AppUpdateCoordinator(baseDirectory: Self.storageBaseDirectory)
+    private var routeDeliveries: [UUID: Task<ControlResponse, Never>] = [:]
     private let notificationManager = AgentNotificationManager()
     private var onboardingController: OnboardingSheetController?
     private var keymapsController: KeymapsWindowController?
@@ -99,7 +107,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if !Self.isIsolatedDevStorage {
+        if !Self.isIsolatedDevStorage && !CommandLine.arguments.contains("--update-store") {
             _ = try? DevReleaseStoreMigrator.migrateIfNeeded(
                 sharedBaseDirectory: Self.storageBaseDirectory,
                 legacyDevBaseDirectory: Self.legacyDevBaseDirectory
@@ -111,6 +119,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         NSApp.mainMenu = makeMainMenu()
         applyKeybindingsToApp()
         syncAgentControlServer()
+        startUpdateServer()
         refreshInstalledHooksIfNeeded()
 
         appDidBecomeActiveObserver = NotificationCenter.default.addObserver(
@@ -121,6 +130,49 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             Task { @MainActor [weak self] in
                 self?.handleApplicationDidBecomeActive()
             }
+        }
+
+        Task { await finishLaunchingAfterUpdateCheck() }
+    }
+
+    private func finishLaunchingAfterUpdateCheck() async {
+        if let transactionID = restorationTransactionID {
+            await restoreUpdate(transactionID)
+            return
+        }
+        do {
+            let store = updateCoordinator.store
+            let path = Bundle.main.bundleURL.resolvingSymlinksInPath().path
+            let pending = try await Task.detached { try store.unfinishedTransactions().filter { $0.targetPath == path } }.value
+            if let value = pending.first {
+                updateCoordinator.preserveInterruptedWork()
+                let alert = NSAlert()
+                alert.messageText = "Обновление не завершено"
+                alert.informativeText = "Снимок документов и терминалы сохранены. Завершите это окно и запустите восстановление:\n"
+                    + "hammer recover-update --transaction \(value.id.uuidString) --store "
+                    + PluginActionService.shellQuote(Self.storageBaseDirectory.path)
+                alert.addButton(withTitle: "Выйти")
+                alert.runModal()
+                NSApp.terminate(nil)
+                return
+            }
+            let bundleID = try PersistentTerminalController.shared.owner.bundleID
+            if let checkpoint = try await Task.detached(operation: { try store.loadForReopen(bundleID: bundleID) }).value {
+                do {
+                    try updateCoordinator.beginRestoration()
+                    try await restoreWork(checkpoint, afterQuit: true)
+                } catch { await showRestorationError(error, transactionID: nil) }
+                return
+            }
+        } catch {
+            updateCoordinator.preserveInterruptedWork()
+            let alert = NSAlert()
+            alert.messageText = "Не удалось открыть сохранённую работу"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "Выйти")
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
         }
 
         if let saved = projectStore.loadMultiWindow(), !saved.windows.isEmpty {
@@ -175,7 +227,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty, !updateCoordinator.isSwitching else { return }
         if hasFinishedLaunching {
             let controller = ensureActiveWindowController()
             controller.openDroppedURLs(urls)
@@ -199,9 +251,14 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     private func parseCLIURLs() -> [URL] {
+        if restorationTransactionID != nil { return [] }
         let fileManager = FileManager.default
         let currentDirectoryURL = URL(fileURLWithPath: fileManager.currentDirectoryPath, isDirectory: true)
-        return CommandLine.arguments.dropFirst().compactMap { argument in
+        var arguments = CommandLine.arguments.dropFirst()
+        if let index = arguments.firstIndex(of: "--update-store"), arguments.indices.contains(index + 1) {
+            arguments.removeSubrange(index...(index + 1))
+        }
+        return arguments.compactMap { argument in
             guard !argument.isEmpty, !argument.hasPrefix("-") else { return nil }
             let expanded = (argument as NSString).expandingTildeInPath
             let candidateURL = expanded.hasPrefix("/")
@@ -232,54 +289,40 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !windowControllers.isEmpty else {
+        if updateCoordinator.waitingForTermination || updateCoordinator.preservesSessionsOnQuit {
+            isTerminating = true
+            hasSavedSessionForTermination = true
             return .terminateNow
         }
-
-        func cancelTermination() -> NSApplication.TerminateReply {
-            for controller in windowControllers {
-                controller.hasConfirmedTermination = false
-            }
-            return .terminateCancel
-        }
-
-        if windowControllers.count == 1 {
-            guard windowControllers[0].confirmTermination(promptIfClean: true) else {
-                return cancelTermination()
-            }
-        } else {
-            var promptedAny = false
-            for controller in windowControllers where controller.hasDirtyFiles {
-                promptedAny = true
-                controller.window?.makeKeyAndOrderFront(nil)
-                guard controller.confirmTermination(promptIfClean: false) else {
-                    return cancelTermination()
-                }
-            }
-            if !promptedAny {
+        if terminationTask != nil { return .terminateLater }
+        if updateCoordinator.isSwitching { return .terminateCancel }
+        if isTerminating { return .terminateNow }
+        guard !windowControllers.isEmpty else { return .terminateNow }
+        terminationTask = Task { [weak self] in
+            guard let self else { sender.reply(toApplicationShouldTerminate: false); return }
+            do {
+                try await self.updateCoordinator.prepareForQuit(windows: self.windowControllers,
+                    activeWindowID: self.activeWindowController?.windowID)
+                self.isTerminating = true
+                self.hasSavedSessionForTermination = true
+                self.terminationTask = nil
+                sender.reply(toApplicationShouldTerminate: true)
+            } catch {
+                self.terminationTask = nil
+                sender.reply(toApplicationShouldTerminate: false)
+                NSLog("Hammertime Quit checkpoint: %@", error.localizedDescription)
                 let alert = NSAlert()
-                alert.messageText = "Quit Hammertime?"
-                alert.informativeText = "Are you sure you want to quit Hammertime? You have \(windowControllers.count) open windows."
-                alert.addButton(withTitle: "Quit")
-                alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-                alert.hideAppIcon()
-                guard alert.runModal() == .alertFirstButtonReturn else {
-                    return cancelTermination()
-                }
+                alert.messageText = "Не удалось сохранить работу перед выходом"
+                alert.informativeText = error.localizedDescription
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
             }
         }
-
-        isTerminating = true
-        for controller in windowControllers {
-            controller.isTerminating = true
-            controller.saveStateImmediately()
-        }
-        saveMultiWindowSession()
-        hasSavedSessionForTermination = true
-        return .terminateNow
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updateServer?.stop()
         pendingSessionSaveWorkItem?.cancel()
         pendingSessionSaveWorkItem = nil
         pendingManifestWorkItem?.cancel()
@@ -348,19 +391,39 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         if lastPublishedTerminals == terminals { return }
         lastPublishedTerminals = terminals
 
-        let manifest = LiveInstanceManifest(
+        let manifest = makeLiveInstanceManifest()
+        let registry = liveInstanceRegistry
+        Task.detached(priority: .utility) { try? registry.publish(manifest) }
+    }
+
+    private func makeLiveInstanceManifest() -> LiveInstanceManifest {
+        LiveInstanceManifest(
             pid: getpid(),
             uid: UInt32(geteuid()),
             appDisplayName: Self.isDevMode ? "Hammertime Dev" : "Hammertime",
             bundleIdentifier: Bundle.main.bundleIdentifier,
             isDevMode: Self.isDevMode,
             updatedAt: Date(),
-            terminals: terminals
+            terminals: windowControllers.flatMap { $0.buildPublishedLiveTerminals() },
+            instanceID: PersistentTerminalController.shared.instanceID,
+            processIdentity: PersistentTerminalController.shared.processIdentity,
+            persistentTerminalProtocol: 1,
+            bundlePath: Bundle.main.bundleURL.resolvingSymlinksInPath().path,
+            updateSocketPath: updateServer?.socketURL.path,
+            updateProtocol: updateServer == nil ? nil : 1
         )
-        let registry = liveInstanceRegistry
-        Task.detached(priority: .utility) {
-            try? registry.publish(manifest)
-        }
+    }
+
+    private func publishUpdateCapabilities() async throws {
+        let manifest = makeLiveInstanceManifest(), registry = liveInstanceRegistry
+        try await Task.detached {
+            try registry.publish(manifest)
+            guard registry.readPeerManifests(excludingPID: 0, pruneStale: false).contains(where: {
+                $0.processIdentity == manifest.processIdentity && $0.bundlePath == manifest.bundlePath
+                    && $0.updateProtocol == 1 && $0.updateSocketPath == manifest.updateSocketPath
+            }) else { throw PersistentTerminalError.io("Не удалось подтвердить адрес обновления нового GUI.") }
+        }.value
+        lastPublishedTerminals = manifest.terminals
     }
 
     // MARK: - Window Management
@@ -449,7 +512,8 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         windowID: UUID,
         project: HammertimeProject,
         initialFrame: WindowFrame?,
-        cascadeFrom: NSWindow?
+        cascadeFrom: NSWindow?,
+        updateCheckpoint: UpdateWindowCheckpoint? = nil
     ) -> MainWindowController {
         let controller = MainWindowController(
             windowID: windowID,
@@ -467,7 +531,8 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
                 Task { @MainActor [weak self] in
                     self?.recordGitCommandLog(entry)
                 }
-            }
+            },
+            updateCheckpoint: updateCheckpoint
         )
         controller.onLiveTerminalsChanged = { [weak self] in
             self?.scheduleLiveManifestPublish(immediate: false)
@@ -571,6 +636,109 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
     // MARK: - App-level Agent Control & Notifications
 
+    private var restorationTransactionID: UUID? {
+        if let index = CommandLine.arguments.firstIndex(of: "--restore-update"),
+           CommandLine.arguments.indices.contains(index + 1) {
+            return UUID(uuidString: CommandLine.arguments[index + 1])
+        }
+        return nil
+    }
+
+    private func startUpdateServer() {
+        guard updateServer == nil, let identity = PersistentTerminalController.shared.processIdentity else { return }
+        let parent = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ht-update-\(geteuid())")
+        let url = parent.appendingPathComponent("\(identity.pid)-\(identity.startSeconds).sock")
+        let server = ControlSocketServer(socketURL: url, symlinkURL: nil) { [weak self] request in
+            guard case .prepareUpdate(let id) = request, let self else { return .failure("Unsupported update request") }
+            return await self.prepareUpdate(id)
+        }
+        do { try server.start(); updateServer = server }
+        catch { NSLog("Hammertime update socket: %@", error.localizedDescription) }
+    }
+
+    private func prepareUpdate(_ id: UUID) async -> ControlResponse {
+        do {
+            try await updateCoordinator.prepare(transactionID: id, windows: windowControllers,
+                activeWindowID: activeWindowController?.windowID, drainEvents: { [weak self] in
+                    for task in self?.routeDeliveries.values.map({ $0 }) ?? [] { _ = await task.value }
+                })
+            // Return the CLI response before the GUI closes its sockets.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+            return .success
+        } catch { return .failure(error.localizedDescription) }
+    }
+
+    func focusPersistentTerminal(_ reference: PersistentTerminalReference, openInSplit: Bool) -> Bool {
+        for controller in windowControllers {
+            if controller.focusPersistentTerminal(reference, openInSplit: openInSplit) { return true }
+        }
+        return false
+    }
+
+    private func restoreUpdate(_ id: UUID) async {
+        do {
+            if let index = CommandLine.arguments.firstIndex(of: "--update-store"),
+               CommandLine.arguments.indices.contains(index + 1) {
+                let expected = URL(fileURLWithPath: CommandLine.arguments[index + 1]).resolvingSymlinksInPath()
+                guard expected == Self.storageBaseDirectory.resolvingSymlinksInPath() else { throw PersistentTerminalError.unsafePath(expected.path) }
+            }
+            let checkpoint = try await updateCoordinator.loadRestoration(transactionID: id)
+            try await restoreWork(checkpoint, afterQuit: false)
+        } catch { await showRestorationError(error, transactionID: id) }
+    }
+
+    private func restoreWork(_ checkpoint: UpdateCheckpoint, afterQuit: Bool) async throws {
+        let handled = try await PersistentTerminalController.shared.restoreCheckpoint(checkpoint, socketPath: controlServer?.socketURL.path)
+        for snapshot in checkpoint.windows {
+            let store = projectStore
+            let project = try await Task.detached {
+                HammertimeProject.restoringCheckpoint(snapshot.project, over: try store.loadProjectForUpdate(id: snapshot.project.id))
+            }.value
+            let controller = makeWindowController(windowID: snapshot.window.id, project: project,
+                initialFrame: snapshot.window.frame, cascadeFrom: nil, updateCheckpoint: snapshot)
+            controller.showWindow(nil)
+        }
+        syncAgentControlServer()
+        let routeStore = PersistentTerminalController.shared.store
+        let routeOwner = try PersistentTerminalController.shared.owner
+        let restoredSocket = controlServer?.socketURL.path
+        try await Task.detached {
+            for terminal in checkpoint.terminals {
+                let ref = terminal.reference
+                if try routeStore.record(for: ref)?.owner == routeOwner, try routeStore.hasControlRoute(for: ref) {
+                    try routeStore.publishRoute(for: ref, owner: routeOwner, socketPath: restoredSocket)
+                }
+            }
+        }.value
+        hasFinishedLaunching = true
+        lastActiveWindowController = windowControllers.first { $0.windowID == checkpoint.activeWindowID } ?? windowControllers.first
+        lastActiveWindowController?.window?.makeKeyAndOrderFront(nil)
+        applyAppTheme(currentTheme, force: true)
+        observeSystemAppearanceChanges()
+        scheduleLiveManifestPublish(immediate: true)
+        for terminal in checkpoint.terminals {
+            _ = await deliverControlRoute(routeID: terminal.reference.generationID, namespaceID: terminal.reference.namespaceID)
+        }
+        try await publishUpdateCapabilities()
+        try await updateCoordinator.confirmReady(checkpoint, handled: handled, windows: windowControllers, afterQuit: afterQuit)
+        saveMultiWindowSession()
+        if afterQuit {
+            let launchURLs = pendingOpenURLs + parseCLIURLs()
+            pendingOpenURLs.removeAll()
+            if !launchURLs.isEmpty { ensureActiveWindowController().openDroppedURLs(launchURLs) }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func showRestorationError(_ error: any Error, transactionID: UUID?) async {
+        await updateCoordinator.recordRestorationFailure(transactionID, error: error)
+        let alert = NSAlert()
+        alert.messageText = "Не удалось восстановить работу"
+        alert.informativeText = error.localizedDescription + "\nСнимок несохранённых документов и живые терминалы сохранены."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
     private var isAgentControlEnabled: Bool {
         globalConfig.enableAgentControl || windowControllers.contains(where: \.isAgentControlEnabled)
     }
@@ -594,7 +762,11 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             symlinkURL = ControlSocketPath.symlinkURL()
         }
         let server = ControlSocketServer(socketURL: socketURL, symlinkURL: symlinkURL) { [weak self] request in
-            await MainActor.run {
+            if case .routeEvents(let routeID, let namespaceID) = request {
+                guard let self else { return ControlResponse.failure("app shutting down") }
+                return await self.deliverControlRoute(routeID: routeID, namespaceID: namespaceID)
+            }
+            return await MainActor.run {
                 guard let self else {
                     return ControlResponse.failure("app shutting down")
                 }
@@ -628,8 +800,49 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         activeWindowController?.window?.makeKeyAndOrderFront(nil)
     }
 
+    private func deliverControlRoute(routeID: UUID, namespaceID: UUID) async -> ControlResponse {
+        while let current = routeDeliveries[routeID] { _ = await current.value }
+        let task = Task { [weak self] () -> ControlResponse in
+            guard let self else { return .failure("app shutting down") }
+            defer { self.routeDeliveries.removeValue(forKey: routeID) }
+            let store = PersistentTerminalController.shared.store
+            do {
+                let owner = try PersistentTerminalController.shared.owner
+                for _ in 0..<8 {
+                    let route = try await Task.detached { try store.controlRoute(id: routeID, namespaceID: namespaceID) }.value
+                    guard route.owner == owner, route.phase == .active,
+                          let window = self.windowControllers.first(where: { $0.containsTerminalSession(id: route.reference.leafID) }) else {
+                        return .failure("terminal is not ready")
+                    }
+                    if route.incomplete { window.noteIncompleteControlEvents(sessionID: route.reference.leafID) }
+                    if route.pending.isEmpty && !route.deliveryInProgress { return .success }
+                    let delivery = try await Task.detached {
+                        try store.beginControlDelivery(routeID: routeID, namespaceID: namespaceID, owner: owner)
+                    }.value
+                    var complete = true
+                    for entry in delivery.pending {
+                        if !window.handleControlEvent(entry.event) { complete = false }
+                    }
+                    if delivery.incomplete || delivery.deliveryInProgress || !complete {
+                        window.noteIncompleteControlEvents(sessionID: route.reference.leafID)
+                    }
+                    let delivered = complete
+                    try await Task.detached {
+                        try store.finishControlDelivery(routeID: routeID, namespaceID: namespaceID, owner: owner, complete: delivered)
+                    }.value
+                }
+                return .failure("more events pending")
+            } catch { return .failure(error.localizedDescription) }
+        }
+        routeDeliveries[routeID] = task
+        return await task.value
+    }
+
     private func handleControlRequest(_ request: ControlRequest) -> ControlResponse {
+        guard !updateCoordinator.isSwitching else { return .failure("Интерфейс переключается на новую сборку. Повторите команду после подключения.") }
         switch request {
+        case .routeEvents, .prepareUpdate:
+            return .failure("route delivery requires asynchronous handler")
         case .event(let event):
             if let sessionID = event.sessionID {
                 if let owner = windowControllers.first(where: { $0.containsTerminalSession(id: sessionID) }),
@@ -1762,6 +1975,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if updateCoordinator.isSwitching { return false }
         if menuItem.action == #selector(sendSelectionToAgent(_:)) {
             return activeWindowController?.canSendSelectionToAgent ?? false
         }
@@ -1887,6 +2101,8 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let windowID: UUID
     var isTerminating = false
+    private var windowClosePending = false
+    private var closingTerminalTabs: Set<UUID> = []
 
     var onDidBecomeKey: ((MainWindowController) -> Void)?
     var onWillClose: ((MainWindowController) -> Void)?
@@ -1927,7 +2143,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var cachedProjects: [HammertimeProject]?
     private var quickOpenIndexTask: Task<Void, Never>?
     private var hasFinishedInit = false
-    var hasConfirmedTermination = false
 
     private var fileWatchers: [UUID: FileWatcher] = [:]
     private var gitStatuses: [UUID: GitRepositoryStatus] = [:]
@@ -1942,7 +2157,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var diffCache: [UUID: (diff: GitFileDiff?, isUntracked: Bool)] = [:]
     private var formattingTabIDs: Set<UUID> = []
     private var pendingSaveTabIDs: Set<UUID> = []
-    private var temporaryHookSettingsURLs: [URL] = []
+    private var backgroundPluginCount = 0
+    private var gitMutationCount = 0
+    private var updatePrepared = false
 
     private var rootController: RootContainerViewController?
     private let shellToolbar = MainShellToolbarView()
@@ -2009,10 +2226,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         appState.activeWorkspace?.rootURL
     }
 
-    var hasDirtyFiles: Bool {
-        !dirtyFileTabs().isEmpty
-    }
-
     init(
         windowID: UUID = UUID(),
         projectStore: HammertimeProjectStore = HammertimeProjectStore(),
@@ -2022,7 +2235,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         cascadeFrom: NSWindow? = nil,
         globalConfig: HammertimeConfig = HammertimeConfigLoader.load(),
         controlSocketPathProvider: (() -> String?)? = nil,
-        onGitCommandExecuted: (@Sendable (GitCommandLogEntry) -> Void)? = nil
+        onGitCommandExecuted: (@Sendable (GitCommandLogEntry) -> Void)? = nil,
+        updateCheckpoint: UpdateWindowCheckpoint? = nil
     ) {
         self.windowID = windowID
         self.projectStore = projectStore
@@ -2059,6 +2273,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         super.init(window: window)
         window.delegate = self
 
+        if let checkpoint = updateCheckpoint {
+            let placeholders = Set(appState.allTerminalWorks().flatMap { $0.session.splitRoot.leafSessionIDs })
+            mainAreaController.prepareRestoredEditors(checkpoint.editors, placeholderLeafIDs: placeholders)
+            for buffer in checkpoint.editors where buffer.dirtyText != nil {
+                for index in appState.workspaces.indices {
+                    _ = appState.workspaces[index].mainPaneRoot.updateTab(id: buffer.tabID) { $0.isDirty = true }
+                }
+            }
+            mainAreaController.onRestoredEditorConflict = { [weak self] tabID, conflict in
+                guard let self else { return }
+                for index in self.appState.workspaces.indices {
+                    _ = self.appState.workspaces[index].mainPaneRoot.updateTab(id: tabID) { $0.hasExternalUpdate = conflict }
+                }
+            }
+        }
+
         setupLayout()
         leftController.applySectionHeightRatios(sectionHeightRatios)
         applyInitialFrame(initialFrame, cascadeFrom: cascadeFrom, defaultSize: defaultSize)
@@ -2069,8 +2299,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         startWatchersAndRefreshWorkspaces()
         hasFinishedInit = true
         syncUI()
-        if activeConfig.sessionRestoreMode == .auto {
+        if updateCheckpoint == nil, activeConfig.sessionRestoreMode == .auto {
             restoreAllPendingTerminals()
+        }
+        if let checkpoint = updateCheckpoint {
+            mainHostController.setDockMode(GitLogDockMode(rawValue: checkpoint.gitLogMode) ?? .collapsed)
+            mainHostController.setRightStageVisible(checkpoint.rightStageVisible)
+            if let tabID = checkpoint.focusedTabID, let leafID = checkpoint.focusedLeafID {
+                mainAreaController.requestTerminalFocus(tabID: tabID, leafID: leafID)
+            }
         }
         startSessionRadarPolling()
     }
@@ -2145,10 +2382,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if updatePrepared { return false }
         if isTerminating {
             return true
         }
-        return confirmClose()
+        guard !windowClosePending, confirmClose() else { return false }
+        windowClosePending = true
+        let tabs = Set(appState.allTerminalWorks().map(\.tabID))
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.windowClosePending = false }
+            do {
+                try await PersistentTerminalController.shared.terminate(tabIDs: tabs)
+                sender.close()
+            } catch { self.showTerminalCloseError(error) }
+        }
+        return false
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -2221,57 +2470,67 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    func confirmTermination(promptIfClean: Bool = true) -> Bool {
-        if hasConfirmedTermination {
-            return true
-        }
-
-        let dirtyTabs = dirtyFileTabs()
-        if dirtyTabs.isEmpty && !promptIfClean {
-            hasConfirmedTermination = true
-            saveStateImmediately()
-            return true
-        }
-
-        let alert = NSAlert()
-        alert.messageText = "Quit Hammertime?"
-
-        if dirtyTabs.isEmpty {
-            alert.informativeText = "Are you sure you want to quit Hammertime?"
-            alert.addButton(withTitle: "Quit")
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            alert.hideAppIcon()
-
-            guard alert.runModal() == .alertFirstButtonReturn else {
-                return false
-            }
-        } else {
-            let fileWord = dirtyTabs.count == 1 ? "file" : "files"
-            alert.informativeText = "You have \(dirtyTabs.count) unsaved \(fileWord). Do you want to save your changes before quitting?"
-            alert.addButton(withTitle: "Save & Quit")
-            alert.addButton(withTitle: "Don't Save")
-            alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-            alert.hideAppIcon()
-
-            switch alert.runModal() {
-            case .alertFirstButtonReturn:
-                guard saveDirtyTabs(dirtyTabs) else {
-                    return false
-                }
-            case .alertSecondButtonReturn:
-                break
-            default:
-                return false
-            }
-        }
-
-        hasConfirmedTermination = true
-        saveStateImmediately()
-        return true
-    }
-
     func saveStateImmediately() {
         saveCurrentProjectNow(force: true)
+    }
+
+    func prepareForAppUpdate() async throws {
+        guard !updatePrepared, !windowClosePending, closingTerminalTabs.isEmpty,
+              !mainAreaController.hasUnprotectedTerminal,
+              formattingTabIDs.isEmpty, pendingSaveTabIDs.isEmpty,
+              backgroundPluginCount == 0, gitMutationCount == 0, busyGitRemoteWorkspaces.isEmpty else {
+            throw PersistentTerminalError.unavailable("Обновление отложено: выполняется Git, formatter, действие плагина или закрытие вкладки.")
+        }
+        updatePrepared = true
+        do { try await gitService.prepareForAppUpdate() }
+        catch { updatePrepared = false; throw error }
+        pendingSaveWorkItem?.cancel()
+        pendingCoalescedSyncWorkItem?.cancel()
+        radarTimer?.invalidate()
+        radarScanTask?.cancel()
+        for watcher in fileWatchers.values { watcher.stop() }
+        fileWatchers.removeAll()
+    }
+
+    func cancelAppUpdatePreparation() async {
+        await gitService.cancelAppUpdatePreparation()
+        isTerminating = false
+        updatePrepared = false
+        startWatchersAndRefreshWorkspaces()
+        startSessionRadarPolling()
+        syncUI()
+    }
+
+    var mountedTerminalReferences: [PersistentTerminalReference] { mainAreaController.mountedTerminalReferences }
+    #if DEBUG
+    var attachmentDiagnostics: String { mainAreaController.attachmentDiagnostics }
+    #endif
+
+    func beginUpdateDetach() {
+        isTerminating = true
+        mainAreaController.tearDownAll()
+    }
+
+    func restoreBuffersAfterCancelledUpdate(_ snapshot: UpdateWindowCheckpoint) {
+        mainAreaController.prepareRestoredEditors(snapshot.editors, placeholderLeafIDs: snapshot.placeholderLeafIDs)
+    }
+
+    func captureUpdateWindow(liveReferences: Set<PersistentTerminalReference>) throws -> UpdateWindowCheckpoint {
+        let project = HammertimeProject.snapshot(id: currentProject.id, name: currentProject.name, appState: appState,
+            sectionHeightRatios: sectionHeightRatios, storeRevision: lastSyncedProjectRevision)
+        let editors = try mainAreaController.captureUpdateEditors(dirtyTabIDs: Set(dirtyFileTabs().map(\.tabID)))
+        let placeholders = Set(appState.allTerminalWorks().flatMap { item in
+            item.session.splitRoot.leafSessionIDs.filter { leafID in
+                guard let ref = item.session.persistentReferences[leafID] else { return true }
+                return !liveReferences.contains(ref)
+            }
+        })
+        let tab = appState.activeWorkspace?.activeTab
+        let leaf: UUID? = { if case .terminal(let session) = tab?.kind { return session.focusedLeafID }; return nil }()
+        return UpdateWindowCheckpoint(window: WindowSnapshot(id: windowID, projectID: project.id, frame: currentWindowFrame),
+            project: project, editors: editors, focusedTabID: tab?.id, focusedLeafID: leaf,
+            placeholderLeafIDs: placeholders, gitLogMode: mainHostController.dockMode.rawValue,
+            rightStageVisible: mainHostController.isRightStageOpen)
     }
 
     func shutdownServices() {
@@ -2289,12 +2548,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         fileWatchers.removeAll()
         mainAreaController.tearDownAll()
-
-        let fm = FileManager.default
-        for url in temporaryHookSettingsURLs {
-            try? fm.removeItem(at: url)
-        }
-        temporaryHookSettingsURLs.removeAll()
     }
 
     var isAgentControlEnabled: Bool {
@@ -2309,6 +2562,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func containsTerminalSession(id sessionID: UUID) -> Bool {
         appState.workspaceID(forSessionID: sessionID) != nil
+    }
+
+    func noteIncompleteControlEvents(sessionID: UUID) {
+        for work in appState.allTerminalWorks() where work.session.splitRoot.leafSessionIDs.contains(sessionID) {
+            updateTabAcrossWorkspaces(tabID: work.tabID) { context in
+                context.updateTerminalSessionIfChanged(tabID: work.tabID) { session in
+                    session.agentState.attentionReason = "Часть событий не доставлена. Проверьте состояние в терминале."
+                    session.agentState.status = .needsInput
+                }
+            }
+        }
+        scheduleSyncUI()
+        refreshSessionRadar(force: true)
     }
 
     func containsWorkspace(id workspaceID: UUID) -> Bool {
@@ -2369,25 +2635,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
 
         return env
-    }
-
-    private func writeClaudeHookSettings(sessionID: UUID, hammerPath: String) -> URL? {
-        guard let data = try? ClaudeHooksConfig.settingsJSONData(
-            hammerExecutablePath: hammerPath,
-            sessionID: sessionID,
-            socketPath: activeControlSocketPath()
-        ) else {
-            return nil
-        }
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hammertime-claude-hooks-\(sessionID.uuidString).json", isDirectory: false)
-        do {
-            try data.write(to: url, options: .atomic)
-            temporaryHookSettingsURLs.append(url)
-            return url
-        } catch {
-            return nil
-        }
     }
 
     func handleControlEvent(_ event: ControlAgentEvent) -> Bool {
@@ -2543,6 +2790,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         appState.workspaces[workspaceIndex].agentTracker.clearAgentTouch(for: fileURL)
         try content.write(to: fileURL, atomically: true, encoding: .utf8)
         appState.workspaces[workspaceIndex].markTabDirty(id: tabID, isDirty: false)
+        mainAreaController.didSaveBuffer(for: tabID, text: content)
     }
 
     private var activeConfig: HammertimeConfig {
@@ -2771,6 +3019,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func refreshSessionRadar(force: Bool) {
+        guard !updatePrepared else { return }
         guard force || NSApp.isActive || sessionRadarHUDController.isVisible else { return }
         if !force, inFlightRadarGeneration != nil { return }
 
@@ -2809,7 +3058,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 liveCwdByTabID[work.tabID] = liveCwd
             }
             let inferredAgent = Self.inferInternalAgentKind(for: work.session)
-            internalTerminals.append(
+            for leafID in work.session.splitRoot.leafSessionIDs {
+                let leaf = work.session.leafSnapshots[leafID]
+                let reference = leaf?.persistentReference
+                let leafCwd = leaf.map { URL(fileURLWithPath: $0.workingDirectoryPath) } ?? cwd
+                let leafAgent = leaf?.agentKind ?? (leafID == work.session.id ? inferredAgent : .genericCLI)
+                internalTerminals.append(
                 RadarInternalTerminalSnapshot(
                     workspaceID: work.workspaceID,
                     workspaceName: work.workspaceName,
@@ -2817,24 +3071,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     title: presentation.primaryTitle,
                     statusText: presentation.tickerText ?? "В фоне",
                     severity: presentation.severity,
-                    workingDirectory: cwd,
+                    workingDirectory: leafCwd,
                     branchName: branch,
-                    isFocused: isFocused,
-                    agentKind: inferredAgent,
-                    resumeSessionID: work.session.detectedResumeSessionID,
-                    lastActivityAt: work.session.agentState.updatedAt ?? work.session.lastInteractedAt ?? Date()
+                    isFocused: isFocused && (work.session.focusedLeafID ?? work.session.id) == leafID,
+                    agentKind: leafAgent,
+                    resumeSessionID: leaf?.resumeSessionID ?? (leafID == work.session.id ? work.session.detectedResumeSessionID : nil),
+                    lastActivityAt: work.session.agentState.updatedAt ?? work.session.lastInteractedAt ?? Date(),
+                    persistentReference: reference
                 )
             )
-            if work.session.pendingRestore == nil {
+            if work.session.pendingRestore == nil || reference != nil {
                 resumeCandidates.append(
                     InternalTerminalResumeCandidate(
-                        tabID: work.tabID,
-                        workingDirectory: cwd,
-                        initialCommand: work.session.initialCommand,
-                        inferredAgentKind: inferredAgent.supportsResume ? inferredAgent : work.session.detectedAgentKind,
-                        existingResumeSessionID: work.session.detectedResumeSessionID
+                        tabID: reference == nil ? work.tabID : leafID,
+                        workingDirectory: leafCwd,
+                        initialCommand: leafID == work.session.id ? work.session.initialCommand : nil,
+                        inferredAgentKind: leafAgent,
+                        existingResumeSessionID: leaf?.resumeSessionID ?? (leafID == work.session.id ? work.session.detectedResumeSessionID : nil),
+                        persistentReference: reference
                     )
                 )
+            }
             }
         }
 
@@ -2886,8 +3143,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             for tabID in tabIDs {
                 let resolved = resolvedByTabID[tabID]
                 let liveCwd = liveCwds[tabID]
-                guard resolved != nil || liveCwd != nil else { continue }
                 appState.workspaces[wsIndex].updateTerminalSession(tabID: tabID) { session in
+                    for leafID in session.splitRoot.leafSessionIDs {
+                        guard let leafResolved = resolvedByTabID[leafID], var leaf = session.leafSnapshots[leafID] else { continue }
+                        let before = leaf
+                        if let kind = leafResolved.agentKind { leaf.agentKind = kind }
+                        if let sid = leafResolved.resumeSessionID { leaf.resumeSessionID = sid }
+                        session.leafSnapshots[leafID] = leaf
+                        if before != leaf { didChange = true }
+                    }
+                    let resolved = resolved ?? resolvedByTabID[session.focusedLeafID ?? session.id]
                     guard session.pendingRestore == nil else { return }
                     if let liveCwd, session.workingDirectory != liveCwd.standardizedFileURL {
                         session.workingDirectory = liveCwd.standardizedFileURL
@@ -2915,6 +3180,29 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func handleRadarContinue(_ item: RadarSessionItem, openInSplit: Bool) {
         switch item.origin {
+        case .persistentTerminal(let reference, let owner):
+            if let owner, owner.instanceID != PersistentTerminalController.shared.instanceID,
+               owner.process.status != .gone {
+                guard owner.process.status == .alive,
+                      let app = NSRunningApplication(processIdentifier: owner.process.pid) else {
+                    showAlert(title: "Терминал занят", message: "Не удалось проверить владельца. Повторите подключение позже.")
+                    return
+                }
+                app.activate(options: [])
+                return
+            }
+            if (NSApp.delegate as? HammertimeAppDelegate)?.focusPersistentTerminal(reference, openInSplit: openInSplit) == true {
+                return
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                let availability = await PersistentTerminalController.shared.availability(reference)
+                guard availability == .available else {
+                    self.showAlert(title: "Не удалось подключиться", message: "Состояние терминала изменилось. Обновите радар и повторите подключение.")
+                    return
+                }
+                self.openPersistentRadarSession(item, reference: reference, openInSplit: openInSplit)
+            }
         case .hammertimeBackground(let workspaceID, let tabID):
             if openInSplit {
                 openTerminalInSplitMode(workspaceID: workspaceID, tabID: tabID)
@@ -2961,8 +3249,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                             try? await Task.sleep(nanoseconds: 80_000_000)
                         }
                     }
+                    let stopped = sent && !MacOSProcessScanner.isProcessAlive(pid: pid)
                     await MainActor.run { [weak self] in
-                        self?.openResumedRadarSession(item: item, openInSplit: openInSplit)
+                        if stopped {
+                            self?.openResumedRadarSession(item: item, openInSplit: openInSplit)
+                        } else {
+                            self?.showAlert(title: "Сессия ещё работает", message: "Не удалось подтвердить остановку. Новая сессия не запускалась.")
+                        }
                     }
                 }
             case .alertSecondButtonReturn:
@@ -2973,6 +3266,35 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 break
             }
         }
+    }
+
+    func focusPersistentTerminal(_ reference: PersistentTerminalReference, openInSplit: Bool) -> Bool {
+        guard let work = appState.allTerminalWorks().first(where: { $0.session.persistentReferences.values.contains(reference) }) else { return false }
+        if openInSplit { openTerminalInSplitMode(workspaceID: work.workspaceID, tabID: work.tabID) }
+        else { focusTerminalWork(workspaceID: work.workspaceID, tabID: work.tabID) }
+        mainAreaController.requestTerminalFocus(tabID: work.tabID, leafID: reference.leafID)
+        window?.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    private func openPersistentRadarSession(_ item: RadarSessionItem, reference: PersistentTerminalReference, openInSplit: Bool) {
+        if let wsID = item.matchedWorkspaceID, appState.workspaces.contains(where: { $0.id == wsID }) {
+            appState.selectWorkspace(id: wsID)
+        } else {
+            _ = openOrSelectWorkspace(resolveWorkspaceRootURL(for: item.workingDirectory), openDefaultTreeIfEmpty: false)
+        }
+        guard let workspace = appState.activeWorkspace else { return }
+        let session = TerminalSession(id: reference.leafID, title: item.title,
+            workingDirectory: item.workingDirectory, detectedAgentKind: item.agentKind,
+            detectedResumeSessionID: item.sessionID, focusedLeafID: reference.leafID,
+            leafSnapshots: [reference.leafID: TerminalLeafSnapshot(workingDirectoryPath: item.workingDirectory.path,
+                title: item.title, agentKind: item.agentKind, resumeSessionID: item.sessionID, persistentReference: reference)])
+        var tabID: UUID?
+        appState.updateActiveWorkspace { tabID = $0.openTerminal(session).id }
+        guard let tabID else { return }
+        if openInSplit { openTerminalInSplitMode(workspaceID: workspace.id, tabID: tabID) }
+        else { focusTerminalWork(workspaceID: workspace.id, tabID: tabID) }
+        scheduleProjectSave()
     }
 
     private func openResumedRadarSession(item: RadarSessionItem, openInSplit: Bool) {
@@ -3144,6 +3466,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func runPluginAction(_ action: PluginAction, context: PluginActionContextData) {
+        guard !updatePrepared else { return }
         if action.inTerminal {
             let cmd = PluginActionService.terminalCommand(for: action, context: context)
             if let workspace = appState.activeWorkspace,
@@ -3178,7 +3501,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
 
+        backgroundPluginCount += 1
         Task { [weak self] in
+            defer { self?.backgroundPluginCount -= 1 }
             do {
                 _ = try await PluginActionService.runBackground(action: action, context: context)
             } catch {
@@ -3266,6 +3591,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func formatActiveDocument() {
+        guard !updatePrepared else { return }
         guard let workspace = appState.activeWorkspace,
               let tabID = mainAreaController.activeEditorTabID(in: workspace),
               let tab = workspace.mainPaneRoot.tab(withID: tabID),
@@ -3502,6 +3828,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func closeWorkspace(id workspaceID: UUID) {
         guard confirmCloseWorkspace(id: workspaceID) else { return }
+        let tabs = Set(appState.workspaces.first(where: { $0.id == workspaceID })?.terminalTabs().map(\.id) ?? [])
+        closeTerminals(tabIDs: tabs) { [weak self] in self?.finishClosingWorkspace(id: workspaceID) }
+    }
+
+    private func finishClosingWorkspace(id workspaceID: UUID) {
         if let watcher = fileWatchers.removeValue(forKey: workspaceID) {
             watcher.stop()
         }
@@ -3747,7 +4078,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     summary: work.session.detectedSessionSummary ?? work.session.agentState.currentTask,
                     status: status,
                     lastActivityAt: work.session.agentState.updatedAt ?? work.session.lastInteractedAt ?? Date(),
-                    isPendingRestore: work.session.pendingRestore != nil
+                    isPendingRestore: work.session.pendingRestore != nil,
+                    persistentReferences: work.session.persistentReferences.isEmpty ? nil : work.session.persistentReferences
                 )
             )
         }
@@ -4828,6 +5160,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainAreaController.onTerminalTitleChanged = { [weak self] tabID, title in
             self?.updateTerminalTitle(tabID: tabID, title: title)
         }
+        mainAreaController.onTerminalLeafSnapshotChanged = { [weak self] tabID, leafID, snapshot in
+            guard let self else { return }
+            self.updateTabAcrossWorkspaces(tabID: tabID) { context in
+                context.updateTerminalSessionIfChanged(tabID: tabID) { session in
+                    guard session.splitRoot.leafSessionIDs.contains(leafID) else { return }
+                    session.leafSnapshots[leafID] = snapshot
+                }
+            }
+            self.scheduleSyncUI()
+        }
+        mainAreaController.onTerminalLeafConnected = { [weak self] tabID, _ in
+            guard let self, self.mainAreaController.hasHostsForAllLeaves(tabID: tabID) else { return }
+            self.updateTabAcrossWorkspaces(tabID: tabID) { context in
+                context.updateTerminalSessionIfChanged(tabID: tabID) { session in
+                    session.pendingRestore = nil
+                }
+            }
+            self.scheduleSyncUI()
+        }
+        mainAreaController.onTerminalSplitRootChanged = { [weak self] tabID, tree in
+            self?.updateTabAcrossWorkspaces(tabID: tabID) { context in
+                context.updateTerminalSessionIfChanged(tabID: tabID) { session in
+                    guard session.splitRoot.leafSessionIDs == tree.leafSessionIDs else { return }
+                    session.splitRoot = tree
+                }
+            }
+            self?.scheduleProjectSave()
+        }
         mainAreaController.onTerminalDirectoryChanged = { [weak self] tabID, url in
             self?.updateTerminalDirectory(tabID: tabID, url: url)
         }
@@ -4840,8 +5200,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         mainAreaController.onTerminalProgressChanged = { [weak self] tabID, activity in
             self?.updateTerminalActivity(tabID: tabID, activity: activity)
         }
-        mainAreaController.onTerminalLeafFocused = { [weak self] tabID, _ in
+        mainAreaController.onTerminalLeafFocused = { [weak self] tabID, leafID in
             guard let self else { return }
+            self.updateTabAcrossWorkspaces(tabID: tabID) { context in
+                context.updateTerminalSessionIfChanged(tabID: tabID) { session in
+                    session.focusedLeafID = leafID
+                }
+            }
             self.appState.updateActiveWorkspace { context in
                 context.recordFocusedTerminal(tabID: tabID)
             }
@@ -4909,10 +5274,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func closeTab(groupID: UUID, tabID: UUID) {
+        let workspaceID = appState.activeWorkspaceID
+        var terminalIDs: Set<UUID> = []
         if let workspace = appState.activeWorkspace,
            let tab = workspace.mainPaneRoot.tab(withID: tabID) {
             switch tab.kind {
             case .terminal(let session):
+                terminalIDs.insert(tabID)
                 guard confirmCloseTerminal(session: session, closingPaneOnly: false) else {
                     return
                 }
@@ -4931,12 +5299,18 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 break
             }
         }
+        closeTerminals(tabIDs: terminalIDs) { [weak self] in
+            self?.finishClosingTab(groupID: groupID, tabID: tabID, workspaceID: workspaceID)
+        }
+    }
+
+    private func finishClosingTab(groupID: UUID, tabID: UUID, workspaceID: UUID?) {
         diffCache.removeValue(forKey: tabID)
         diffLoadGenerations.removeValue(forKey: tabID)
         gitGutterGenerations.removeValue(forKey: tabID)
         pendingSaveTabIDs.remove(tabID)
-        appState.updateActiveWorkspace { context in
-            _ = context.closeTab(id: tabID, inGroup: groupID)
+        if let index = appState.workspaces.firstIndex(where: { $0.id == workspaceID }) {
+            _ = appState.workspaces[index].closeTab(id: tabID, inGroup: groupID)
         }
         syncUI()
     }
@@ -4968,16 +5342,42 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 break
             }
         }
-        for tab in group.tabs {
-            diffCache.removeValue(forKey: tab.id)
-            diffLoadGenerations.removeValue(forKey: tab.id)
-            gitGutterGenerations.removeValue(forKey: tab.id)
-            pendingSaveTabIDs.remove(tab.id)
+        let terminalIDs = Set(group.tabs.compactMap { tab -> UUID? in
+            if case .terminal = tab.kind { return tab.id }; return nil
+        })
+        closeTerminals(tabIDs: terminalIDs) { [weak self] in
+            guard let self, let index = self.appState.workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
+            for tab in group.tabs {
+                self.diffCache.removeValue(forKey: tab.id)
+                self.diffLoadGenerations.removeValue(forKey: tab.id)
+                self.gitGutterGenerations.removeValue(forKey: tab.id)
+                self.pendingSaveTabIDs.remove(tab.id)
+            }
+            _ = self.appState.workspaces[index].closeGroup(id: groupID)
+            self.syncUI()
         }
-        appState.updateActiveWorkspace { context in
-            _ = context.closeGroup(id: groupID)
+    }
+
+    private func closeTerminals(tabIDs: Set<UUID>, leafID: UUID? = nil, completion: @escaping @MainActor () -> Void) {
+        guard !isTerminating, closingTerminalTabs.isDisjoint(with: tabIDs) else { return }
+        guard !tabIDs.isEmpty else { completion(); return }
+        closingTerminalTabs.formUnion(tabIDs)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.closingTerminalTabs.subtract(tabIDs) }
+            do {
+                try await PersistentTerminalController.shared.terminate(tabIDs: tabIDs, leafID: leafID)
+                completion()
+            } catch { self.showTerminalCloseError(error) }
         }
-        syncUI()
+    }
+
+    private func showTerminalCloseError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Не удалось закрыть терминал"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
     }
 
     private func confirmCloseDirtyFileTab(
@@ -5012,17 +5412,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
            !confirmCloseTerminal(session: session, closingPaneOnly: false) {
             return
         }
-        diffCache.removeValue(forKey: tabID)
-        appState.updateWorkspace(id: workspaceID) { context in
-            for group in context.mainPaneRoot.allTabGroups where group.tabs.contains(where: { $0.id == tabID }) {
-                _ = context.closeTab(id: tabID, inGroup: group.id)
-                break
+        closeTerminals(tabIDs: [tabID]) { [weak self] in
+            guard let self else { return }
+            self.diffCache.removeValue(forKey: tabID)
+            self.appState.updateWorkspace(id: workspaceID) { context in
+                for group in context.mainPaneRoot.allTabGroups where group.tabs.contains(where: { $0.id == tabID }) {
+                    _ = context.closeTab(id: tabID, inGroup: group.id)
+                    break
+                }
             }
+            self.syncUI()
         }
-        syncUI()
     }
 
     private func saveTab(id tabID: UUID, content: String) {
+        guard !updatePrepared else { return }
         guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }),
               let tab = appState.workspaces[wsIndex].mainPaneRoot.tab(withID: tabID),
               let fileURL = tab.fileURL
@@ -5280,11 +5684,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func performCommit(message: String, amend: Bool = false) {
+        guard !updatePrepared else { return }
         guard let workspace = appState.activeWorkspace else { return }
         let wsID = workspace.id
         let rootURL = workspace.rootURL
         let service = gitService
+        gitMutationCount += 1
         Task { [weak self] in
+            defer { self?.gitMutationCount -= 1 }
             do {
                 try await service.commit(in: rootURL, message: message, amend: amend)
                 await MainActor.run {
@@ -5312,6 +5719,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         isRemote: Bool = false,
         _ operation: @escaping @Sendable (URL, GitService) async throws -> Void
     ) {
+        guard !updatePrepared else { return }
         guard let workspace = appState.activeWorkspace else { return }
         let wsID = workspace.id
         if isRemote {
@@ -5321,7 +5729,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         let rootURL = workspace.rootURL
         let service = gitService
+        gitMutationCount += 1
         Task { [weak self] in
+            defer { self?.gitMutationCount -= 1 }
             do {
                 try await operation(rootURL, service)
                 await MainActor.run {
@@ -5635,24 +6045,15 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         guard let workspace = appState.activeWorkspace else { return }
         let sessionID = UUID()
-        var launchCommand = preset.command
-        if isAgentControlEnabled,
-           ClaudeHooksConfig.isClaudePreset(id: preset.id, command: preset.command),
-           let hammerPath = HammertimeAppDelegate.resolveHammerCLIPath(),
-           !ClaudeHooksInstaller.isInstalled(expectedExecutablePath: hammerPath),
-           let settingsURL = writeClaudeHookSettings(sessionID: sessionID, hammerPath: hammerPath) {
-            launchCommand = ClaudeHooksConfig.commandWithSettings(launchCommand, settingsFilePath: settingsURL.path)
-        }
-        var envPreset = preset
-        envPreset.command = launchCommand
-        launchCommand = PluginActionService.agentLaunchCommand(for: envPreset)
+        let launchCommand = PluginActionService.agentLaunchCommand(for: preset)
         let session = TerminalSession(
             id: sessionID,
             title: preset.name,
             workingDirectory: workspace.rootURL,
             foregroundProcess: preset.name,
             activity: .running,
-            initialCommand: launchCommand
+            initialCommand: launchCommand,
+            detectedAgentKind: ClaudeHooksConfig.isClaudePreset(id: preset.id, command: preset.command) ? .claude : nil
         )
         var createdTabID: UUID?
         appState.updateActiveWorkspace { context in
@@ -5738,6 +6139,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             let tabIDs = appState.workspaces[wsIndex].terminalTabs().map(\.id)
             for tabID in tabIDs {
                 appState.workspaces[wsIndex].updateTerminalSession(tabID: tabID) { session in
+                    guard session.persistentReferences.isEmpty else { return }
                     guard let descriptor = session.pendingRestore else { return }
                     let command = descriptor.resumeCommand ?? descriptor.agentLaunchFallbackCommand
                     session.pendingRestore = nil
@@ -5786,6 +6188,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func closeTerminalLeaf(tabID: UUID, leafID: UUID, requireConfirmation: Bool = false) {
+        guard !isTerminating, !windowClosePending else { return }
         guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) else {
             return
         }
@@ -5797,6 +6200,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 return
             }
         }
+        closeTerminals(tabIDs: [tabID], leafID: leafID) { [weak self] in
+            self?.finishClosingTerminalLeaf(tabID: tabID, leafID: leafID)
+        }
+    }
+
+    private func finishClosingTerminalLeaf(tabID: UUID, leafID: UUID) {
+        guard let wsIndex = appState.workspaces.firstIndex(where: { $0.mainPaneRoot.tab(withID: tabID) != nil }) else { return }
         let outcome = appState.workspaces[wsIndex].closeTerminalLeaf(tabID: tabID, leafID: leafID)
         switch outcome {
         case .closedLeaf(_, let nextFocusLeafID):
@@ -5817,7 +6227,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func confirmCloseTerminal(session: TerminalSession, closingPaneOnly: Bool) -> Bool {
-        if session.pendingRestore != nil {
+        if session.pendingRestore != nil && session.persistentReferences.isEmpty {
             return true
         }
         let copy = TerminalCloseConfirmation.make(session: session, closingPaneOnly: closingPaneOnly)
@@ -5981,6 +6391,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncUI(scheduleSave: Bool = true) {
+        guard !updatePrepared else { return }
         pendingCoalescedSyncWorkItem?.cancel()
         pendingCoalescedSyncWorkItem = nil
         let activeWorkspace = appState.activeWorkspace
@@ -6127,7 +6538,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 self.appState.selectWorkspace(id: targetWSID)
                 self.appState.setWorkspaceCollapsed(targetWSID, collapsed: false)
 
+                guard !self.updatePrepared else { return }
+                self.gitMutationCount += 1
                 Task { [weak self] in
+                    defer { self?.gitMutationCount -= 1 }
                     do {
                         let targetURL = try service.resolveCustomWorktreePath(req.rawWorktreePath, relativeTo: repoURL)
                         let metadata = try await service.createWorktree(
@@ -6173,17 +6587,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let activity: TerminalActivityState
 
         if let preset {
-            var cmd = preset.command
-            if isAgentControlEnabled,
-               ClaudeHooksConfig.isClaudePreset(id: preset.id, command: preset.command),
-               let hammerPath = HammertimeAppDelegate.resolveHammerCLIPath(),
-               !ClaudeHooksInstaller.isInstalled(expectedExecutablePath: hammerPath),
-               let settingsURL = writeClaudeHookSettings(sessionID: sessionID, hammerPath: hammerPath) {
-                cmd = ClaudeHooksConfig.commandWithSettings(cmd, settingsFilePath: settingsURL.path)
-            }
-            var envPreset = preset
-            envPreset.command = cmd
-            initialCommand = PluginActionService.agentLaunchCommand(for: envPreset)
+            initialCommand = PluginActionService.agentLaunchCommand(for: preset)
             title = preset.name
             foreground = preset.name
             activity = .running
@@ -6202,7 +6606,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             foregroundProcess: foreground,
             activity: activity,
             initialCommand: initialCommand,
-            isolationMode: isolationMode
+            isolationMode: isolationMode,
+            detectedAgentKind: preset.flatMap { ClaudeHooksConfig.isClaudePreset(id: $0.id, command: $0.command) ? .claude : nil }
         )
         var createdTabID: UUID?
         appState.updateWorkspace(id: workspace.id) { context in
@@ -6248,7 +6653,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 )
                 guard let req = sheet.runModal(relativeTo: self.window) else { return }
 
+                guard !self.updatePrepared else { return }
+                self.gitMutationCount += 1
                 Task { [weak self] in
+                    defer { self?.gitMutationCount -= 1 }
                     do {
                         let targetURL = try service.resolveCustomWorktreePath(req.rawWorktreePath, relativeTo: repoURL)
                         let result = try await service.promoteLocalToWorktree(
@@ -6307,7 +6715,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                     dirtyFileCount: dirtyCount
                 )
                 guard let req = sheet.runModal(relativeTo: self.window) else { return }
+                guard !self.updatePrepared else { return }
+                self.gitMutationCount += 1
                 Task { [weak self] in
+                    defer { self?.gitMutationCount -= 1 }
                     do {
                         let result = try await service.squashAndMergeWorktree(
                             metadata: metadata,
@@ -6317,16 +6728,19 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                         )
                         await MainActor.run {
                             guard let self else { return }
-                            self.appState.updateWorkspace(id: workspaceID) { ctx in
-                                ctx.closeTab(id: tabID, inGroup: work.groupID)
+                            self.closeTerminals(tabIDs: [tabID]) { [weak self] in
+                                guard let self else { return }
+                                self.appState.updateWorkspace(id: workspaceID) { ctx in
+                                    ctx.closeTab(id: tabID, inGroup: work.groupID)
+                                }
+                                self.syncUI()
+                                self.refreshGitState(for: workspaceID)
+                                self.gitLogController.notifyGitRepositoryChanged(for: metadata.mainRepositoryURL)
+                                self.showAlert(
+                                    title: "Squash & Merge Completed",
+                                    message: "Committed \(String(result.commitHash.prefix(7))) into \(result.targetBranch) and removed worktree."
+                                )
                             }
-                            self.syncUI()
-                            self.refreshGitState(for: workspaceID)
-                            self.gitLogController.notifyGitRepositoryChanged(for: metadata.mainRepositoryURL)
-                            self.showAlert(
-                                title: "Squash & Merge Completed",
-                                message: "Committed \(String(result.commitHash.prefix(7))) into \(result.targetBranch) and removed worktree."
-                            )
                         }
                     } catch {
                         await MainActor.run {

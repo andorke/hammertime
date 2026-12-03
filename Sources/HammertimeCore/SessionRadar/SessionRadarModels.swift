@@ -39,12 +39,14 @@ public enum RadarSessionOrigin: Sendable, Equatable, Hashable {
     case externalProcess(pid: Int32, tty: String?, parentAppName: String?, parentBundleID: String?)
     /// Recently updated session persisted in an agent's local store with no live process.
     case recentHistory(storeName: String)
+    /// A shell retained by the terminal backend, including after its GUI exits.
+    case persistentTerminal(reference: PersistentTerminalReference, owner: PersistentTerminalOwner?)
 
     public var isExternalOrHistory: Bool {
         switch self {
         case .hammertimeBackground:
             return false
-        case .externalProcess, .recentHistory:
+        case .externalProcess, .recentHistory, .persistentTerminal:
             return true
         }
     }
@@ -85,6 +87,8 @@ public enum RadarSessionOrigin: Sendable, Equatable, Hashable {
             return String(name.prefix(10))
         case .recentHistory:
             return "История"
+        case .persistentTerminal(_, let owner):
+            return owner == nil ? "Живой HT" : (owner!.bundleID.hasSuffix(".dev") ? "HT Dev" : "HT")
         }
     }
 
@@ -106,6 +110,8 @@ public enum RadarSessionOrigin: Sendable, Equatable, Hashable {
             return parts.joined(separator: " · ")
         case .recentHistory(let storeName):
             return "Недавняя сессия (\(storeName))"
+        case .persistentTerminal(_, let owner):
+            return owner == nil ? "Работающий терминал без открытого окна" : "Терминал другого экземпляра Hammertime"
         }
     }
 }
@@ -181,14 +187,15 @@ public struct RadarSessionItem: Identifiable, Sendable, Equatable {
     }
 
     public var resumeCommand: String? {
-        SessionRadarResumeCommandBuilder.buildCommand(agentKind: agentKind, sessionID: sessionID)
+        if case .persistentTerminal = origin { return nil }
+        return SessionRadarResumeCommandBuilder.buildCommand(agentKind: agentKind, sessionID: sessionID)
     }
 
     public var canContinueInHammertime: Bool {
         switch origin {
         case .hammertimeBackground:
             return true
-        case .externalProcess, .recentHistory:
+        case .externalProcess, .recentHistory, .persistentTerminal:
             return true
         }
     }
@@ -201,6 +208,8 @@ public struct RadarSessionItem: Identifiable, Sendable, Equatable {
             return resumeCommand != nil ? "Подхватить" : "Терминал"
         case .recentHistory:
             return "Продолжить"
+        case .persistentTerminal(_, let owner):
+            return owner == nil ? "Подключиться" : "Перейти"
         }
     }
 
@@ -234,6 +243,7 @@ public struct RadarWorkspaceTarget: Sendable, Equatable {
 }
 
 public struct RadarInternalTerminalSnapshot: Sendable, Equatable {
+    public let persistentReference: PersistentTerminalReference?
     public let workspaceID: UUID
     public let workspaceName: String
     public let tabID: UUID
@@ -259,7 +269,8 @@ public struct RadarInternalTerminalSnapshot: Sendable, Equatable {
         isFocused: Bool,
         agentKind: RadarAgentKind,
         resumeSessionID: String? = nil,
-        lastActivityAt: Date
+        lastActivityAt: Date,
+        persistentReference: PersistentTerminalReference? = nil
     ) {
         self.workspaceID = workspaceID
         self.workspaceName = workspaceName
@@ -273,16 +284,19 @@ public struct RadarInternalTerminalSnapshot: Sendable, Equatable {
         self.agentKind = agentKind
         self.resumeSessionID = resumeSessionID
         self.lastActivityAt = lastActivityAt
+        self.persistentReference = persistentReference
     }
 }
 
 public struct SessionRadarSnapshot: Sendable, Equatable {
     public let scannedAt: Date
     public let items: [RadarSessionItem]
+    public let diagnostic: String?
 
-    public init(scannedAt: Date = Date(), items: [RadarSessionItem] = []) {
+    public init(scannedAt: Date = Date(), items: [RadarSessionItem] = [], diagnostic: String? = nil) {
         self.scannedAt = scannedAt
         self.items = items
+        self.diagnostic = diagnostic
     }
 
     public var externalAndRecentItems: [RadarSessionItem] {

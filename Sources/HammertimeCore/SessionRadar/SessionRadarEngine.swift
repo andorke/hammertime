@@ -1,6 +1,7 @@
 import Foundation
 
 public struct InternalTerminalResumeCandidate: Sendable, Equatable {
+    public let persistentReference: PersistentTerminalReference?
     public let tabID: UUID
     public let workingDirectory: URL
     public let initialCommand: String?
@@ -12,13 +13,15 @@ public struct InternalTerminalResumeCandidate: Sendable, Equatable {
         workingDirectory: URL,
         initialCommand: String? = nil,
         inferredAgentKind: RadarAgentKind? = nil,
-        existingResumeSessionID: String? = nil
+        existingResumeSessionID: String? = nil,
+        persistentReference: PersistentTerminalReference? = nil
     ) {
         self.tabID = tabID
         self.workingDirectory = workingDirectory.standardizedFileURL
         self.initialCommand = initialCommand
         self.inferredAgentKind = inferredAgentKind
         self.existingResumeSessionID = existingResumeSessionID
+        self.persistentReference = persistentReference
     }
 }
 
@@ -79,10 +82,25 @@ public enum SessionRadarEngine {
         excludedAncestorPID: Int32 = getpid(),
         now: Date = Date()
     ) -> SessionRadarScanOutput {
-        let liveProcesses = MacOSProcessScanner.scanLiveCLIProcesses(excludedAncestorPID: excludedAncestorPID)
-        let ownProcesses = resumeCandidates.isEmpty
+        let records: [PersistentTerminalRecord]
+        do {
+            records = try liveRegistry.map { try PersistentTerminalStore(baseDirectory: $0.baseDirectory).allRecords() } ?? []
+        } catch {
+            return SessionRadarScanOutput(snapshot: SessionRadarSnapshot(scannedAt: now,
+                diagnostic: "Не удалось прочитать состояние терминалов. Повторите обновление радара."), resolvedTerminalMetadata: [:])
+        }
+        let persistentRecords = records.filter { $0.state != .exited && $0.shell?.status == .alive }.map { record in
+            var value = record
+            if value.owner?.process.status == .gone { value.owner = nil }
+            return value
+        }
+        let liveProcesses = MacOSProcessScanner.scanLiveCLIProcesses(excludedAncestorPID: excludedAncestorPID,
+                                                                   persistentRecords: persistentRecords)
+        let ownReferences = Set(resumeCandidates.compactMap(\.persistentReference))
+        let ownProcesses = (resumeCandidates.isEmpty
             ? []
-            : MacOSProcessScanner.scanOwnDescendantCLIProcesses(ancestorPID: excludedAncestorPID)
+            : MacOSProcessScanner.scanOwnDescendantCLIProcesses(ancestorPID: excludedAncestorPID))
+            + liveProcesses.filter { $0.persistentReference.map { ownReferences.contains($0) } ?? false }
         let peerInstances = liveRegistry?.readPeerManifests(excludingPID: excludedAncestorPID) ?? []
         let workspaceRoots = workspaces.flatMap { [$0.rootURL] + $0.additionalRootURLs }
         let storedSessions = AgentSessionStoreScanner.scanRecentSessions(
@@ -92,10 +110,15 @@ public enum SessionRadarEngine {
         )
         let snapshot = aggregate(
             workspaces: workspaces,
-            internalTerminals: internalTerminals,
+            internalTerminals: internalTerminals.filter { terminal in
+                guard let reference = terminal.persistentReference,
+                      let owner = persistentRecords.first(where: { $0.reference == reference })?.owner else { return true }
+                return owner.process.pid == excludedAncestorPID
+            },
             liveProcesses: liveProcesses,
             storedSessions: storedSessions,
             peerInstances: peerInstances,
+            persistentRecords: persistentRecords,
             now: now
         )
         let resolved = matchInternalTerminalSessions(
@@ -168,6 +191,10 @@ public enum SessionRadarEngine {
             let matchProc: (Bool) -> LiveCLIProcessRecord? = { allowContainment in
                 sortedOwnProcesses.first(where: { proc in
                     guard !claimedPIDs.contains(proc.pid), proc.agentKind.supportsResume else { return false }
+                    if let reference = entry.candidate.persistentReference {
+                        return proc.persistentReference == reference
+                    }
+                    guard proc.persistentReference == nil else { return false }
                     if let expectedKind = entry.agentKind, expectedKind.supportsResume, expectedKind != proc.agentKind {
                         return false
                     }
@@ -264,6 +291,7 @@ public enum SessionRadarEngine {
         liveProcesses: [LiveCLIProcessRecord],
         storedSessions: [StoredAgentSessionRecord],
         peerInstances: [LiveInstanceManifest] = [],
+        persistentRecords: [PersistentTerminalRecord] = [],
         now: Date = Date(),
         maxRecentPerWorkspace: Int = 6,
         maxUnmatchedRecent: Int = 20,
@@ -334,7 +362,7 @@ public enum SessionRadarEngine {
             }
             items.append(
                 RadarSessionItem(
-                    id: "ht::\(term.tabID.uuidString)",
+                    id: "ht::\(term.persistentReference?.leafID.uuidString ?? term.tabID.uuidString)",
                     agentKind: term.agentKind,
                     origin: .hammertimeBackground(workspaceID: term.workspaceID, tabID: term.tabID),
                     status: status,
@@ -350,6 +378,36 @@ public enum SessionRadarEngine {
                     lastActivityAt: term.lastActivityAt
                 )
             )
+        }
+
+        // Backend ancestry is authoritative even when the GUI has exited.
+        // One entry per leaf, independent of how many child CLI processes it has.
+        let internalReferences = Set(internalTerminals.compactMap(\.persistentReference))
+        let persistentReferences = Set(persistentRecords.map(\.reference))
+        for record in persistentRecords where !internalReferences.contains(record.reference) {
+            let processes = liveProcesses.filter { $0.persistentReference == record.reference }
+                .sorted { lhs, rhs in
+                    if lhs.agentKind.supportsResume != rhs.agentKind.supportsResume { return lhs.agentKind.supportsResume }
+                    return lhs.pid < rhs.pid
+                }
+            let process = processes.first
+            let peerTerminal = peerInstances.flatMap(\.terminals).first {
+                $0.persistentReferences?.values.contains(record.reference) == true
+            }
+            let kind = process?.agentKind ?? peerTerminal?.agentKind ?? .genericCLI
+            let sessionID = process?.extractedSessionID ?? peerTerminal?.resumeSessionID
+            if let sessionID { claimedStoreKeys.insert("\(kind.rawValue)::\(sessionID)") }
+            let cwd = process?.workingDirectory ?? URL(fileURLWithPath: record.workingDirectoryPath)
+            let matched = matcher.match(path: matcher.resolvePath(cwd))
+            let origin = RadarSessionOrigin.persistentTerminal(reference: record.reference, owner: record.owner)
+            items.append(RadarSessionItem(
+                id: "persistent::\(record.reference.leafID)::\(record.reference.generationID)",
+                agentKind: kind, origin: origin,
+                status: peerTerminal?.status ?? (process?.isRunningActively == true ? .working : .idle),
+                title: peerTerminal?.effectiveDisplayTitle ?? record.title ?? kind.displayName,
+                statusDetail: origin.fullSourceDescription, workingDirectory: cwd,
+                matchedWorkspaceID: matched?.id, matchedWorkspaceName: matched?.name,
+                sessionID: sessionID, lastActivityAt: peerTerminal?.lastActivityAt ?? record.createdAt))
         }
 
         // 2. Live external CLI processes — deterministic 2-pass matching!
@@ -373,6 +431,7 @@ public enum SessionRadarEngine {
             }
 
         for proc in explicitIDProcs + implicitProcs {
+            guard proc.persistentReference == nil else { continue }
             let resolvedCwd = matcher.resolvePath(proc.workingDirectory)
             let matched = matcher.match(path: resolvedCwd)
 
@@ -510,6 +569,7 @@ public enum SessionRadarEngine {
         // 2C. Live peer Hammertime agent terminals not paired with an OS process (e.g. newly started or pending transition)
         for peer in peerInstances {
             for term in peer.terminals where !term.isPendingRestore && !claimedPeerTerminalIDs.contains(term.tabID) {
+                if term.persistentReferences?.values.contains(where: { persistentReferences.contains($0) }) == true { continue }
                 guard term.agentKind.supportsResume else { continue }
                 if let sid = term.resumeSessionID {
                     let key = "\(term.agentKind.rawValue)::\(sid)"

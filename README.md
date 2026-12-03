@@ -91,37 +91,45 @@ Customize global settings in `~/.config/hammertime/config.toml` or per-project o
 
 ## Installation
 
-### Quick Install (recommended)
+### Install an available build
+
+Download the release archive from [GitHub Releases](../../releases) in your browser and unpack it. Install that local app with:
 
 ```bash
-curl -fsSL https://andorke.github.io/hammertime/install.sh | bash
+./Scripts/install.sh --bundle /path/to/Hammertime.app
 ```
 
-Downloads the latest release, verifies its SHA-256 checksum, and installs `Hammertime.app` into `/Applications` without Gatekeeper quarantine.
+The installer has no download step and requires no Homebrew. It validates the bundle, prepares a copy beside the target, and keeps the previous app for recovery. Use `--dir` for a custom installation directory. Dev bundles target `Hammertime-Dev.app` separately.
 
-### Manual Download
+### Update without losing work
 
-1. Download `Hammertime-0.4.6-arm64.zip` from [GitHub Releases](../../releases).
-2. Unzip and drag `Hammertime.app` into `/Applications`.
-3. Release builds are ad-hoc signed. If macOS Gatekeeper blocks the app on first launch, remove the quarantine attribute:
+1. Quit Hammertime with `⌘Q`. It saves your windows and editor buffers while terminal shells, agents and commands continue in the bundled stock tmux runtime.
+2. Install the new local bundle.
+3. Open Hammertime. It reconnects the existing terminals and restores your windows, Split/Swarm layout, focus and unsaved UTF-8 editor text.
 
 ```bash
-xattr -cr /Applications/Hammertime.app
+/path/to/new/Hammertime.app/Contents/MacOS/hammer update \
+  --bundle /path/to/new/Hammertime.app --target /Applications/Hammertime.app
 ```
+
+The command installs the closed app without launching it. Unsaved changes reopen in the editor and external file changes are reported as conflicts. Undo history is not transferred. Close a terminal tab or its window to end that session.
+
+The first transition from an older app with direct PTYs requires finishing that work and quitting normally. An incompatible runtime, an older peer writing the shared store, or an active GUI-owned Git/formatter/plugin operation postpones the update. Missing terminal sessions remain placeholders during an update, even with automatic session restore enabled. A live or unknown owner is never replaced with an automatic `resume`.
+
+If the compatible target is still open, `hammer update` coordinates its exit and relaunch. Its transaction, checkpoint and installer log are stored under `~/Library/Application Support/Hammertime/updates/<transaction-id>/`. After the old and new interfaces have exited, `hammer recover-update --transaction <uuid>` can restore the compatible previous bundle and reconnect the same processes.
 
 ## Building from Source
 
 ```bash
+swift build
 swift test
 ./Scripts/build-app.sh --release --no-install
-```
-
-Pass `--install` instead of `--no-install` (or omit the flag) to copy the built `dist/Hammertime.app` directly to `/Applications/Hammertime.app`.
-For an isolated dev bundle without touching `/Applications/Hammertime.app`:
-
-```bash
 ./Scripts/build-app.sh --debug --dev --no-install
 ```
+
+Stock tmux 3.8, libevent 2.1.13 and jemalloc 5.4.0 are built offline from the verified archives in `Vendor/terminal-runtime-sources/`, without upstream patches. SwiftPM resolves the pinned app dependencies. `--no-install` only prepares a bundle; a running app in the output directory is preserved and the new candidate path is printed. `--install` uses the coordinated updater; `--out` and `--install-dir` select custom directories. No running GUI is force-killed. Build numbers increase with the UTC build timestamp or an explicit numeric `HAMMERTIME_BUILD_NUMBER`.
+
+Persistent shells use a matching immutable `hammer` on `PATH`. `HAMMERTIME_ROUTE_ID`, `HAMMERTIME_NAMESPACE_ID` and `HAMMERTIME_STORE_PATH` resolve the current GUI; an explicit `--socket` takes precedence. Hook events are journaled through the switch, ordered and deduplicated. `open`/`diff`/`notify` report temporary unavailability during the switch; they are not queued. Invalid routes never fall back to another app's socket.
 
 ## Configuration
 

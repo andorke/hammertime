@@ -1,7 +1,7 @@
 import AppKit
 import HammertimeCore
 
-enum GitLogDockMode: Equatable {
+enum GitLogDockMode: String, Equatable {
     case collapsed
     case docked
     case maximized

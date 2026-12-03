@@ -88,6 +88,8 @@ public struct ControlAgentEvent: Codable, Sendable, Equatable {
 }
 
 public enum ControlRequest: Sendable, Equatable, Codable {
+    case prepareUpdate(transactionID: UUID)
+    case routeEvents(routeID: UUID, namespaceID: UUID)
     case event(ControlAgentEvent)
     case open(path: String, line: Int? = nil, column: Int? = nil, sessionID: UUID? = nil)
     case openStage(target: String, tab: StageTabKind = .auto, sessionID: UUID? = nil)
@@ -95,6 +97,9 @@ public enum ControlRequest: Sendable, Equatable, Codable {
     case notify(sessionID: UUID? = nil, title: String, body: String? = nil)
 
     enum CodingKeys: String, CodingKey {
+        case transactionID = "transaction_id"
+        case routeID = "route_id"
+        case namespaceID = "namespace_id"
         case cmd
         case sessionID = "session_id"
         case event
@@ -119,6 +124,11 @@ public enum ControlRequest: Sendable, Equatable, Codable {
         let sessionID: UUID? = try container.decodeIfPresent(String.self, forKey: .sessionID).flatMap(UUID.init(uuidString:))
 
         switch cmd {
+        case "prepare_update":
+            self = .prepareUpdate(transactionID: try container.decode(UUID.self, forKey: .transactionID))
+        case "route_events":
+            self = .routeEvents(routeID: try container.decode(UUID.self, forKey: .routeID),
+                                namespaceID: try container.decode(UUID.self, forKey: .namespaceID))
         case "event":
             let kind = try container.decode(ControlAgentEventKind.self, forKey: .event)
             let event = ControlAgentEvent(
@@ -166,6 +176,13 @@ public enum ControlRequest: Sendable, Equatable, Codable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .prepareUpdate(let id):
+            try container.encode("prepare_update", forKey: .cmd)
+            try container.encode(id, forKey: .transactionID)
+        case .routeEvents(let routeID, let namespaceID):
+            try container.encode("route_events", forKey: .cmd)
+            try container.encode(routeID, forKey: .routeID)
+            try container.encode(namespaceID, forKey: .namespaceID)
         case .event(let event):
             try container.encode("event", forKey: .cmd)
             try container.encodeIfPresent(event.sessionID?.uuidString, forKey: .sessionID)

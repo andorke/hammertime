@@ -1032,7 +1032,7 @@ struct AgentControlTests {
             ],
             currentDirectory: "/repo"
         )
-        #expect(hookEnvSocketCmd == .hookClaude(sessionID: sessionID, socketPath: "/tmp/env.sock"))
+        #expect(hookEnvSocketCmd == .hookClaude(sessionID: sessionID, socketPath: nil))
 
         let explicitSessionID = UUID()
         let hookExplicitCmd = try HammertimeCLIParser.parse(
@@ -1060,7 +1060,7 @@ struct AgentControlTests {
             ],
             currentDirectory: "/repo"
         )
-        #expect(hookAgyCmd == .hookAgy(sessionID: sessionID, socketPath: "/tmp/env.sock"))
+        #expect(hookAgyCmd == .hookAgy(sessionID: sessionID, socketPath: nil))
 
         let hookAgyExplicitCmd = try HammertimeCLIParser.parse(
             arguments: ["hook", "agy", "--session", explicitSessionID.uuidString, "--socket", "/tmp/agy.sock"],
@@ -1091,7 +1091,7 @@ struct AgentControlTests {
             ],
             currentDirectory: "/repo"
         )
-        #expect(hookCodexCmd == .hookCodex(sessionID: sessionID, socketPath: "/tmp/env.sock"))
+        #expect(hookCodexCmd == .hookCodex(sessionID: sessionID, socketPath: nil))
 
         let hookCodexExplicitCmd = try HammertimeCLIParser.parse(
             arguments: ["hook", "codex", "--session", explicitSessionID.uuidString, "--socket", "/tmp/codex.sock"],

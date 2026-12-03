@@ -54,5 +54,9 @@ let package = Package(
             name: "HammertimeCoreTests",
             dependencies: ["HammertimeCore"]
         ),
+        .testTarget(
+            name: "HammertimeAppTests",
+            dependencies: ["HammertimeApp"]
+        ),
     ]
 )

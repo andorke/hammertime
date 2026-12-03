@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 public struct LiveCLIProcessRecord: Sendable, Equatable {
+    public let persistentReference: PersistentTerminalReference?
     public let pid: Int32
     public let ppid: Int32
     public let uid: uid_t
@@ -29,7 +30,8 @@ public struct LiveCLIProcessRecord: Sendable, Equatable {
         agentKind: RadarAgentKind,
         extractedSessionID: String?,
         isRunningActively: Bool,
-        startedAt: Date?
+        startedAt: Date?,
+        persistentReference: PersistentTerminalReference? = nil
     ) {
         self.pid = pid
         self.ppid = ppid
@@ -44,6 +46,7 @@ public struct LiveCLIProcessRecord: Sendable, Equatable {
         self.extractedSessionID = extractedSessionID
         self.isRunningActively = isRunningActively
         self.startedAt = startedAt
+        self.persistentReference = persistentReference
     }
 
     public var commandLineSummary: String {
@@ -63,12 +66,14 @@ public enum MacOSProcessScanner {
     /// live CLI agents and interesting foreground dev commands with valid working directories.
     public static func scanLiveCLIProcesses(
         excludedAncestorPID: Int32 = getpid(),
-        currentUID: uid_t = geteuid()
+        currentUID: uid_t = geteuid(),
+        persistentRecords: [PersistentTerminalRecord] = []
     ) -> [LiveCLIProcessRecord] {
         scanCLIProcesses(
             ancestorPID: excludedAncestorPID,
             includeDescendantsOnly: false,
-            currentUID: currentUID
+            currentUID: currentUID,
+            persistentRecords: persistentRecords
         )
     }
 
@@ -88,7 +93,8 @@ public enum MacOSProcessScanner {
     private static func scanCLIProcesses(
         ancestorPID: Int32,
         includeDescendantsOnly: Bool,
-        currentUID: uid_t
+        currentUID: uid_t,
+        persistentRecords: [PersistentTerminalRecord] = []
     ) -> [LiveCLIProcessRecord] {
         let allPIDs = listAllPIDs()
         guard !allPIDs.isEmpty else { return [] }
@@ -99,6 +105,28 @@ public enum MacOSProcessScanner {
             if let info = readBSDInfo(pid: pid) {
                 bsdByPID[pid] = info
             }
+        }
+
+        // Check the full identity against this process snapshot before following
+        // ancestry: a recycled shell PID must never claim an unrelated agent.
+        var persistentByPID: [Int32: PersistentTerminalReference] = [:]
+        for record in persistentRecords {
+            guard let shell = record.shell, let info = bsdByPID[shell.pid],
+                  info.pbi_uid == shell.uid, info.pbi_status != SZOMB,
+                  info.pbi_start_tvsec == shell.startSeconds,
+                  info.pbi_start_tvusec == shell.startMicroseconds else { continue }
+            persistentByPID[shell.pid] = record.reference
+        }
+        func persistentReference(for pid: Int32) -> PersistentTerminalReference? {
+            var cursor = pid
+            for _ in 0..<64 {
+                if let reference = persistentByPID[cursor] { return reference }
+                guard let info = bsdByPID[cursor], info.pbi_uid == currentUID else { return nil }
+                let parent = Int32(info.pbi_ppid)
+                guard parent > 1, parent != cursor else { return nil }
+                cursor = parent
+            }
+            return nil
         }
 
         // Cache ancestor check to filter Hammertime's own child PTYs.
@@ -191,7 +219,8 @@ public enum MacOSProcessScanner {
                     agentKind: classification.agentKind,
                     extractedSessionID: classification.sessionID,
                     isRunningActively: isRunningActively,
-                    startedAt: startedAt
+                    startedAt: startedAt,
+                    persistentReference: persistentReference(for: pid)
                 )
             )
         }
@@ -209,6 +238,18 @@ public enum MacOSProcessScanner {
     ) -> Bool {
         guard expectedKind.supportsResume, pid > 1, pid != getpid() else { return false }
         guard let info = readBSDInfo(pid: pid), info.pbi_uid == currentUID else { return false }
+        // A missing/corrupt registry must not turn a retained Hammertime shell
+        // into an external takeover target. Never signal its descendants.
+        var ancestor = Int32(info.pbi_ppid)
+        for _ in 0..<64 {
+            guard ancestor > 1, let parent = readBSDInfo(pid: ancestor) else { break }
+            if let path = readExecutablePath(pid: ancestor), path.contains("/runtime/tmux-"), path.hasSuffix("/bin/tmux") {
+                return false
+            }
+            let next = Int32(parent.pbi_ppid)
+            guard next != ancestor else { return false }
+            ancestor = next
+        }
         guard let exe = readExecutablePath(pid: pid) else { return false }
         let args = readProcessArguments(pid: pid) ?? [exe]
         let hasTTY = (info.e_tdev != 0 && info.e_tdev != UInt32(bitPattern: -1))

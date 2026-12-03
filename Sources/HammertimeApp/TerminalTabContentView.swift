@@ -100,11 +100,22 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     var onMergeWorktree: ((UUID) -> Void)?
     var onResumePendingSession: ((UUID) -> Void)?
     var onOpenPendingShellOnly: ((UUID) -> Void)?
+    var onLeafSnapshotChanged: ((UUID, UUID, TerminalLeafSnapshot) -> Void)?
+    var onLeafConnected: ((UUID, UUID) -> Void)?
+    var onSplitRootChanged: ((UUID, TerminalSplitNode) -> Void)?
 
     let tabID: UUID
 
     private let controller: TerminalController
+    private let persistentTerminals: PersistentTerminalController
     private var leafHosts: [UUID: TerminalLeafHost] = [:]
+    private var leafSnapshots: [UUID: TerminalLeafSnapshot] = [:]
+    private var leafPlaceholders: [UUID: NSView] = [:]
+    private var leafLaunches: [UUID: Task<Void, Never>] = [:]
+    private var failedLeaves: Set<UUID> = []
+    private var approvedRestores: [UUID: Bool] = [:]
+    private var metadataTask: Task<Void, Never>?
+    private var isTornDown = false
     private let isolationHeaderBar = NSView()
     private let isolationChip = HTIsolationChipView(mode: .local)
     private let statusDot = HTStatusDotView(status: .idle)
@@ -140,10 +151,12 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
 
     init(
         tabID: UUID,
-        controller: TerminalController = TerminalControllerPool.shared.controller
+        controller: TerminalController = TerminalControllerPool.shared.controller,
+        persistentTerminals: PersistentTerminalController = .shared
     ) {
         self.tabID = tabID
         self.controller = controller
+        self.persistentTerminals = persistentTerminals
         super.init(frame: .zero)
         setupIsolationHeader()
     }
@@ -225,6 +238,7 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
 
             headerDivider.topAnchor.constraint(equalTo: isolationHeaderBar.bottomAnchor),
             headerDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerDivider.heightAnchor.constraint(equalToConstant: 1),
             headerDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
 
             splitHostContainer.topAnchor.constraint(equalTo: headerDivider.bottomAnchor),
@@ -296,6 +310,16 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         leafHosts.values.contains { $0.terminalView.attachedSurface != nil }
     }
 
+    var hasSurfacesForAllLeaves: Bool {
+        guard let leaves = renderedSplitRoot?.leafSessionIDs, !leaves.isEmpty else { return false }
+        return leaves.allSatisfy { leafHosts[$0]?.terminalView.attachedSurface != nil }
+    }
+
+    var hasHostsForAllLeaves: Bool {
+        guard let leaves = renderedSplitRoot?.leafSessionIDs, !leaves.isEmpty else { return false }
+        return leaves.allSatisfy { leafHosts[$0] != nil }
+    }
+
     func workingDirectory(forLeaf leafID: UUID) -> URL? {
         leafHosts[leafID]?.workingDirectory
     }
@@ -347,11 +371,15 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
 
     func update(
         session: TerminalSession,
+        workspaceID: UUID,
         repositoryRoot: URL?,
         isActive: Bool,
         envVars: [String: String] = [:],
+        restoreMode: SessionRestoreMode = .prompt,
+        preservePlaceholders: Set<UUID> = [],
         isGitRepository: Bool = false
     ) {
+        guard !isTornDown else { return }
         self.repositoryRoot = repositoryRoot?.standardizedFileURL
         self.isActiveSurface = isActive
         self.lastIsolationMode = session.isolationMode
@@ -399,7 +427,7 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             }
         }
 
-        if let pendingRestore = session.pendingRestore {
+        if let pendingRestore = session.pendingRestore, session.leafSnapshots.isEmpty {
             showRestoreOverlay(session: session, descriptor: pendingRestore)
             return
         }
@@ -415,21 +443,37 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             leafHosts.removeValue(forKey: leafID)
             pendingWorkingDirectories.removeValue(forKey: leafID)
         }
+        for leafID in leafPlaceholders.keys where !validLeafIDs.contains(leafID) {
+            leafPlaceholders.removeValue(forKey: leafID)?.removeFromSuperview()
+            leafLaunches.removeValue(forKey: leafID)?.cancel()
+            failedLeaves.remove(leafID)
+        }
 
         for leafID in leaves {
+            // Radar can enrich agent identity while the surface stays alive.
+            if var current = leafSnapshots[leafID], let incoming = session.leafSnapshots[leafID] {
+                current.agentKind = incoming.agentKind
+                current.resumeSessionID = incoming.resumeSessionID
+                leafSnapshots[leafID] = current
+            }
             let launchCommand: String? = (leafID == session.id) ? session.initialCommand : nil
-            let host = ensureLeafHost(
+            ensureLeafHost(
                 leafID: leafID,
-                defaultDirectory: session.workingDirectory,
+                session: session,
+                workspaceID: workspaceID,
+                snapshot: session.leafSnapshots[leafID],
+                defaultDirectory: session.leafSnapshots[leafID].map { URL(fileURLWithPath: $0.workingDirectoryPath) } ?? session.workingDirectory,
                 initialCommand: launchCommand,
                 envVars: envVars,
+                restoreMode: restoreMode,
+                preservePlaceholder: preservePlaceholders.contains(leafID),
                 context: isMultiPane ? .split : .window
             )
-            host.repositoryRoot = self.repositoryRoot
+            leafHosts[leafID]?.repositoryRoot = self.repositoryRoot
         }
 
         if activeLeafIDValue.map({ !leaves.contains($0) }) ?? true {
-            activeLeafIDValue = leaves.first
+            activeLeafIDValue = session.focusedLeafID.flatMap { leaves.contains($0) ? $0 : nil } ?? leaves.first
         }
 
         if renderedSplitRoot != session.splitRoot {
@@ -455,6 +499,12 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     }
 
     func tearDown() {
+        isTornDown = true
+        metadataTask?.cancel()
+        metadataTask = nil
+        for task in leafLaunches.values { task.cancel() }
+        leafLaunches.removeAll()
+        leafPlaceholders.removeAll()
         for host in leafHosts.values {
             host.terminalView.delegate = nil
         }
@@ -501,23 +551,107 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
 
     private func ensureLeafHost(
         leafID: UUID,
+        session: TerminalSession,
+        workspaceID: UUID,
+        snapshot: TerminalLeafSnapshot?,
         defaultDirectory: URL,
         initialCommand: String?,
         envVars: [String: String],
+        restoreMode: SessionRestoreMode,
+        preservePlaceholder: Bool,
         context: TerminalSurfaceContext
-    ) -> TerminalLeafHost {
-        if let existing = leafHosts[leafID] {
-            return existing
-        }
-
+    ) {
+        guard leafHosts[leafID] == nil, leafLaunches[leafID] == nil, !failedLeaves.contains(leafID) else { return }
         let initialDirectory = pendingWorkingDirectories.removeValue(forKey: leafID) ?? defaultDirectory
-        let resolvedCommand = initialCommand.flatMap { Self.loginShellCommand(for: $0) }
+        leafSnapshots[leafID] = snapshot ?? TerminalLeafSnapshot(workingDirectoryPath: initialDirectory.path)
+        showLeafMessage(leafID, text: "Подключение к терминалу…", canRetry: false)
+        leafLaunches[leafID] = Task { [weak self] in
+            guard let self else { return }
+            defer { self.leafLaunches.removeValue(forKey: leafID) }
+            do {
+                let availability: PersistentTerminalAvailability
+                if let reference = snapshot?.persistentReference {
+                    availability = await self.persistentTerminals.availability(reference)
+                } else {
+                    availability = .missing
+                }
+                try Task.checkCancellation()
+                let directoryExists = await Task.detached {
+                    var directory: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: initialDirectory.path, isDirectory: &directory) && directory.boolValue
+                }.value
+                let launchDirectory = directoryExists ? initialDirectory : FileManager.default.homeDirectoryForCurrentUser
+                var commandToStart = initialCommand
+                let needsRestore = availability == .missing && (snapshot?.persistentReference != nil || session.pendingRestore != nil || preservePlaceholder)
+                if needsRestore {
+                    let descriptor = TerminalRestoreDescriptor(
+                        agentKind: snapshot?.agentKind ?? (leafID == session.id ? session.pendingRestore?.agentKind : nil),
+                        resumeSessionID: snapshot?.resumeSessionID ?? (leafID == session.id ? session.pendingRestore?.resumeSessionID : nil),
+                        lastSummary: snapshot?.title,
+                        savedWorkingDirectoryPath: initialDirectory.path, missingSavedDirectory: !directoryExists)
+                    let automatic = session.pendingRestore != nil && restoreMode == .auto && !preservePlaceholder
+                    guard let resumeAgent = self.approvedRestores[leafID] ?? (automatic ? true : nil) else {
+                        self.showLeafRestore(leafID, session: session, descriptor: descriptor)
+                        return
+                    }
+                    commandToStart = resumeAgent ? descriptor.resumeCommand ?? descriptor.agentLaunchFallbackCommand : nil
+                }
+                let (reference, attachment) = try await self.persistentTerminals.openLeaf(
+                    leafID: leafID, sessionID: session.id, tabID: self.tabID, workspaceID: workspaceID,
+                    directory: launchDirectory, initialCommand: commandToStart, environment: envVars,
+                    reference: snapshot?.persistentReference,
+                    replaceMissing: needsRestore,
+                    agentKind: snapshot?.agentKind ?? session.detectedAgentKind ?? session.pendingRestore?.agentKind,
+                    didReserve: { reference in
+                        self.leafSnapshots[leafID]?.persistentReference = reference
+                        if let value = self.leafSnapshots[leafID] { self.onLeafSnapshotChanged?(self.tabID, leafID, value) }
+                    })
+                guard !Task.isCancelled, self.renderedSplitRoot?.leafSessionIDs.contains(leafID) == true else { return }
+                self.leafSnapshots[leafID]?.persistentReference = reference
+                self.approvedRestores.removeValue(forKey: leafID)
+                let script = "exec " + ([attachment.executableURL.path] + attachment.arguments)
+                    .map(PluginActionService.shellQuote).joined(separator: " ")
+                let command = "/bin/sh -c " + PluginActionService.shellQuote(script)
+                self.installLeafHost(leafID: leafID, directory: launchDirectory, command: command,
+                                     envVars: attachment.environment, context: context)
+                self.leafPlaceholders.removeValue(forKey: leafID)?.removeFromSuperview()
+                if let tree = self.renderedSplitRoot { self.rebuildSplitHierarchy(for: tree) }
+                self.onLeafConnected?(self.tabID, leafID)
+                self.startMetadataRefresh()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.failedLeaves.insert(leafID)
+                self.showLeafMessage(leafID, text: error.localizedDescription, canRetry: true)
+                if let tree = self.renderedSplitRoot { self.rebuildSplitHierarchy(for: tree) }
+            }
+        }
+    }
+
+    private func showLeafRestore(_ leafID: UUID, session: TerminalSession, descriptor: TerminalRestoreDescriptor) {
+        failedLeaves.insert(leafID)
+        let overlay = TerminalRestoreOverlayView()
+        overlay.configure(session: session, descriptor: descriptor)
+        let restore: (Bool) -> Void = { [weak self] resumeAgent in
+            guard let self, let snapshot = self.leafSnapshots[leafID] else { return }
+            self.approvedRestores[leafID] = resumeAgent
+            self.failedLeaves.remove(leafID)
+            self.onLeafSnapshotChanged?(self.tabID, leafID, snapshot)
+        }
+        overlay.onResume = { restore(true) }
+        overlay.onOpenShell = { restore(false) }
+        leafPlaceholders.removeValue(forKey: leafID)?.removeFromSuperview()
+        leafPlaceholders[leafID] = overlay
+        if let tree = renderedSplitRoot { rebuildSplitHierarchy(for: tree) }
+    }
+
+    private func installLeafHost(leafID: UUID, directory: URL, command: String,
+                                 envVars: [String: String], context: TerminalSurfaceContext) {
         let host = TerminalLeafHost(
             leafID: leafID,
             tabID: tabID,
             controller: controller,
-            workingDirectory: initialDirectory,
-            command: resolvedCommand,
+            workingDirectory: directory,
+            command: command,
             envVars: envVars,
             context: context
         )
@@ -540,7 +674,7 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             self?.handleFocusChanged(from: host, focused: focused)
         }
         host.onCloseRequested = { [weak self] host, processAlive in
-            self?.onCloseLeaf?(host.tabID, host.leafID, processAlive)
+            self?.handleClientClose(host, processAlive: processAlive)
         }
         host.onOpenFileLink = { [weak self] url, line, column in
             self?.onOpenFileLink?(url, line, column)
@@ -548,7 +682,81 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         host.repositoryRoot = repositoryRoot
 
         leafHosts[leafID] = host
-        return host
+        host.terminalView.setSurfaceVisible(isActiveSurface)
+    }
+
+    private func showLeafMessage(_ leafID: UUID, text: String, canRetry: Bool) {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .center
+        let stack = NSStackView(views: [label])
+        stack.orientation = .vertical
+        stack.spacing = 12
+        if canRetry {
+            let retry = NSButton(title: "Повторить подключение", target: self, action: #selector(retryLeaf(_:)))
+            retry.identifier = NSUserInterfaceItemIdentifier(leafID.uuidString)
+            stack.addArrangedSubview(retry)
+        }
+        let container = NSView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -32),
+        ])
+        leafPlaceholders[leafID]?.removeFromSuperview()
+        leafPlaceholders[leafID] = container
+    }
+
+    @objc private func retryLeaf(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue, let leafID = UUID(uuidString: raw),
+              let snapshot = leafSnapshots[leafID] else { return }
+        failedLeaves.remove(leafID)
+        onLeafSnapshotChanged?(tabID, leafID, snapshot)
+    }
+
+    private func startMetadataRefresh() {
+        guard metadataTask == nil else { return }
+        let persistentTerminals = persistentTerminals
+        metadataTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                if self?.isActiveSurface == true {
+                    let references = self?.leafSnapshots.compactMapValues(\.persistentReference) ?? [:]
+                    for (leafID, reference) in references {
+                        guard let metadata = try? await persistentTerminals.metadata(reference),
+                              let host = self?.leafHosts[leafID] else { continue }
+                        self?.handleDirectoryChanged(from: host, url: URL(fileURLWithPath: metadata.workingDirectoryPath))
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+    }
+
+    private func handleClientClose(_ host: TerminalLeafHost, processAlive: Bool) {
+        guard !isTornDown, !persistentTerminals.isClosing(tabID: tabID, leafID: host.leafID) else { return }
+        if processAlive {
+            onCloseLeaf?(tabID, host.leafID, true)
+            return
+        }
+        guard let reference = leafSnapshots[host.leafID]?.persistentReference else { return }
+        let persistentTerminals = persistentTerminals
+        Task { [weak self, weak host] in
+            let availability = await persistentTerminals.availability(reference)
+            guard let self, let host, !self.isTornDown, self.leafHosts[host.leafID] === host,
+                  !persistentTerminals.isClosing(tabID: self.tabID, leafID: host.leafID) else { return }
+            if availability == .missing {
+                self.onCloseLeaf?(self.tabID, host.leafID, false)
+                return
+            }
+            host.terminalView.delegate = nil
+            self.leafHosts.removeValue(forKey: host.leafID)
+            self.failedLeaves.insert(host.leafID)
+            self.showLeafMessage(host.leafID, text: "Подключение к терминалу прервано.", canRetry: true)
+            if let tree = self.renderedSplitRoot { self.rebuildSplitHierarchy(for: tree) }
+        }
     }
 
     private func rebuildSplitHierarchy(for splitRoot: TerminalSplitNode) {
@@ -580,23 +788,64 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         }
     }
 
-    private func buildSplitView(from node: TerminalSplitNode) -> NSView {
+    var requestedPersistentReferences: [PersistentTerminalReference] {
+        isActiveSurface ? leafSnapshots.values.compactMap(\.persistentReference) : []
+    }
+
+    #if DEBUG
+    var attachmentDiagnostics: String {
+        var ancestors: [String] = []
+        var ancestor: NSView? = self
+        while let view = ancestor {
+            ancestors.append("\(type(of: view))=\(view.frame)")
+            ancestor = view.superview
+        }
+        return "window=\(String(describing: window?.frame)) " + ancestors.joined(separator: " → ") + "\n" + leafSnapshots.keys.sorted { $0.uuidString < $1.uuidString }.map { id in
+            let host = leafHosts[id]
+            return "leaf=\(id) active=\(isActiveSurface) host=\(host != nil) frame=\(String(describing: host?.terminalView.frame)) parent=\(String(describing: host?.containerView.frame)) split=\(String(describing: host?.containerView.superview?.frame)) tab=\(frame) window=\(host?.terminalView.window != nil) surface=\(host?.terminalView.attachedSurface != nil) failed=\(failedLeaves.contains(id))"
+        }.joined(separator: "\n")
+    }
+    #endif
+
+    var hasUnprotectedTerminal: Bool {
+        leafHosts.keys.contains { leafSnapshots[$0]?.persistentReference == nil }
+    }
+
+    private func buildSplitView(from node: TerminalSplitNode, path: [Bool] = []) -> NSView {
         switch node {
         case .leaf(let sessionID):
-            return leafHosts[sessionID]?.containerView ?? NSView()
+            return leafHosts[sessionID]?.containerView ?? leafPlaceholders[sessionID] ?? NSView()
 
         case .split(let axis, let ratio, let first, let second):
             let splitView = TerminalSplitView(axis: axis, initialRatio: ratio)
-            splitView.addArrangedSubview(buildSplitView(from: first))
-            splitView.addArrangedSubview(buildSplitView(from: second))
+            splitView.addArrangedSubview(buildSplitView(from: first, path: path + [false]))
+            splitView.addArrangedSubview(buildSplitView(from: second, path: path + [true]))
+            splitView.onRatioChanged = { [weak self] ratio in
+                guard let self, let root = self.renderedSplitRoot else { return }
+                let updated = Self.updatingRatio(root, path: path[...], ratio: ratio)
+                self.renderedSplitRoot = updated
+                self.onSplitRootChanged?(self.tabID, updated)
+            }
             return splitView
         }
+    }
+
+    private static func updatingRatio(_ node: TerminalSplitNode, path: ArraySlice<Bool>, ratio: Double) -> TerminalSplitNode {
+        guard case .split(let axis, let oldRatio, let first, let second) = node else { return node }
+        guard let next = path.first else { return .split(axis: axis, ratio: ratio, first: first, second: second) }
+        return .split(axis: axis, ratio: oldRatio,
+            first: next ? first : updatingRatio(first, path: path.dropFirst(), ratio: ratio),
+            second: next ? updatingRatio(second, path: path.dropFirst(), ratio: ratio) : second)
     }
 
     private func handleTitleChanged(from host: TerminalLeafHost, title: String) {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         host.title = trimmed
+        if leafSnapshots[host.leafID]?.title != trimmed {
+            leafSnapshots[host.leafID]?.title = trimmed
+            if let value = leafSnapshots[host.leafID] { onLeafSnapshotChanged?(tabID, host.leafID, value) }
+        }
         let currentActive = activeLeafID
         if currentActive == nil || currentActive == host.leafID {
             onTitleChanged?(host.tabID, trimmed)
@@ -605,6 +854,10 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
 
     private func handleDirectoryChanged(from host: TerminalLeafHost, url: URL) {
         host.workingDirectory = url
+        if leafSnapshots[host.leafID]?.workingDirectoryPath != url.path {
+            leafSnapshots[host.leafID]?.workingDirectoryPath = url.path
+            if let value = leafSnapshots[host.leafID] { onLeafSnapshotChanged?(tabID, host.leafID, value) }
+        }
         let currentActive = activeLeafID
         if currentActive == nil || currentActive == host.leafID {
             onDirectoryChanged?(host.tabID, url)
@@ -636,13 +889,6 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         onDirectoryChanged?(host.tabID, host.workingDirectory)
     }
 
-    private static func loginShellCommand(for rawCommand: String) -> String? {
-        let trimmed = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let script = "\(trimmed); exec zsh -il"
-        let escaped = script.replacingOccurrences(of: "'", with: "'\\''")
-        return "/bin/zsh -ilc '\(escaped)'"
-    }
 }
 
 @MainActor
@@ -1029,8 +1275,10 @@ extension TerminalPaneContainerView: HTThemeRefreshable {
 
 @MainActor
 private final class TerminalSplitView: HTSplitView {
-    private let initialRatio: CGFloat
+    var onRatioChanged: ((Double) -> Void)?
+    private var initialRatio: CGFloat
     private var didApplyInitialRatio = false
+    private var lastLayoutSize: NSSize = .zero
 
     init(axis: TerminalSplitAxis, initialRatio: Double) {
         self.initialRatio = CGFloat(min(max(initialRatio, 0.1), 0.9))
@@ -1046,11 +1294,25 @@ private final class TerminalSplitView: HTSplitView {
 
     override func layout() {
         super.layout()
-        guard !didApplyInitialRatio, arrangedSubviews.count == 2 else { return }
+        guard arrangedSubviews.count == 2, bounds.width > 40, bounds.height > 40,
+              !didApplyInitialRatio || lastLayoutSize != bounds.size else { return }
         let total = isVertical ? bounds.width : bounds.height
-        guard total > 40 else { return }
         didApplyInitialRatio = true
-        setPosition(total * initialRatio, ofDividerAt: 0)
+        lastLayoutSize = bounds.size
+        // Async leaf creation can first lay out a nested split at only a few
+        // points high. Recompute both dimensions once its container expands.
+        adjustSubviews()
+        setPosition((total - dividerThickness) * initialRatio, ofDividerAt: 0)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        super.mouseDown(with: event)
+        guard didApplyInitialRatio, let first = arrangedSubviews.first else { return }
+        let total = isVertical ? bounds.width : bounds.height
+        guard total > 0 else { return }
+        let position = isVertical ? first.frame.maxX : first.frame.maxY
+        initialRatio = min(max(position / max(1, total - dividerThickness), 0.1), 0.9)
+        onRatioChanged?(Double(initialRatio))
     }
 }
 

@@ -34,6 +34,18 @@ public enum GitServiceError: Error, LocalizedError, Sendable, Equatable {
 public actor GitService {
     public let gitExecutableURL: URL
     private let onCommandExecuted: (@Sendable (GitCommandLogEntry) -> Void)?
+    private var activeCommandCount = 0
+    private var updatePrepared = false
+
+    /// Atomically checks idleness and prevents a command from starting after the check.
+    public func prepareForAppUpdate() throws {
+        guard activeCommandCount == 0 else {
+            throw GitServiceError.invalidOutput("Обновление отложено: выполняется Git-операция.")
+        }
+        updatePrepared = true
+    }
+
+    public func cancelAppUpdatePreparation() { updatePrepared = false }
 
     public init(
         gitExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/git"),
@@ -316,6 +328,9 @@ public actor GitService {
         acceptedExitCodes: Set<Int32> = [0],
         logOutput: Bool = false
     ) async throws -> CommandOutput {
+        guard !updatePrepared else { throw GitServiceError.invalidOutput("Подготавливается обновление приложения.") }
+        activeCommandCount += 1
+        defer { activeCommandCount -= 1 }
         let executableURL = gitExecutableURL
         let workingDir = repoURL.standardizedFileURL
 

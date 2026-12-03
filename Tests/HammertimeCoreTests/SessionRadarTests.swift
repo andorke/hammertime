@@ -5,6 +5,57 @@ import Testing
 
 @Suite("SessionRadar")
 struct SessionRadarTests {
+    @Test("Persistent leaves deduplicate child processes and peer manifests; reconnect never resumes")
+    func persistentLeaves() {
+        let reference = PersistentTerminalReference(namespaceID: UUID(), runtimeID: "test", leafID: UUID())
+        let owner = PersistentTerminalOwner(instanceID: UUID(), process: .init(pid: 700, uid: 501, startSeconds: 1, startMicroseconds: 0), bundleID: "dev.hammertime.app.dev")
+        let record = PersistentTerminalRecord(reference: reference, sessionID: reference.leafID,
+            tabID: UUID(), workspaceID: UUID(), workingDirectoryPath: "/repo", state: .running, owner: owner)
+        let process = LiveCLIProcessRecord(pid: 710, ppid: 709, uid: 501, tty: "ttys001",
+            executablePath: "/bin/codex", arguments: ["codex", "resume", "session-one"],
+            workingDirectory: URL(fileURLWithPath: "/repo"), parentAppName: nil, parentAppPID: nil,
+            agentKind: .codex, extractedSessionID: "session-one", isRunningActively: true, startedAt: nil,
+            persistentReference: reference)
+        let peer = LiveInstanceManifest(pid: 700, appDisplayName: "Hammertime Dev", bundleIdentifier: owner.bundleID,
+            isDevMode: true, terminals: [LivePublishedTerminal(tabID: record.tabID, workspaceID: record.workspaceID,
+                workspaceName: "repo", workspaceRootPath: "/repo", title: "work", workingDirectoryPath: "/repo",
+                agentKind: .codex, resumeSessionID: "session-one", status: .working, lastActivityAt: Date(),
+                persistentReferences: [reference.leafID: reference])])
+        let snapshot = SessionRadarEngine.aggregate(workspaces: [], internalTerminals: [],
+            liveProcesses: [process, process], storedSessions: [], peerInstances: [peer], persistentRecords: [record])
+        #expect(snapshot.items.count == 1)
+        #expect(snapshot.items.first?.origin == .persistentTerminal(reference: reference, owner: owner))
+        #expect(snapshot.items.first?.resumeCommand == nil)
+        #expect(snapshot.items.first?.primaryActionTitle == "Перейти")
+        var orphan = record
+        orphan.owner = nil
+        let detached = SessionRadarEngine.aggregate(workspaces: [], internalTerminals: [], liveProcesses: [process],
+            storedSessions: [], persistentRecords: [orphan])
+        #expect(detached.items.first?.primaryActionTitle == "Подключиться")
+        #expect(detached.items.first?.resumeCommand == nil)
+        #expect(detached.items.first?.origin.isLiveExternalProcess == false)
+    }
+
+    @Test("Two persistent agents in the same directory retain their leaf identity")
+    func persistentMetadataUsesIdentity() {
+        let first = PersistentTerminalReference(namespaceID: UUID(), runtimeID: "test", leafID: UUID())
+        let second = PersistentTerminalReference(namespaceID: first.namespaceID, runtimeID: "test", leafID: UUID())
+        let cwd = URL(fileURLWithPath: "/repo")
+        let processes = [first, second].enumerated().map { index, reference in
+            LiveCLIProcessRecord(pid: Int32(800 + index), ppid: 790, uid: 501, tty: "ttys001",
+                executablePath: "/bin/codex", arguments: ["codex"], workingDirectory: cwd,
+                parentAppName: nil, parentAppPID: nil, agentKind: .codex, extractedSessionID: "session-\(index)",
+                isRunningActively: true, startedAt: nil, persistentReference: reference)
+        }
+        let candidates = [second, first].map { reference in
+            InternalTerminalResumeCandidate(tabID: reference.leafID, workingDirectory: cwd, inferredAgentKind: .codex,
+                                            persistentReference: reference)
+        }
+        let resolved = SessionRadarEngine.matchInternalTerminalSessions(candidates: candidates, ownProcesses: processes, storedSessions: [])
+        #expect(resolved[first.leafID]?.resumeSessionID == "session-0")
+        #expect(resolved[second.leafID]?.resumeSessionID == "session-1")
+    }
+
     @Test("Builds safely quoted resume commands and rejects invalid session IDs")
     func buildsSafeResumeCommands() {
         #expect(

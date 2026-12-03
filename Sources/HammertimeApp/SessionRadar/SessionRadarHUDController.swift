@@ -457,9 +457,9 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
         }
 
         if displayedItems.isEmpty {
-            emptyLabel.stringValue = snapshot.items.isEmpty
+            emptyLabel.stringValue = snapshot.diagnostic ?? (snapshot.items.isEmpty
                 ? "Нет активных или недавних CLI-сессий для открытых воркспейсов."
-                : "Ничего не найдено по текущему фильтру."
+                : "Ничего не найдено по текущему фильтру.")
             emptyLabel.isHidden = false
         } else {
             emptyLabel.isHidden = true
@@ -668,7 +668,7 @@ private final class SessionRadarRowCellView: NSTableCellView, HTThemeRefreshable
         let badgeColor: NSColor
         if let item = currentItem {
             switch item.origin {
-            case .hammertimeBackground:
+            case .hammertimeBackground, .persistentTerminal:
                 badgeColor = HTColors.signalLive
             case .externalProcess:
                 badgeColor = HTColors.accent
@@ -866,6 +866,9 @@ private final class SessionRadarPreviewView: NSView, HTThemeRefreshable {
             }
         case .recentHistory:
             primaryActionButton.title = "Продолжить в HT ↵"
+            parentAppButton.isHidden = true
+        case .persistentTerminal:
+            primaryActionButton.title = item.primaryActionTitle + " ↵"
             parentAppButton.isHidden = true
         }
 

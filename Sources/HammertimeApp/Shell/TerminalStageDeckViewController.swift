@@ -189,6 +189,7 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
             let env = terminalEnvProvider?(workspace, item.session) ?? [:]
             let termView = mainAreaController.borrowTerminalView(
                 for: item.tabID,
+                workspaceID: workspace.id,
                 session: item.session,
                 config: config,
                 environment: env
@@ -237,6 +238,7 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
         if mode == .split || slots.count <= 2 {
             let hStack = NSStackView(views: slots)
             hStack.orientation = .horizontal
+            hStack.alignment = .top
             hStack.distribution = .fillEqually
             hStack.spacing = 6
             hStack.translatesAutoresizingMaskIntoConstraints = false
@@ -247,20 +249,24 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
                 hStack.trailingAnchor.constraint(equalTo: deckContainer.trailingAnchor),
                 hStack.bottomAnchor.constraint(equalTo: deckContainer.bottomAnchor),
             ])
+            NSLayoutConstraint.activate(slots.map { $0.heightAnchor.constraint(equalTo: hStack.heightAnchor) })
         } else {
             // 2×2 Swarm grid
             let topRow = NSStackView(views: Array(slots.prefix(2)))
             topRow.orientation = .horizontal
+            topRow.alignment = .top
             topRow.distribution = .fillEqually
             topRow.spacing = 6
 
             let bottomRow = NSStackView(views: Array(slots.dropFirst(2)))
             bottomRow.orientation = .horizontal
+            bottomRow.alignment = .top
             bottomRow.distribution = .fillEqually
             bottomRow.spacing = 6
 
             let vStack = NSStackView(views: [topRow, bottomRow])
             vStack.orientation = .vertical
+            vStack.alignment = .leading
             vStack.distribution = .fillEqually
             vStack.spacing = 6
             vStack.translatesAutoresizingMaskIntoConstraints = false
@@ -270,7 +276,11 @@ final class TerminalStageDeckViewController: NSViewController, HTThemeRefreshabl
                 vStack.leadingAnchor.constraint(equalTo: deckContainer.leadingAnchor),
                 vStack.trailingAnchor.constraint(equalTo: deckContainer.trailingAnchor),
                 vStack.bottomAnchor.constraint(equalTo: deckContainer.bottomAnchor),
+                topRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
+                bottomRow.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             ])
+            NSLayoutConstraint.activate(slots.prefix(2).map { $0.heightAnchor.constraint(equalTo: topRow.heightAnchor) }
+                + slots.dropFirst(2).map { $0.heightAnchor.constraint(equalTo: bottomRow.heightAnchor) })
         }
 
         deckContainer.needsLayout = true
@@ -469,6 +479,7 @@ private final class DeckTerminalSlotView: HTIslandView {
             divider.topAnchor.constraint(equalTo: headerView.bottomAnchor),
             divider.leadingAnchor.constraint(equalTo: leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            divider.heightAnchor.constraint(equalToConstant: 1),
 
             terminalHost.topAnchor.constraint(equalTo: divider.bottomAnchor),
             terminalHost.leadingAnchor.constraint(equalTo: leadingAnchor),

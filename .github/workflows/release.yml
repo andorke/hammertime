@@ -18,7 +18,11 @@ jobs:
         run: swift test
 
       - name: Build app bundle
-        run: ./Scripts/build-app.sh --release --no-install --xcodebuild
+        run: |
+          set -euo pipefail
+          export HAMMERTIME_VERSION="${GITHUB_REF_NAME#v}"
+          export HAMMERTIME_BUILD_NUMBER="$(date -u +%Y%m%d%H%M%S)"
+          ./Scripts/build-app.sh --release --no-install --xcodebuild
 
       - name: Verify bundle resources and accessors
         run: |
@@ -36,8 +40,6 @@ jobs:
       - name: Package archive & checksum
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/Hammertime.app/Contents/Info.plist
-          codesign --force --deep --sign - dist/Hammertime.app
           codesign --verify --deep --strict dist/Hammertime.app
           ARCHIVE="Hammertime-${VERSION}-arm64.zip"
           ditto -c -k --sequesterRsrc --keepParent dist/Hammertime.app "dist/$ARCHIVE"
@@ -50,16 +52,11 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           INSTALL_NOTES="### Installation
-          Install via terminal (no Gatekeeper quarantine):
-          \`\`\`bash
-          curl -fsSL https://andorke.github.io/hammertime/install.sh | bash
-          \`\`\`
+          Download \`${ARCHIVE}\` in your browser and extract it.
+          For an existing installation, run the bundled \`hammer update --bundle /path/to/Hammertime.app --target /Applications/Hammertime.app\`.
+          Quit Hammertime before replacing it, then reopen it to pick up saved work. Finish any live work in a legacy version before quitting."
 
-          Or download \`${ARCHIVE}\` manually, unzip it, move \`Hammertime.app\` to \`/Applications\`, and clear the quarantine attribute:
-          \`\`\`bash
-          xattr -cr /Applications/Hammertime.app
-          \`\`\`"
-
+          RELEASE_ASSETS=("dist/${ARCHIVE}" "dist/${ARCHIVE}.sha256")
           CHANGELOG_BODY=""
           if [ -f CHANGELOG.md ]; then
             CHANGELOG_BODY=$(awk -v ver="$VERSION" '
@@ -80,15 +77,18 @@ jobs:
           if [ -n "$CHANGELOG_BODY" ]; then
             printf '%s\n\n%s\n' "$CHANGELOG_BODY" "$INSTALL_NOTES" > dist/release-notes.md
             gh release create "$GITHUB_REF_NAME" \
-              "dist/${ARCHIVE}" \
-              "dist/${ARCHIVE}.sha256" \
+              "${RELEASE_ASSETS[@]}" \
               --title "$GITHUB_REF_NAME" \
               --notes-file dist/release-notes.md
           else
+            printf '%s\n' "$INSTALL_NOTES" > dist/release-notes.md
             gh release create "$GITHUB_REF_NAME" \
-              "dist/${ARCHIVE}" \
-              "dist/${ARCHIVE}.sha256" \
+              "${RELEASE_ASSETS[@]}" \
               --title "$GITHUB_REF_NAME" \
               --generate-notes \
-              --notes "$INSTALL_NOTES"
+              --notes-file dist/release-notes.md
           fi
+
+      - name: Remove temporary signing keychain
+        if: always() && vars.HAMMERTIME_SIGNED_UPDATES == 'true'
+        run: security delete-keychain "$RUNNER_TEMP/hammertime.keychain-db"

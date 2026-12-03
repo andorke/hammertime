@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 
 public struct LivePublishedTerminal: Codable, Equatable, Sendable {
+    public let persistentReferences: [UUID: PersistentTerminalReference]?
     public let tabID: UUID
     public let workspaceID: UUID
     public let workspaceName: String
@@ -33,7 +34,8 @@ public struct LivePublishedTerminal: Codable, Equatable, Sendable {
         summary: String? = nil,
         status: RadarSessionStatus,
         lastActivityAt: Date,
-        isPendingRestore: Bool = false
+        isPendingRestore: Bool = false,
+        persistentReferences: [UUID: PersistentTerminalReference]? = nil
     ) {
         self.tabID = tabID
         self.workspaceID = workspaceID
@@ -50,6 +52,7 @@ public struct LivePublishedTerminal: Codable, Equatable, Sendable {
         self.status = status
         self.lastActivityAt = lastActivityAt
         self.isPendingRestore = isPendingRestore
+        self.persistentReferences = persistentReferences
     }
 
     public var effectiveDisplayTitle: String {
@@ -71,6 +74,12 @@ public struct LiveInstanceManifest: Codable, Equatable, Sendable {
     public let isDevMode: Bool
     public let updatedAt: Date
     public let terminals: [LivePublishedTerminal]
+    public let instanceID: UUID?
+    public let processIdentity: TerminalProcessIdentity?
+    public let persistentTerminalProtocol: Int?
+    public let bundlePath: String?
+    public let updateSocketPath: String?
+    public let updateProtocol: Int?
 
     public init(
         pid: Int32,
@@ -79,7 +88,11 @@ public struct LiveInstanceManifest: Codable, Equatable, Sendable {
         bundleIdentifier: String?,
         isDevMode: Bool,
         updatedAt: Date = Date(),
-        terminals: [LivePublishedTerminal]
+        terminals: [LivePublishedTerminal],
+        instanceID: UUID? = nil,
+        processIdentity: TerminalProcessIdentity? = nil,
+        persistentTerminalProtocol: Int? = nil,
+        bundlePath: String? = nil, updateSocketPath: String? = nil, updateProtocol: Int? = nil
     ) {
         self.pid = pid
         self.uid = uid
@@ -88,6 +101,12 @@ public struct LiveInstanceManifest: Codable, Equatable, Sendable {
         self.isDevMode = isDevMode
         self.updatedAt = updatedAt
         self.terminals = terminals
+        self.instanceID = instanceID
+        self.processIdentity = processIdentity
+        self.persistentTerminalProtocol = persistentTerminalProtocol
+        self.bundlePath = bundlePath
+        self.updateSocketPath = updateSocketPath
+        self.updateProtocol = updateProtocol
     }
 }
 
@@ -127,6 +146,7 @@ public final class LiveInstanceSessionRegistry: Sendable {
         }
         let data = try Self.makeEncoder().encode(manifest)
         try data.write(to: manifestURL(forPID: manifest.pid), options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifestURL(forPID: manifest.pid).path)
     }
 
     public func remove(pid: Int32) {
@@ -154,7 +174,8 @@ public final class LiveInstanceSessionRegistry: Sendable {
         for url in urls where url.pathExtension == "json" && url.lastPathComponent.hasPrefix("pid-") {
             guard let data = try? Data(contentsOf: url),
                   let manifest = try? decoder.decode(LiveInstanceManifest.self, from: data) else {
-                if pruneStale {
+                let pid = Int32(url.deletingPathExtension().lastPathComponent.dropFirst(4))
+                if pruneStale, pid == nil || !isAlive(pid!) {
                     try? fm.removeItem(at: url)
                 }
                 continue
@@ -175,6 +196,37 @@ public final class LiveInstanceSessionRegistry: Sendable {
                 return $0.updatedAt > $1.updatedAt
             }
             return $0.pid < $1.pid
+        }
+    }
+
+    /// A separate fail-closed check: display-oriented peer discovery may skip bad
+    /// files, but enabling a new persistence protocol must not ignore a live writer.
+    public func requirePersistentTerminalWriters(excludingPID: Int32 = getpid(), additionalWriterPIDs: [Int32] = []) throws {
+        for pid in additionalWriterPIDs where pid > 0 && pid != excludingPID {
+            if Darwin.kill(pid, 0) == -1 && errno == ESRCH { continue }
+            guard FileManager.default.fileExists(atPath: manifestURL(forPID: pid).path) else {
+                throw PersistentTerminalError.incompatible("Открыт экземпляр Hammertime без сведений о формате сессий (PID \(pid)).")
+            }
+        }
+        guard FileManager.default.fileExists(atPath: liveInstancesDirectory.path) else { return }
+        let urls = try FileManager.default.contentsOfDirectory(at: liveInstancesDirectory, includingPropertiesForKeys: nil)
+        guard urls.count <= 4096 else { throw PersistentTerminalError.unavailable("Не удалось проверить экземпляры Hammertime.") }
+        for url in urls where url.pathExtension == "json" && url.lastPathComponent.hasPrefix("pid-") {
+            let rawPID = url.deletingPathExtension().lastPathComponent.dropFirst(4)
+            guard let pid = Int32(rawPID), pid != excludingPID, pid > 0 else { continue }
+            if Darwin.kill(pid, 0) == -1 && errno == ESRCH { continue }
+            var info = stat()
+            guard lstat(url.path, &info) == 0, info.st_uid == geteuid(), (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size <= 1_048_576,
+                  let manifest = try? Self.makeDecoder().decode(LiveInstanceManifest.self, from: Data(contentsOf: url)),
+                  manifest.pid == pid, manifest.uid == geteuid(), manifest.instanceID != nil,
+                  let identity = manifest.processIdentity, identity.pid == pid, identity.uid == geteuid() else {
+                throw PersistentTerminalError.incompatible("Открыт экземпляр Hammertime с неизвестным форматом сессий (PID \(pid)).")
+            }
+            if identity.status == .gone { continue }
+            guard identity.status == .alive, manifest.persistentTerminalProtocol == 1 else {
+                throw PersistentTerminalError.incompatible("Открытый экземпляр Hammertime не поддерживает устойчивые сессии (PID \(pid)).")
+            }
         }
     }
 

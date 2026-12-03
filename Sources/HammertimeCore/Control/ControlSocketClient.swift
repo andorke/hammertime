@@ -5,7 +5,8 @@ public enum ControlSocketClient {
     public static func send(
         _ request: ControlRequest,
         socketPath: String,
-        timeoutSeconds: Double = 1.0
+        timeoutSeconds: Double = 1.0,
+        expectedOwner: TerminalProcessIdentity? = nil
     ) throws -> ControlResponse {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
@@ -42,6 +43,19 @@ public enum ControlSocketClient {
         }
         guard connectResult == 0 else {
             throw ControlSocketError.connectFailed(errno)
+        }
+        var peerUID: uid_t = 0
+        var peerGID: gid_t = 0
+        guard getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == geteuid() else {
+            throw ControlSocketError.connectFailed(EPERM)
+        }
+        if let expectedOwner {
+            var peerPID: pid_t = 0
+            var size = socklen_t(MemoryLayout<pid_t>.size)
+            guard getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &size) == 0,
+                  TerminalProcessIdentity.read(pid: peerPID) == expectedOwner else {
+                throw ControlSocketError.connectFailed(EPERM)
+            }
         }
 
         var payload = try JSONEncoder().encode(request)
