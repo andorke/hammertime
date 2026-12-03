@@ -156,6 +156,7 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
         let worksByWS = Dictionary(grouping: allWorks, by: \.workspaceID)
         let visibleSlots = appState.visibleStageTerminalSlots()
         let visibleSlotByTabID = Dictionary(uniqueKeysWithValues: visibleSlots.map { ($0.work.tabID, $0) })
+        let collapsedRadarPaths = Set(HammertimeAppDelegate.sharedUIStateStore.cachedLoad().collapsedRadarWorkspaceIDs)
 
         for (index, workspace) in workspaces.enumerated() {
             let wsID = workspace.id
@@ -193,6 +194,7 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
                 branchName: branchName,
                 isActiveWorkspace: wsID == appState.activeWorkspaceID,
                 isCollapsed: appState.collapsedWorkspaceIDs.contains(wsID),
+                isRadarCollapsed: collapsedRadarPaths.contains(workspace.rootURL.path),
                 summary: summary,
                 terminalRows: rowModels,
                 radarSessions: radarSnapshot.externalItems(forWorkspaceID: wsID),
@@ -259,6 +261,26 @@ final class WorkspacePodsListViewController: NSViewController, HTThemeRefreshabl
         }
 
         // Mount or hide the universal "Другие сессии на Mac (N)" card at the bottom of the pods stack.
+        updateOtherSessionsCard(unmatchedSessions, hasWorkspaces: !workspaces.isEmpty)
+    }
+
+    /// Lightweight radar-only refresh used by background 3.5s polling so unchanged terminals,
+    /// main panes, Git tables, and project saves are never touched on radar ticks.
+    func updateRadarSnapshot(_ radarSnapshot: SessionRadarSnapshot, workspaces: [WorkspaceContext]) {
+        guard isViewLoaded else { return }
+        let collapsedRadarPaths = Set(HammertimeAppDelegate.sharedUIStateStore.cachedLoad().collapsedRadarWorkspaceIDs)
+        for workspace in workspaces {
+            guard let card = cardsByWorkspaceID[workspace.id] else { continue }
+            card.updateRadarSessions(
+                radarSnapshot.externalItems(forWorkspaceID: workspace.id),
+                isRadarCollapsed: collapsedRadarPaths.contains(workspace.rootURL.path)
+            )
+        }
+        updateOtherSessionsCard(radarSnapshot.unmatchedExternalAndRecentItems, hasWorkspaces: !workspaces.isEmpty)
+    }
+
+    private func updateOtherSessionsCard(_ unmatchedSessions: [RadarSessionItem], hasWorkspaces: Bool) {
+        emptyStateLabel.isHidden = hasWorkspaces || !unmatchedSessions.isEmpty
         if unmatchedSessions.isEmpty {
             if otherSessionsCard.superview === cardsStack {
                 cardsStack.removeArrangedSubview(otherSessionsCard)
@@ -322,7 +344,7 @@ private final class OtherSessionsPodCardView: HTIslandView {
     private var currentItems: [RadarSessionItem] = []
     private var renderedItems: [RadarSessionItem] = []
     private var rowViews: [WorkspacePodRadarRowView] = []
-    private var isCollapsed = HammertimeAppDelegate.sharedUIStateStore.load().isOtherSessionsRadarCollapsed
+    private var isCollapsed = HammertimeAppDelegate.sharedUIStateStore.cachedLoad().isOtherSessionsRadarCollapsed
 
     init() {
         super.init(surfaceStep: .islandElevated, cornerRadius: HTDesignTokens.Radius.island, showsBorder: true)
@@ -466,7 +488,7 @@ private final class OtherSessionsPodCardView: HTIslandView {
     }
 
     func reloadSharedUIPreferences() {
-        let next = HammertimeAppDelegate.sharedUIStateStore.load().isOtherSessionsRadarCollapsed
+        let next = HammertimeAppDelegate.sharedUIStateStore.cachedLoad().isOtherSessionsRadarCollapsed
         if next != isCollapsed {
             isCollapsed = next
             syncRows()

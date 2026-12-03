@@ -71,6 +71,8 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
     private var gitConsoleEntries: [GitCommandLogEntry] = []
     private var gitConsoleController: GitConsoleWindowController?
     private var systemAppearanceObservation: NSKeyValueObservation?
+    private var lastAppliedTheme: HammertimeTheme?
+    private var lastAppliedPalette: HammertimeColorPalette?
 
     private var activeWindowController: MainWindowController? {
         if let key = NSApp.keyWindow?.windowController as? MainWindowController,
@@ -152,7 +154,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
         hasFinishedLaunching = true
         syncAgentControlServer()
-        applyAppTheme(currentTheme)
+        applyAppTheme(currentTheme, force: true)
         observeSystemAppearanceChanges()
 
         let launchURLs = pendingOpenURLs + parseCLIURLs()
@@ -317,6 +319,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
 
     private func handleApplicationDidBecomeActive() {
         guard hasFinishedLaunching, !isTerminating else { return }
+        Self.sharedUIStateStore.reloadFromDisk()
         for controller in windowControllers {
             controller.invalidateProjectsCache()
             controller.reloadSharedUIPreferences()
@@ -372,6 +375,9 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             cascadeFrom: anchorWindow
         )
         controller.showWindow(nil)
+        let theme = controller.currentTheme
+        let palette = controller.resolvePalette(for: theme)
+        controller.refreshWindowTheme(theme: theme, palette: palette)
         controller.window?.makeKeyAndOrderFront(nil)
         lastActiveWindowController = controller
 
@@ -802,7 +808,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         }
 
         syncAgentControlServer()
-        applyAppTheme(editable.theme)
+        applyAppTheme(editable.theme, force: true)
         refreshSettingsWindow()
     }
 
@@ -835,11 +841,11 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         for controller in windowControllers {
             controller.applyBroadcastTheme(theme)
         }
-        applyAppTheme(theme)
+        applyAppTheme(theme, force: true)
         refreshSettingsWindow()
     }
 
-    static func applyGlobalAppearance(theme: HammertimeTheme, palette: HammertimeColorPalette?) {
+    static func applyGlobalAppearance(theme: HammertimeTheme, palette: HammertimeColorPalette?, force: Bool = false) {
         HTColors.activePalette = palette
 
         switch theme {
@@ -857,7 +863,7 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
             }
         }
 
-        TerminalControllerPool.shared.applyTheme(theme, palette: palette)
+        TerminalControllerPool.shared.applyTheme(theme, palette: palette, force: force)
     }
 
     private func observeSystemAppearanceChanges() {
@@ -865,20 +871,24 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         systemAppearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.currentTheme == .system else { return }
-                TerminalControllerPool.shared.applyTheme(.system, palette: nil)
+                self.lastAppliedTheme = nil
+                self.lastAppliedPalette = nil
+                TerminalControllerPool.shared.applyTheme(.system, palette: nil, force: true)
                 for controller in self.windowControllers {
                     controller.refreshWindowTheme(theme: .system, palette: nil)
-                }
-                for window in NSApp.windows {
-                    refreshHTThemeHierarchy(in: window)
                 }
             }
         }
     }
 
-    private func applyAppTheme(_ theme: HammertimeTheme) {
+    private func applyAppTheme(_ theme: HammertimeTheme, force: Bool = false) {
         let palette = (activeWindowController?.resolvePalette(for: theme)) ?? globalConfig.resolvePalette(for: theme)
-        Self.applyGlobalAppearance(theme: theme, palette: palette)
+        if !force, lastAppliedTheme == theme, lastAppliedPalette == palette {
+            return
+        }
+        lastAppliedTheme = theme
+        lastAppliedPalette = palette
+        Self.applyGlobalAppearance(theme: theme, palette: palette, force: force)
         for controller in windowControllers {
             controller.refreshWindowTheme(theme: theme, palette: palette)
         }
@@ -886,9 +896,6 @@ final class HammertimeAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemVa
         keymapsController?.refreshTheme()
         settingsController?.refreshTheme()
         gitConsoleController?.refreshTheme()
-        for window in NSApp.windows {
-            refreshHTThemeHierarchy(in: window)
-        }
     }
 
     private func openGlobalConfigFile() {
@@ -1906,6 +1913,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private var globalConfig: HammertimeConfig
     private let gitService: GitService
     private var pendingSaveWorkItem: DispatchWorkItem?
+    private var pendingCoalescedSyncWorkItem: DispatchWorkItem?
+    private var projectSaveGeneration: UInt64 = 0
+    private static let projectSaveQueue = DispatchQueue(label: "dev.hammertime.project-save", qos: .utility)
+    private var lastAppliedFallbackTheme: HammertimeTheme?
+    private var lastAppliedFallbackPalette: HammertimeColorPalette?
+    private struct WorktreeOverlayKey: Equatable {
+        let activeRootPath: String
+        let gitHead: String?
+        let worktreeSignature: [String]
+    }
+    private var lastWorktreeOverlayKey: WorktreeOverlayKey?
     private var cachedProjects: [HammertimeProject]?
     private var quickOpenIndexTask: Task<Void, Never>?
     private var hasFinishedInit = false
@@ -2847,11 +2865,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 if self.sessionRadarHUDController.isVisible {
                     self.sessionRadarHUDController.update(snapshot: nextSnapshot)
                 }
-                if itemsChanged || metadataChanged {
-                    self.syncUI()
-                }
                 if metadataChanged {
+                    self.syncUI(scheduleSave: false)
                     self.scheduleProjectSave()
+                } else if itemsChanged {
+                    self.syncRadarUI()
                 }
                 self.onLiveTerminalsChanged?()
             }
@@ -3640,6 +3658,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             return
         }
         let palette = activeConfig.resolvePalette(for: theme)
+        if lastAppliedFallbackTheme == theme, lastAppliedFallbackPalette == palette {
+            return
+        }
+        lastAppliedFallbackTheme = theme
+        lastAppliedFallbackPalette = palette
         HammertimeAppDelegate.applyGlobalAppearance(theme: theme, palette: palette)
         refreshWindowTheme(theme: theme, palette: palette)
     }
@@ -3673,7 +3696,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             self?.saveCurrentProjectNow(force: false)
         }
         pendingSaveWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
     }
 
     func invalidateProjectsCache() {
@@ -3839,17 +3862,39 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             }
         }
 
-        if let saved = try? projectStore.saveProjectMerged(snapshot, baseRevision: lastSyncedProjectRevision) {
-            currentProject = saved
-            lastSyncedProjectRevision = saved.storeRevision
-            hasLocalUnsavedProjectChanges = false
-            if var projects = cachedProjects,
-               let idx = projects.firstIndex(where: { $0.id == saved.id }) {
-                projects[idx] = saved
-                cachedProjects = projects
-            } else {
-                cachedProjects = nil
+        if force {
+            projectSaveGeneration &+= 1
+            if let saved = try? projectStore.saveProjectMerged(snapshot, baseRevision: lastSyncedProjectRevision) {
+                applySavedProjectResult(saved)
             }
+            return
+        }
+
+        projectSaveGeneration &+= 1
+        let generation = projectSaveGeneration
+        let store = projectStore
+        let baseRevision = lastSyncedProjectRevision
+        Self.projectSaveQueue.async { [weak self] in
+            guard let saved = try? store.saveProjectMerged(snapshot, baseRevision: baseRevision) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.projectSaveGeneration == generation else { return }
+                self.applySavedProjectResult(saved)
+            }
+        }
+    }
+
+    private func applySavedProjectResult(_ saved: HammertimeProject) {
+        currentProject = saved
+        lastSyncedProjectRevision = saved.storeRevision
+        hasLocalUnsavedProjectChanges = false
+        if var projects = cachedProjects,
+           let idx = projects.firstIndex(where: { $0.id == saved.id }) {
+            projects[idx] = saved
+            cachedProjects = projects
+        } else {
+            cachedProjects = nil
         }
     }
 
@@ -5831,14 +5876,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func updateTerminalTitle(tabID: UUID, title: String) {
         var didChange = false
         updateTabAcrossWorkspaces(tabID: tabID) { context in
-            didChange = context.updateTerminalSession(tabID: tabID) { session in
+            didChange = context.updateTerminalSessionIfChanged(tabID: tabID) { session in
                 if session.title != title {
                     session.title = title
                 }
             }
         }
         if didChange {
-            syncUI()
+            scheduleSyncUI()
         }
     }
 
@@ -5846,63 +5891,63 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let normalized = url.standardizedFileURL
         var didChange = false
         updateTabAcrossWorkspaces(tabID: tabID) { context in
-            didChange = context.updateTerminalSession(tabID: tabID) { session in
+            didChange = context.updateTerminalSessionIfChanged(tabID: tabID) { session in
                 if session.workingDirectory != normalized {
                     session.workingDirectory = normalized
                 }
             }
         }
         if didChange {
-            syncUI()
+            scheduleSyncUI()
         }
     }
 
     private func markTerminalBell(tabID: UUID) {
         var didChange = false
         updateTabAcrossWorkspaces(tabID: tabID) { context in
-            didChange = context.updateTerminalSession(tabID: tabID) { session in
+            didChange = context.updateTerminalSessionIfChanged(tabID: tabID) { session in
                 if session.activity != .bell {
                     session.activity = .bell
                 }
             }
         }
         if didChange {
-            syncUI()
+            scheduleSyncUI()
         }
     }
 
     private func clearTerminalBell(tabID: UUID, syncAfter: Bool = true) {
         var didChange = false
         updateTabAcrossWorkspaces(tabID: tabID) { context in
-            didChange = context.updateTerminalSession(tabID: tabID) { session in
+            didChange = context.updateTerminalSessionIfChanged(tabID: tabID) { session in
                 if session.activity == .bell {
                     session.activity = .idle
                 }
             }
         }
         if didChange && syncAfter {
-            syncUI()
+            scheduleSyncUI()
         }
     }
 
     private func updateTerminalActivity(tabID: UUID, activity: TerminalActivityState) {
         var didChange = false
         updateTabAcrossWorkspaces(tabID: tabID) { context in
-            _ = context.updateTerminalSession(tabID: tabID) { session in
+            didChange = context.updateTerminalSessionIfChanged(tabID: tabID) { session in
                 if session.activity != .bell, session.activity != activity {
                     session.activity = activity
-                    didChange = true
                 }
             }
         }
         if didChange {
-            syncUI()
+            scheduleSyncUI()
         }
     }
 
     private func updateTerminalCommandFinished(tabID: UUID, exitCode: Int?, durationNanos: UInt64) {
+        var didChange = false
         updateTabAcrossWorkspaces(tabID: tabID) { context in
-            _ = context.updateTerminalSession(tabID: tabID) { session in
+            didChange = context.updateTerminalSessionIfChanged(tabID: tabID) { session in
                 session.lastExitCode = exitCode
                 session.lastCommandDurationNanos = durationNanos
                 if session.activity != .bell {
@@ -5910,10 +5955,34 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
                 }
             }
         }
-        syncUI()
+        if didChange {
+            scheduleSyncUI()
+        }
     }
 
-    private func syncUI() {
+    private func scheduleSyncUI() {
+        guard pendingCoalescedSyncWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingCoalescedSyncWorkItem = nil
+            self.syncUI()
+        }
+        pendingCoalescedSyncWorkItem = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func syncRadarUI() {
+        shellToolbar.updateRadarCounts(
+            live: radarSnapshot.liveWorkingCount,
+            attention: radarSnapshot.attentionCount,
+            external: radarSnapshot.liveExternalCount
+        )
+        leftController.updateRadarSnapshot(radarSnapshot, workspaces: appState.workspaces)
+    }
+
+    private func syncUI(scheduleSave: Bool = true) {
+        pendingCoalescedSyncWorkItem?.cancel()
+        pendingCoalescedSyncWorkItem = nil
         let activeWorkspace = appState.activeWorkspace
         window?.title = activeWorkspace.map { "Hammertime — \($0.name)" } ?? "Hammertime"
 
@@ -5998,7 +6067,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         gitLogController.setWorkspaceRoot(activeWorkspace?.rootURL, gitStatus: activeGitStatus)
         refreshWorktreeOverlays()
 
-        scheduleProjectSave()
+        if scheduleSave {
+            scheduleProjectSave()
+        }
     }
 
     // MARK: - Bifrost Split-Flap ("Табло вылета · МОЛОТИЛКА")
@@ -6267,13 +6338,31 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    private func refreshWorktreeOverlays() {
+    private func refreshWorktreeOverlays(force: Bool = false) {
         guard let activeRoot = appState.activeWorkspace?.rootURL,
-              gitStatuses[appState.activeWorkspaceID ?? UUID()] != nil else {
-            gitLogController.updateOverlays([], branchAnnotations: [:])
+              let activeWSID = appState.activeWorkspaceID,
+              let activeStatus = gitStatuses[activeWSID] else {
+            if lastWorktreeOverlayKey != nil {
+                lastWorktreeOverlayKey = nil
+                worktreeOverlayTask?.cancel()
+                gitLogController.updateOverlays([], branchAnnotations: [:])
+            }
             return
         }
         let works = appState.allTerminalWorks()
+        let worktreeSig = works.compactMap { work -> String? in
+            guard case .worktree(let meta) = work.session.isolationMode else { return nil }
+            return "\(work.tabID.uuidString)|\(meta.branch)|\(meta.worktreePath.path)|\(work.session.activity.rawValue)|\(work.session.agentState.status.rawValue)"
+        }
+        let key = WorktreeOverlayKey(
+            activeRootPath: activeRoot.standardizedFileURL.path,
+            gitHead: activeStatus.branch.head,
+            worktreeSignature: worktreeSig
+        )
+        if !force, key == lastWorktreeOverlayKey {
+            return
+        }
+        lastWorktreeOverlayKey = key
         let service = worktreeService
         worktreeOverlayTask?.cancel()
         worktreeOverlayTask = Task { [weak self] in

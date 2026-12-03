@@ -146,11 +146,11 @@ final class LeftSidebarViewController: NSViewController {
 
     private var gitRows: [GitSidebarRow] = []
     private var collapsedGitSections: Set<GitSidebarSectionKind> = {
-        let raw = HammertimeAppDelegate.sharedUIStateStore.load().collapsedGitSections
+        let raw = HammertimeAppDelegate.sharedUIStateStore.cachedLoad().collapsedGitSections
         return Set(raw.compactMap { GitSidebarSectionKind(rawValue: $0) })
     }()
     private var collapsedSidebarSections: Set<SidebarSection> = {
-        let raw = HammertimeAppDelegate.sharedUIStateStore.load().collapsedSidebarSections
+        let raw = HammertimeAppDelegate.sharedUIStateStore.cachedLoad().collapsedSidebarSections
         return Set(raw.compactMap { SidebarSection(rawValue: $0)?.normalizedActiveSection })
     }()
     private var currentGitStatus: GitRepositoryStatus?
@@ -292,6 +292,11 @@ final class LeftSidebarViewController: NSViewController {
             isRemoteBusy: isGitRemoteBusy
         )
         updateSidebarSectionCollapseVisuals()
+    }
+
+    func updateRadarSnapshot(_ radarSnapshot: SessionRadarSnapshot, workspaces: [WorkspaceContext]) {
+        guard isViewLoaded else { return }
+        workspacePodsController.updateRadarSnapshot(radarSnapshot, workspaces: workspaces)
     }
 
     private func rebuildTerminalRows() {
@@ -591,7 +596,7 @@ final class LeftSidebarViewController: NSViewController {
     }
 
     func reloadSharedUIPreferences() {
-        let shared = HammertimeAppDelegate.sharedUIStateStore.load()
+        let shared = HammertimeAppDelegate.sharedUIStateStore.cachedLoad()
         let nextGit = Set(shared.collapsedGitSections.compactMap { GitSidebarSectionKind(rawValue: $0) })
         let nextSidebar = Set(shared.collapsedSidebarSections.compactMap { SidebarSection(rawValue: $0)?.normalizedActiveSection })
         if nextGit != collapsedGitSections {

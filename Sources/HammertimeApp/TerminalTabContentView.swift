@@ -8,6 +8,8 @@ final class TerminalControllerPool {
 
     let controller: TerminalController
     private let hasGhosttyConfigFile: Bool
+    private var lastAppliedTheme: HammertimeTheme?
+    private var lastAppliedPalette: HammertimeColorPalette?
 
     private init() {
         let configURL = GhosttyThemeParser.defaultConfigURL
@@ -27,7 +29,13 @@ final class TerminalControllerPool {
         }
     }
 
-    func applyTheme(_ theme: HammertimeTheme, palette: HammertimeColorPalette?) {
+    func applyTheme(_ theme: HammertimeTheme, palette: HammertimeColorPalette?, force: Bool = false) {
+        if !force, lastAppliedTheme == theme, lastAppliedPalette == palette {
+            return
+        }
+        lastAppliedTheme = theme
+        lastAppliedPalette = palette
+
         let ghosttyExists = FileManager.default.fileExists(atPath: GhosttyThemeParser.defaultConfigURL.path)
         if theme == .ghostty && ghosttyExists {
             _ = controller.setTerminalConfiguration(TerminalConfiguration())
@@ -110,6 +118,16 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
     private var restoreOverlayView: TerminalRestoreOverlayView?
     private var headerHeightConstraint: NSLayoutConstraint?
     private var showsIsolationHeader = true
+    private struct HeaderRenderKey: Equatable {
+        let severity: TerminalBadgeSeverity
+        let statusText: String
+        let isolationMode: TerminalIsolationMode
+        let workingDirectoryPath: String
+        let isGitRepository: Bool
+        let hasPendingRestore: Bool
+    }
+
+    private var lastHeaderRenderKey: HeaderRenderKey?
     private var lastIsolationMode: TerminalIsolationMode = .local
     private var lastStatusSeverity: TerminalBadgeSeverity = .idle
     private var lastHasGitRepo = false
@@ -274,6 +292,10 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
         return responder.isDescendant(of: self)
     }
 
+    var hasLiveSurface: Bool {
+        leafHosts.values.contains { $0.terminalView.attachedSurface != nil }
+    }
+
     func workingDirectory(forLeaf leafID: UUID) -> URL? {
         leafHosts[leafID]?.workingDirectory
     }
@@ -339,36 +361,45 @@ final class TerminalTabContentView: NSView, HTThemeRefreshable {
             session: session,
             workspaceName: repositoryRoot?.lastPathComponent
         )
-        lastStatusSeverity = presentation.severity
-        switch presentation.severity {
-        case .error: statusDot.status = .error
-        case .attention: statusDot.status = .attention
-        case .working: statusDot.status = .running
-        case .done, .idle: statusDot.status = .idle
-        }
         let statusText = presentation.tickerText ?? "Ждёт команду"
-        statusDescriptionLabel.stringValue = statusText
-        statusDescriptionLabel.toolTip = statusText
-        applyStatusColor()
+        let headerKey = HeaderRenderKey(
+            severity: presentation.severity,
+            statusText: statusText,
+            isolationMode: session.isolationMode,
+            workingDirectoryPath: session.workingDirectory.path,
+            isGitRepository: isGitRepository,
+            hasPendingRestore: session.pendingRestore != nil
+        )
+        if headerKey != lastHeaderRenderKey {
+            lastHeaderRenderKey = headerKey
+            lastStatusSeverity = presentation.severity
+            switch presentation.severity {
+            case .error: statusDot.status = .error
+            case .attention: statusDot.status = .attention
+            case .working: statusDot.status = .running
+            case .done, .idle: statusDot.status = .idle
+            }
+            statusDescriptionLabel.stringValue = statusText
+            statusDescriptionLabel.toolTip = statusText
+            applyStatusColor()
 
-        switch session.isolationMode {
-        case .worktree(let meta):
-            isolationChip.mode = .worktree
-            isolationChip.customText = "WT · \(meta.branch)"
-            isolationDetailLabel.stringValue = meta.worktreePath.path
-            promoteButton.isHidden = true
-            mergeWorktreeButton.isHidden = false
-        case .local:
-            isolationChip.mode = .local
-            isolationChip.customText = "Local"
-            isolationDetailLabel.stringValue = session.workingDirectory.path
-            promoteButton.isHidden = !isGitRepository
-            mergeWorktreeButton.isHidden = true
+            switch session.isolationMode {
+            case .worktree(let meta):
+                isolationChip.mode = .worktree
+                isolationChip.customText = "WT · \(meta.branch)"
+                isolationDetailLabel.stringValue = meta.worktreePath.path
+                promoteButton.isHidden = true
+                mergeWorktreeButton.isHidden = session.pendingRestore != nil
+            case .local:
+                isolationChip.mode = .local
+                isolationChip.customText = "Local"
+                isolationDetailLabel.stringValue = session.workingDirectory.path
+                promoteButton.isHidden = !isGitRepository || session.pendingRestore != nil
+                mergeWorktreeButton.isHidden = true
+            }
         }
 
         if let pendingRestore = session.pendingRestore {
-            promoteButton.isHidden = true
-            mergeWorktreeButton.isHidden = true
             showRestoreOverlay(session: session, descriptor: pendingRestore)
             return
         }
@@ -962,6 +993,7 @@ private final class TerminalPaneContainerView: NSView {
     }
 
     func updateFocusBorder(enabled: Bool, focused: Bool) {
+        guard focusEnabled != enabled || isFocused != focused else { return }
         focusEnabled = enabled
         isFocused = focused
         applyAppearance()

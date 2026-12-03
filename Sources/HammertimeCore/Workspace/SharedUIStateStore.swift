@@ -52,7 +52,25 @@ public struct SharedUIState: Codable, Equatable, Sendable {
 /// Bundle-independent shared UI preference store (`ui-state.json`) so Dev and Release
 /// share collapsed sections, radar visibility, favorite Git Log branches, and onboarding state.
 public final class SharedUIStateStore: Sendable {
+    private final class CacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedState: SharedUIState?
+
+        func get() -> SharedUIState? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cachedState
+        }
+
+        func set(_ state: SharedUIState) {
+            lock.lock()
+            cachedState = state
+            lock.unlock()
+        }
+    }
+
     public let baseDirectory: URL
+    private let cache = CacheBox()
 
     public var fileURL: URL {
         baseDirectory.appendingPathComponent("ui-state.json", isDirectory: false)
@@ -72,18 +90,40 @@ public final class SharedUIStateStore: Sendable {
         FileManager.default.fileExists(atPath: fileURL.path)
     }
 
+    /// Zero-I/O hot-path read for frequent UI renders; populated lazily on first access and
+    /// kept coherent by `update(_:)`, `seedIfNeeded(_:)`, `load()`, and `reloadFromDisk()`.
+    public func cachedLoad() -> SharedUIState {
+        if let existing = cache.get() {
+            return existing
+        }
+        return load()
+    }
+
+    /// Forces a fresh read from disk (e.g. on app activation to pick up peer Dev/Release edits)
+    /// and updates the in-memory cache.
+    @discardableResult
+    public func reloadFromDisk() -> SharedUIState {
+        load()
+    }
+
     public func load() -> SharedUIState {
-        guard existsOnDisk() else { return SharedUIState() }
-        return (try? StoreFileLock.withExclusiveLock(in: baseDirectory) {
+        guard existsOnDisk() else {
+            let empty = SharedUIState()
+            cache.set(empty)
+            return empty
+        }
+        let state = (try? StoreFileLock.withExclusiveLock(in: baseDirectory) {
             loadUnlocked()
         }) ?? loadUnlocked()
+        cache.set(state)
+        return state
     }
 
     /// One-time migration seed from legacy `UserDefaults`: writes initial state only if `ui-state.json`
     /// does not exist yet on disk, otherwise preserves and returns the existing shared state.
     @discardableResult
     public func seedIfNeeded(_ buildInitial: () -> SharedUIState) throws -> SharedUIState {
-        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+        let state = try StoreFileLock.withExclusiveLock(in: baseDirectory) {
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 return loadUnlocked()
             }
@@ -92,18 +132,22 @@ public final class SharedUIStateStore: Sendable {
             try saveUnlocked(initial)
             return initial
         }
+        cache.set(state)
+        return state
     }
 
     /// Reads the latest `ui-state.json` under exclusive file lock, applies `mutate`, and writes atomically.
     @discardableResult
     public func update(_ mutate: (inout SharedUIState) -> Void) throws -> SharedUIState {
-        try StoreFileLock.withExclusiveLock(in: baseDirectory) {
+        let state = try StoreFileLock.withExclusiveLock(in: baseDirectory) {
             var state = loadUnlocked()
             mutate(&state)
             state.updatedAt = Date()
             try saveUnlocked(state)
             return state
         }
+        cache.set(state)
+        return state
     }
 
     private func loadUnlocked() -> SharedUIState {

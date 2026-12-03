@@ -8,6 +8,7 @@ struct WorkspacePodCardModel: Equatable {
     let branchName: String?
     let isActiveWorkspace: Bool
     let isCollapsed: Bool
+    let isRadarCollapsed: Bool
     let summary: WorkspacePodStatusSummary
     let terminalRows: [WorkspacePodTerminalRowModel]
     let radarSessions: [RadarSessionItem]
@@ -263,37 +264,52 @@ final class WorkspacePodCardView: HTIslandView {
 
     func update(_ model: WorkspacePodCardModel) {
         let prev = currentModel
+        guard prev != model else { return }
         currentModel = model
 
         surfaceStep = .islandElevated
-        if model.isActiveWorkspace {
-            customBorderWidth = 1.5
-            customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.72) }
-            headerContainer.layer?.backgroundColor = HTColors.accent.withAlphaComponent(0.10).resolvedCGColor(in: headerContainer)
-        } else {
-            customBorderWidth = 1.0
-            customBorderColorProvider = { HTColors.islandBorder }
-            headerContainer.layer?.backgroundColor = NSColor.clear.cgColor
+        let activeChanged = prev?.isActiveWorkspace != model.isActiveWorkspace
+        if prev == nil || activeChanged {
+            if model.isActiveWorkspace {
+                customBorderWidth = 1.5
+                customBorderColorProvider = { HTColors.accent.withAlphaComponent(0.72) }
+                headerContainer.layer?.backgroundColor = HTColors.accent.withAlphaComponent(0.10).resolvedCGColor(in: headerContainer)
+            } else {
+                customBorderWidth = 1.0
+                customBorderColorProvider = { HTColors.islandBorder }
+                headerContainer.layer?.backgroundColor = NSColor.clear.cgColor
+            }
+            super.refreshTheme()
         }
 
-        let iconName = model.isCollapsed ? "folder" : "folder.fill"
-        folderIconView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: model.name)
-        folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
-
-        nameLabel.stringValue = model.name
-        headerContainer.toolTip = model.rootPath
-
-        if let branch = model.branchName, !branch.isEmpty {
-            branchLabel.stringValue = " \(branch) "
-            branchLabel.isHidden = false
-        } else {
-            branchLabel.isHidden = true
+        if prev == nil || prev?.isCollapsed != model.isCollapsed || activeChanged {
+            let iconName = model.isCollapsed ? "folder" : "folder.fill"
+            folderIconView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: model.name)
+            folderIconView.contentTintColor = model.isActiveWorkspace ? HTColors.accent : HTColors.textSecondary
         }
 
-        chevronButton.image = NSImage(
-            systemSymbolName: model.isCollapsed ? "chevron.right" : "chevron.down",
-            accessibilityDescription: model.isCollapsed ? "Expand" : "Collapse"
-        )
+        if prev?.name != model.name {
+            nameLabel.stringValue = model.name
+        }
+        if prev?.rootPath != model.rootPath {
+            headerContainer.toolTip = model.rootPath
+        }
+
+        if prev == nil || prev?.branchName != model.branchName {
+            if let branch = model.branchName, !branch.isEmpty {
+                branchLabel.stringValue = " \(branch) "
+                branchLabel.isHidden = false
+            } else {
+                branchLabel.isHidden = true
+            }
+        }
+
+        if prev == nil || prev?.isCollapsed != model.isCollapsed {
+            chevronButton.image = NSImage(
+                systemSymbolName: model.isCollapsed ? "chevron.right" : "chevron.down",
+                accessibilityDescription: model.isCollapsed ? "Expand" : "Collapse"
+            )
+        }
 
         if prev?.summary != model.summary || prev?.isCollapsed != model.isCollapsed {
             rebuildStatusChips(summary: model.summary, isCollapsed: model.isCollapsed)
@@ -313,13 +329,42 @@ final class WorkspacePodCardView: HTIslandView {
             }
             clearRadarRows()
         } else {
-            isRadarCollapsed = Self.isRadarCollapsed(forRootPath: model.rootPath)
-            syncTerminalRows(model.terminalRows)
-            syncRadarRows(model.radarSessions)
+            isRadarCollapsed = model.isRadarCollapsed
+            if prev == nil || prev?.isCollapsed == true || prev?.terminalRows != model.terminalRows {
+                syncTerminalRows(model.terminalRows)
+            }
+            if prev == nil
+                || prev?.isCollapsed == true
+                || prev?.isRadarCollapsed != model.isRadarCollapsed
+                || prev?.radarSessions != model.radarSessions
+                || (prev?.terminalRows.isEmpty != model.terminalRows.isEmpty) {
+                syncRadarRows(model.radarSessions)
+            }
         }
 
         updateHeaderHoverVisibility()
-        refreshTheme()
+    }
+
+    func updateRadarSessions(_ sessions: [RadarSessionItem], isRadarCollapsed nextCollapsed: Bool) {
+        guard let model = currentModel else { return }
+        guard model.radarSessions != sessions || model.isRadarCollapsed != nextCollapsed else { return }
+        let updated = WorkspacePodCardModel(
+            workspaceID: model.workspaceID,
+            name: model.name,
+            rootPath: model.rootPath,
+            branchName: model.branchName,
+            isActiveWorkspace: model.isActiveWorkspace,
+            isCollapsed: model.isCollapsed,
+            isRadarCollapsed: nextCollapsed,
+            summary: model.summary,
+            terminalRows: model.terminalRows,
+            radarSessions: sessions,
+            agents: model.agents
+        )
+        currentModel = updated
+        guard !updated.isCollapsed else { return }
+        isRadarCollapsed = nextCollapsed
+        syncRadarRows(sessions)
     }
 
     private func syncTerminalRows(_ rows: [WorkspacePodTerminalRowModel]) {
@@ -428,11 +473,24 @@ final class WorkspacePodCardView: HTIslandView {
         guard let model = currentModel else { return }
         isRadarCollapsed.toggle()
         Self.setRadarCollapsed(isRadarCollapsed, forRootPath: model.rootPath)
+        currentModel = WorkspacePodCardModel(
+            workspaceID: model.workspaceID,
+            name: model.name,
+            rootPath: model.rootPath,
+            branchName: model.branchName,
+            isActiveWorkspace: model.isActiveWorkspace,
+            isCollapsed: model.isCollapsed,
+            isRadarCollapsed: isRadarCollapsed,
+            summary: model.summary,
+            terminalRows: model.terminalRows,
+            radarSessions: model.radarSessions,
+            agents: model.agents
+        )
         syncRadarRows(model.radarSessions)
     }
 
     private static func isRadarCollapsed(forRootPath path: String) -> Bool {
-        HammertimeAppDelegate.sharedUIStateStore.load().collapsedRadarWorkspaceIDs.contains(path)
+        HammertimeAppDelegate.sharedUIStateStore.cachedLoad().collapsedRadarWorkspaceIDs.contains(path)
     }
 
     private static func setRadarCollapsed(_ collapsed: Bool, forRootPath path: String) {
@@ -670,8 +728,9 @@ final class WorkspacePodCardView: HTIslandView {
 
     func reloadSharedUIPreferences() {
         guard let model = currentModel else { return }
-        isRadarCollapsed = Self.isRadarCollapsed(forRootPath: model.rootPath)
-        syncRadarRows(model.radarSessions)
+        let nextCollapsed = Self.isRadarCollapsed(forRootPath: model.rootPath)
+        guard nextCollapsed != model.isRadarCollapsed || nextCollapsed != isRadarCollapsed else { return }
+        updateRadarSessions(model.radarSessions, isRadarCollapsed: nextCollapsed)
     }
 }
 

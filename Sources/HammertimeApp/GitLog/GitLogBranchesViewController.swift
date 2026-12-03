@@ -63,13 +63,13 @@ final class GitLogBranchesViewController: NSViewController, NSOutlineViewDataSou
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        favorites = Set(HammertimeAppDelegate.sharedUIStateStore.load().favoriteGitBranches)
+        favorites = Set(HammertimeAppDelegate.sharedUIStateStore.cachedLoad().favoriteGitBranches)
         setupUI()
         refreshTheme()
     }
 
     func reloadSharedUIPreferences() {
-        let next = Set(HammertimeAppDelegate.sharedUIStateStore.load().favoriteGitBranches)
+        let next = Set(HammertimeAppDelegate.sharedUIStateStore.cachedLoad().favoriteGitBranches)
         if next != favorites {
             favorites = next
             rebuildTree()

@@ -262,7 +262,9 @@ final class MainAreaViewController: NSViewController {
         let groups = workspace.mainPaneRoot.allTabGroups
         let totalGroups = groups.count
         let topLeftGroupID = groups.first?.id
-        let touchedSet = Set(workspace.agentTracker.agentTouchedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
+        let touchedSet: Set<String> = workspace.agentTracker.agentTouchedURLs.isEmpty
+            ? []
+            : Set(workspace.agentTracker.agentTouchedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path })
 
         for group in groups {
             let groupController = ensureGroupController(for: group.id)
@@ -272,67 +274,88 @@ final class MainAreaViewController: NSViewController {
                 let isTabActiveInGroup = (tab.id == group.activeTabID)
                 switch tab.kind {
                 case .projectTree:
-                    let treeController = ensureProjectTreeController(for: tab.id)
-                    treeController.update(
-                        rootURL: workspace.rootURL,
-                        gitStatus: gitStatus,
-                        agentTouchedURLs: workspace.agentTracker.agentTouchedURLs,
-                        ignoredNames: Set(config.ignoredDirectories),
-                        workspaceName: workspace.name,
-                        branchName: gitStatus?.branch.head,
-                        showWorkspacePill: !appState.isSidebarVisible
-                    )
-                    contentViewsByTabID[tab.id] = treeController.view
+                    if isTabActiveInGroup {
+                        let treeController = ensureProjectTreeController(for: tab.id)
+                        treeController.update(
+                            rootURL: workspace.rootURL,
+                            gitStatus: gitStatus,
+                            agentTouchedURLs: workspace.agentTracker.agentTouchedURLs,
+                            ignoredNames: Set(config.ignoredDirectories),
+                            workspaceName: workspace.name,
+                            branchName: gitStatus?.branch.head,
+                            showWorkspacePill: !appState.isSidebarVisible
+                        )
+                        contentViewsByTabID[tab.id] = treeController.view
+                    } else if let existing = projectTreeControllers[tab.id] {
+                        contentViewsByTabID[tab.id] = existing.view
+                    }
 
                 case .file:
-                    let editorController = ensureEditorController(for: tab, config: config)
-                    editorController.applyConfig(config)
-                    editorController.configure(
-                        tab: tab,
-                        workspaceName: workspace.name,
-                        branchName: gitStatus?.branch.head,
-                        showWorkspacePill: !appState.isSidebarVisible
-                    ) {
-                        fileContentProvider(workspace, tab)
+                    if isTabActiveInGroup {
+                        let editorController = ensureEditorController(for: tab, config: config)
+                        editorController.applyConfig(config)
+                        editorController.configure(
+                            tab: tab,
+                            workspaceName: workspace.name,
+                            branchName: gitStatus?.branch.head,
+                            showWorkspacePill: !appState.isSidebarVisible
+                        ) {
+                            fileContentProvider(workspace, tab)
+                        }
+                        contentViewsByTabID[tab.id] = editorController.view
+                    } else if let existing = editorControllers[tab.id] {
+                        contentViewsByTabID[tab.id] = existing.view
                     }
-                    contentViewsByTabID[tab.id] = editorController.view
 
                 case .diff(let staged):
-                    let diffView = ensureDiffView(for: tab.id)
-                    let cached = diffCache[tab.id]
-                    let fileURL = tab.fileURL ?? workspace.rootURL
-                    let terminalTargets = workspace.terminalTabs().map {
-                        DiffTerminalTarget(tabID: $0.id, title: $0.title)
+                    if isTabActiveInGroup {
+                        let diffView = ensureDiffView(for: tab.id)
+                        let cached = diffCache[tab.id]
+                        let fileURL = tab.fileURL ?? workspace.rootURL
+                        let terminalTargets = workspace.terminalTabs().map {
+                            DiffTerminalTarget(tabID: $0.id, title: $0.title)
+                        }
+                        diffView.update(
+                            tabID: tab.id,
+                            workspaceRootURL: workspace.rootURL,
+                            fileURL: fileURL,
+                            fileName: fileURL.lastPathComponent,
+                            diff: cached?.diff,
+                            staged: staged,
+                            isUntracked: cached?.isUntracked ?? false,
+                            fileReviewComments: workspace.reviewComments(for: fileURL),
+                            totalWorkspaceReviewCommentCount: workspace.reviewComments.count,
+                            availableTerminals: terminalTargets,
+                            preferredTerminalTabID: workspace.preferredTerminalTabID()
+                        )
+                        contentViewsByTabID[tab.id] = diffView
+                    } else if let existing = diffViews[tab.id] {
+                        contentViewsByTabID[tab.id] = existing
                     }
-                    diffView.update(
-                        tabID: tab.id,
-                        workspaceRootURL: workspace.rootURL,
-                        fileURL: fileURL,
-                        fileName: fileURL.lastPathComponent,
-                        diff: cached?.diff,
-                        staged: staged,
-                        isUntracked: cached?.isUntracked ?? false,
-                        fileReviewComments: workspace.reviewComments(for: fileURL),
-                        totalWorkspaceReviewCommentCount: workspace.reviewComments.count,
-                        availableTerminals: terminalTargets,
-                        preferredTerminalTabID: workspace.preferredTerminalTabID()
-                    )
-                    contentViewsByTabID[tab.id] = diffView
 
                 case .terminal(let session):
-                    let terminalView = ensureTerminalView(for: tab.id)
-                    let envVars = terminalEnvProvider?(workspace, session) ?? [:]
                     let isBorrowed = borrowedTerminalIDs.contains(tab.id)
-                    terminalView.setIsolationHeaderVisible(!isBorrowed)
-                    terminalView.update(
-                        session: session,
-                        repositoryRoot: workspace.rootURL,
-                        isActive: isBorrowed || isTabActiveInGroup,
-                        envVars: envVars,
-                        isGitRepository: gitStatus != nil
-                    )
-                    if !isBorrowed {
-                        contentViewsByTabID[tab.id] = terminalView
+                    let isVisibleTerminal = isBorrowed || isTabActiveInGroup
+                    let needsBackgroundSpawn = (session.pendingRestore == nil && session.initialCommand != nil)
+                    if isVisibleTerminal || terminalViews[tab.id] != nil || needsBackgroundSpawn {
+                        let terminalView = ensureTerminalView(for: tab.id)
+                        terminalView.setIsolationHeaderVisible(!isBorrowed)
+                        let shouldMountForInitialSpawn = !isBorrowed && needsBackgroundSpawn && !terminalView.hasLiveSurface
+                        if isVisibleTerminal || shouldMountForInitialSpawn {
+                            let envVars = terminalEnvProvider?(workspace, session) ?? [:]
+                            terminalView.update(
+                                session: session,
+                                repositoryRoot: workspace.rootURL,
+                                isActive: isVisibleTerminal,
+                                envVars: envVars,
+                                isGitRepository: gitStatus != nil
+                            )
+                        } else {
+                            terminalView.setSurfaceActive(false)
+                        }
+                        if !isBorrowed && (isTabActiveInGroup || shouldMountForInitialSpawn) {
+                            contentViewsByTabID[tab.id] = terminalView
+                        }
                     }
                 }
             }
@@ -1035,8 +1058,10 @@ final class MainTabGroupViewController: NSViewController {
         rebuildTabs(tabs: group.tabs, activeTabID: group.activeTabID, agentTouchedPaths: agentTouchedPaths)
 
         let validTabIDs = Set(group.tabs.map(\.id))
-        for (tabID, hosted) in hostedTabViews where !validTabIDs.contains(tabID) {
-            hosted.removeFromSuperview()
+        for (tabID, hosted) in hostedTabViews where !validTabIDs.contains(tabID) || contentViewsByTabID[tabID] == nil {
+            if hosted.superview === contentContainer {
+                hosted.removeFromSuperview()
+            }
             hostedTabViews.removeValue(forKey: tabID)
         }
 

@@ -135,7 +135,7 @@ final class SessionRadarHUDController: NSWindowController, NSWindowDelegate, NST
         previewView.refreshTheme()
         refreshHTThemeHierarchy(in: window?.contentView)
 
-        if !displayedItems.isEmpty {
+        if isVisible && !displayedItems.isEmpty {
             let selected = tableView.selectedRowIndexes
             tableView.reloadData()
             if !selected.isEmpty {

@@ -891,6 +891,27 @@ public struct WorkspaceContext: Identifiable, Sendable {
         }
     }
 
+    /// Runs `transform` on the terminal session for `tabID` and returns `true` ONLY if the
+    /// session actually changed, avoiding redundant UI rebuilds on idempotent focus/OSC events.
+    @discardableResult
+    public mutating func updateTerminalSessionIfChanged(
+        tabID: UUID,
+        transform: (inout TerminalSession) -> Void
+    ) -> Bool {
+        var mutated = false
+        _ = mainPaneRoot.updateTab(id: tabID) { tab in
+            guard case .terminal(var session) = tab.kind else { return }
+            let original = session
+            transform(&session)
+            guard session != original else { return }
+            mutated = true
+            tab.kind = .terminal(session)
+            tab.title = session.title
+            tab.fileURL = session.workingDirectory
+        }
+        return mutated
+    }
+
     @discardableResult
     public mutating func splitTerminalLeaf(
         tabID: UUID,

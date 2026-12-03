@@ -35,7 +35,7 @@ final class OnboardingSheetController: NSWindowController, NSWindowDelegate {
     private static let completedDefaultsKey = "hammertime.hasCompletedOnboarding"
 
     static var hasCompletedOnboarding: Bool {
-        HammertimeAppDelegate.sharedUIStateStore.load().hasCompletedOnboarding
+        HammertimeAppDelegate.sharedUIStateStore.cachedLoad().hasCompletedOnboarding
     }
 
     static func markCompleted() {

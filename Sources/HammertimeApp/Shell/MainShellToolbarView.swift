@@ -262,6 +262,14 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
             attentionBeacon.isHidden = true
         }
 
+        updateRadarCounts(live: radarLiveCount, attention: radarAttentionCount, external: radarExternalCount)
+
+        stageDropHost.isHidden = !showsStageButton
+        stageButton.isActiveState = isStageOpen
+        gitLogButton.isActiveState = isGitLogOpen
+    }
+
+    func updateRadarCounts(live radarLiveCount: Int, attention radarAttentionCount: Int, external radarExternalCount: Int) {
         let nextRadarTitle: String
         let nextRadarRole: HTActionButton.Role
         if radarAttentionCount > 0 {
@@ -282,10 +290,6 @@ final class MainShellToolbarView: NSView, HTThemeRefreshable {
             radarButton.role = nextRadarRole
             radarButton.refreshTheme()
         }
-
-        stageDropHost.isHidden = !showsStageButton
-        stageButton.isActiveState = isStageOpen
-        gitLogButton.isActiveState = isGitLogOpen
     }
 
     @objc private func projectMenuTapped() {
